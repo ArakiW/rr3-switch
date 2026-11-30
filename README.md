@@ -112,6 +112,12 @@ dist/                   打包产物（不进仓库）
 
 本移植层代码以 **MIT** 发布（见 [LICENSE](LICENSE)）。第三方组件与其许可条款见 [NOTICE.md](NOTICE.md)。游戏本身的著作权属于 Electronic Arts；仓库不收录任何游戏内容，**发布的 NSP 里带的是客机运行时（`libRealRacing3.so` 等，取自使用者自己的应用副本），但不带游戏数据**——7 个数据卷要使用者用自己的数据包做。详见 [NOTICE.md](NOTICE.md)。
 
+## 贡献者
+
+- **[ArakiW](https://github.com/ArakiW)** — 项目发起与维护者
+- **Claude**（`@claude`）— 前期逆向定位、帧循环与底层适配协作
+- **Antigravity / Gemini**（Google DeepMind，`@gemini-code-assist`）— `v0.23.1` 音频接入、开机封面、操控与改钱面板、宣传素材及发布整理协作
+
 ## 致谢
 
 - [devkitPro](https://devkitpro.org/) — Switch 开发工具链

@@ -35,7 +35,6 @@ English | [简体中文](README.md)
 | In-game Money Editor & Switch Settings | ✅ (`L + R + -` in main menu: live `R$` / Gold / `M$` edit & save + Switch hardware toggles) |
 | Resolution & Applet lifecycle | ✅ (Docked `1080p` / Handheld `720p` auto switch, sleep/HOME resume & `swkbd` bridge) |
 | A full lap driven by you, with working lap counter | ✅ |
-| The port's own attract-mode autopilot completing a lap | ⚠️ not yet (player manual control `autopilot = 0` is default) |
 
 The feature inventory is recorded in
 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md).
@@ -166,6 +165,12 @@ content. **The published NSP carries the guest runtime** (`libRealRacing3.so`
 and the rest, taken by the user from their own copy of the application) **and
 not the game data** -- the seven data volumes are built by the user from their
 own data pack. See [NOTICE.md](NOTICE.md).
+
+## Contributors
+
+- **[ArakiW](https://github.com/ArakiW)** — Project creator & maintainer
+- **Claude** (`@claude`) — Early reverse engineering, frame-loop & shim integration
+- **Antigravity / Gemini** (Google DeepMind, `@gemini-code-assist`) — `v0.23.1` audio backend, boot splash, controls & currency overlay, showcase assets & release maintenance
 
 ## Acknowledgements
 
