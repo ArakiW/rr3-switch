@@ -25,6 +25,7 @@ $parsed = 0
 foreach ($script in @(
         "$root\tools\Test-OnEden.ps1",
         "$root\tools\Build-NativeSwitch.ps1",
+        "$root\tools\Pack-NativeSwitchNsp.ps1",
         "$root\tools\Test-RR3Inputs.ps1",
         "$root\.build\run-pinned-round.ps1",
         "$root\.build\guest-state.ps1",
@@ -51,6 +52,7 @@ if ($parseFail -ne 0) { exit 1 }
 Write-Output "===== INPUTS ====="
 & "$root\tools\Test-RR3Inputs.ps1"
 Write-Output "INPUTS EXIT=$LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Output "===== TESTS ====="
 $fail = 0
@@ -69,6 +71,7 @@ Write-Output ("TESTS: {0} run, {1} failed" -f $n, $fail)
 Write-Output "===== CC SYMBOLS ====="
 python "$root\tools\check-cc-symbols.py"
 Write-Output "SYMBOLS EXIT=$LASTEXITCODE"
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
 if ($fail -ne 0) { exit 1 }
 Write-Output "GATE OK"

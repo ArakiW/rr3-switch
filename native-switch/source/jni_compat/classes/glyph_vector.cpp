@@ -87,40 +87,6 @@ namespace {
 // The typeface
 // ---------------------------------------------------------------------------
 //
-// The guest's Font.init(String path, boolean bold, boolean italic, float size,
-// float widthScale) names a file inside the game's own VFS. The port ships
-// the game's UI faces inside the NRO's romfs (native-switch/romfs/ui/), so
-// the basename of the path is enough to pick one.
-//
-// The faces are cached: FreeType faces are expensive to open and the guest
-// creates a Font per (face, style, size) and then hands the same Font to
-// every GlyphVector that uses it.
-//
-// THE CACHE HAS TO BE BIG ENOUGH FOR EVERY FACE THE GUEST NAMES.  It was
-// SIX, and the guest asks for fourteen faces by name (the font report:
-// Conduit x4, Eurostile x7, HelveticaNeueBold, LCD, minion_pro_italic,
-// myriadp0, r3_symbols) plus the CJK face the port falls back to: SIXTEEN.
-// A cache that is one face short does not fail loudly -- openFace() returns
-// nullptr and the text is silently drawn with the Conduit fallback, so the
-// UI quietly loses the face the guest asked for.  MEASURED 2026-11-02: the
-// q121 run opened Conduit x4 + NotoSansCJKsc = 5 and asked for a sixth;
-// adding the icon font made it seven.
-constexpr size_t kFaceSlots = 16;
-
-struct FaceSlot {
-    FT_Face face;
-    char key[96];
-};
-
-FT_Library g_library = nullptr;
-FaceSlot g_faces[kFaceSlots];
-size_t g_faceCount = 0;
-FT_Face g_cjkFace = nullptr;
-
-// FreeType faces are NOT thread-safe and the guest drives JNI from several
-// threads. One lock covers every face operation and the raster below.
-Mutex g_glyphMutex;
-
 // The faces the port can offer, in the order it prefers them.
 struct FaceChoice {
     const char* file;   // the basename the guest asks for
@@ -142,9 +108,6 @@ struct FaceChoice {
 // port has to measure it with the same face or the laid-out paragraph is
 // not the paragraph the guest asked for.
 //
-// The faces that are not staged in this build simply fail to open, and the
-// caller falls back to the Conduit pair -- which is what happened before,
-// except that the log now says which face was really used.
 constexpr FaceChoice kGameFaces[] = {
     {"ConduitITCPro-Regular.otf", "romfs:/ui/ConduitITCPro-Regular.otf"},
     {"ConduitITCPro-Bold.otf", "romfs:/ui/ConduitITCPro-Bold.otf"},
@@ -167,6 +130,23 @@ constexpr FaceChoice kGameFaces[] = {
     // change -- see the note on kNonTextFaces below.
     {"r3_symbols.ttf", "romfs:/ui/r3_symbols.ttf"},
 };
+
+// A slot for every exact game face plus the embedded CJK fallback. The cache
+// avoids resolving a face on every GlyphVector reused at a different size.
+constexpr size_t kFaceSlots = sizeof(kGameFaces) / sizeof(kGameFaces[0]) + 1;
+struct FaceSlot {
+    FT_Face face;
+    const char* request;
+    char path[96];
+};
+
+FT_Library g_library = nullptr;
+FaceSlot g_faces[kFaceSlots];
+size_t g_faceCount = 0;
+FT_Face g_cjkFace = nullptr;
+
+// FreeType faces are not thread-safe. One lock covers faces and rasterization.
+Mutex g_glyphMutex;
 
 // THE FACES THAT ARE NOT TEXT.
 //
@@ -264,7 +244,8 @@ const char* basenameOf(const char* path) {
 //
 // The romfs faces are also the port's established convention: native_ui.cpp
 // has always used exactly these files.
-FT_Face openFace(const char* romfsPath);
+FT_Face openFace(const char* romfsPath, bool allowDepot = true);
+FT_Face cjkFace();
 
 // Is this face one of the game's SYMBOL fonts, which the port deliberately
 // replaces with a text face?  (See kNonTextFaces.  r3_symbols.ttf is NOT
@@ -309,39 +290,46 @@ FT_Face openFaceFor(const char* requestedPath, bool bold) {
             break;
         }
         FT_Face face = openFace(choice.romfs);
-        if (face != nullptr) {
+        if (face != nullptr || strcmp(choice.file, kIconFaceFile) == 0) {
             return face;
         }
-        // Not staged in this build: fall through to the family fallback.
         break;
     }
-    return openFace(bold ? "romfs:/ui/ConduitITCPro-Bold.otf"
-                          : "romfs:/ui/ConduitITCPro-Regular.otf");
+    FT_Face face = openFace(bold ? "romfs:/ui/ConduitITCPro-Bold.otf"
+                                  : "romfs:/ui/ConduitITCPro-Regular.otf");
+    return face != nullptr ? face : cjkFace();
 }
 
-FT_Face openFace(const char* romfsPath) {
-    // THE CARD FALLBACK.  A build that does not carry the game's faces in the
-    // RomFS -- a clean one, which carries no EA material -- finds them next
-    // to the NRO on the card, where the user put them from their own copy of
-    // the application.  A build that DOES carry them resolves to the same
-    // RomFS path it always did, so nothing changes for the normal build.
-    char path[512];
-    rr3::resolvePortAssetPath(romfsPath, path, sizeof(path));
+FT_Face openFace(const char* romfsPath, bool allowDepot) {
     for (size_t i = 0; i < g_faceCount; ++i) {
-        if (strcmp(g_faces[i].key, path) == 0) {
+        if (strcmp(g_faces[i].request, romfsPath) == 0) {
             return g_faces[i].face;
         }
     }
     if (g_faceCount >= kFaceSlots) {
         return nullptr;
     }
+    char path[sizeof(FaceSlot::path)]{};
     FT_Face face = nullptr;
-    if (FT_New_Face(g_library, path, 0, &face) != 0 || face == nullptr) {
+    bool opened = rr3::resolvePortAssetPath(romfsPath, path, sizeof(path)) &&
+                  FT_New_Face(g_library, path, 0, &face) == 0 && face != nullptr;
+    if (!opened && allowDepot && rr3::externalDataReady()) {
+        // A clean NRO already mounts the user's original fonts in its core
+        // data volume (or the equivalent loose depot layout).
+        const char* depot = rr3::externalDataStatus().looseFallback
+            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot"
+            : "rr3core:/files/.depot";
+        const int written = snprintf(path, sizeof(path), "%s/%s", depot, basenameOf(romfsPath));
+        opened = written > 0 && static_cast<size_t>(written) < sizeof(path) &&
+                 FT_New_Face(g_library, path, 0, &face) == 0 && face != nullptr;
+    }
+    if (!opened) {
         return nullptr;
     }
     FaceSlot& slot = g_faces[g_faceCount];
     slot.face = face;
-    snprintf(slot.key, sizeof(slot.key), "%.80s", path);
+    slot.request = romfsPath;
+    snprintf(slot.path, sizeof(slot.path), "%s", path);
     ++g_faceCount;
     return face;
 }
@@ -366,7 +354,7 @@ const char* facePath(FT_Face face) {
     }
     for (size_t i = 0; i < g_faceCount; ++i) {
         if (g_faces[i].face == face) {
-            return g_faces[i].key;
+            return g_faces[i].path;
         }
     }
     return "";
@@ -378,23 +366,179 @@ constexpr const char* kCjkFacePath = "romfs:/ui/NotoSansCJKsc-RR3Bootstrap.otf";
 
 FT_Face cjkFace() {
     if (g_cjkFace == nullptr) {
-        g_cjkFace = openFace(kCjkFacePath);
+        g_cjkFace = openFace(kCjkFacePath, false);
     }
     return g_cjkFace;
 }
 
 // Sets the face's pixel size. FT_Set_Pixel_Sizes is refused by a face with
 // no scaled strike, and FT_Set_Char_Size is the fallback for those.
+// Cached per face so repeated calls at the same pixel size avoid redundant
+// FreeType size recomputation.
+struct FaceSizeEntry {
+    FT_Face face;
+    FT_UInt pixels;
+    FT_Error lastError;
+};
+constexpr size_t kFaceSizeSlots = 48;
+FaceSizeEntry g_faceSizes[kFaceSizeSlots]{};
+size_t g_faceSizeCount = 0;
+
 FT_Error sizeFace(FT_Face face, float sizePx) {
     if (face == nullptr) {
         return 1;
     }
     const FT_UInt pixels = static_cast<FT_UInt>(sizePx + 0.5f);
+    for (size_t i = 0; i < g_faceSizeCount; ++i) {
+        if (g_faceSizes[i].face == face) {
+            if (g_faceSizes[i].pixels == pixels && g_faceSizes[i].lastError == 0) {
+                return 0;
+            }
+            FT_Error error = FT_Set_Pixel_Sizes(face, 0, pixels);
+            if (error != 0) {
+                error = FT_Set_Char_Size(face, 0, pixels * 64, 72, 72);
+            }
+            g_faceSizes[i].pixels = pixels;
+            g_faceSizes[i].lastError = error;
+            return error;
+        }
+    }
     FT_Error error = FT_Set_Pixel_Sizes(face, 0, pixels);
     if (error != 0) {
         error = FT_Set_Char_Size(face, 0, pixels * 64, 72, 72);
     }
+    if (g_faceSizeCount < kFaceSizeSlots) {
+        g_faceSizes[g_faceSizeCount++] = {face, pixels, error};
+    }
     return error;
+}
+
+// ---------------------------------------------------------------------------
+// Nintendo Switch OS Shared Font fallback (pl:u)
+// ---------------------------------------------------------------------------
+// NotoSansCJKsc-RR3Bootstrap.otf only ships ~7,540 GB2312 glyphs. Any Hanzi
+// outside GB2312, Traditional Chinese, Japanese, Korean, Cyrillic, Greek,
+// extended Latin, or UI symbol would otherwise fall through to glyph index 0
+// (.notdef) and vanish. Horizon OS maps its built-in shared fonts into memory
+// via pl:u, so opening them lazily via FT_New_Memory_Face on a glyph miss adds
+// zero NRO size and zero boot I/O while providing full Unicode coverage on
+// both real hardware and emulators.
+constexpr PlSharedFontType kSharedFontOrder[] = {
+    PlSharedFontType_ChineseSimplified,
+    PlSharedFontType_ExtChineseSimplified,
+    PlSharedFontType_Standard,
+    PlSharedFontType_ChineseTraditional,
+    PlSharedFontType_KO,
+    PlSharedFontType_NintendoExt,
+};
+constexpr size_t kSharedFontCount =
+    sizeof(kSharedFontOrder) / sizeof(kSharedFontOrder[0]);
+
+struct SharedFontSlot {
+    PlFontData data;
+    bool hasData;
+    bool triedFace;
+    FT_Face face;
+};
+
+bool g_sharedFontsProbed = false;
+SharedFontSlot g_sharedFonts[kSharedFontCount]{};
+
+void probeSharedFontDataLocked() {
+    if (g_sharedFontsProbed) {
+        return;
+    }
+    g_sharedFontsProbed = true;
+    if (R_FAILED(plInitialize(PlServiceType_User))) {
+        return;
+    }
+    size_t loaded = 0;
+    for (size_t i = 0; i < kSharedFontCount; ++i) {
+        PlFontData fontData{};
+        if (R_SUCCEEDED(plGetSharedFontByType(&fontData, kSharedFontOrder[i])) &&
+            fontData.address != nullptr && fontData.size > 0) {
+            g_sharedFonts[i].data = fontData;
+            g_sharedFonts[i].hasData = true;
+            ++loaded;
+        }
+    }
+    char details[128];
+    snprintf(details, sizeof(details), "pl_shared_fonts_available=%u/%u",
+             static_cast<unsigned>(loaded),
+             static_cast<unsigned>(kSharedFontCount));
+    rr3::guestViewWideLog("glyph-shared-fonts", 0, 0, details);
+}
+
+FT_Face sharedFontFace(size_t index) {
+    if (index >= kSharedFontCount || g_library == nullptr) {
+        return nullptr;
+    }
+    SharedFontSlot& slot = g_sharedFonts[index];
+    if (!slot.hasData) {
+        return nullptr;
+    }
+    if (!slot.triedFace) {
+        slot.triedFace = true;
+        FT_Face face = nullptr;
+        if (FT_New_Memory_Face(
+                g_library,
+                static_cast<const FT_Byte*>(slot.data.address),
+                static_cast<FT_Long>(slot.data.size), 0, &face) == 0 &&
+            face != nullptr) {
+            slot.face = face;
+        }
+    }
+    return slot.face;
+}
+
+// Zero-width formatting / control codepoints that must never fall through to
+// .notdef (RR3 strings contain U+2060 Word Joiner e.g. "R\u2060$", BOM, etc.).
+bool isZeroWidthCodepoint(uint32_t cp) {
+    if (cp < 0x20u && cp != '\t') {
+        return true;
+    }
+    if (cp == 0x00ADu || cp == 0x2060u || cp == 0xFEFFu ||
+        cp == 0xFE0Eu || cp == 0xFE0Fu) {
+        return true;
+    }
+    if ((cp >= 0x200Bu && cp <= 0x200Fu) ||
+        (cp >= 0x202Au && cp <= 0x202Eu) ||
+        (cp >= 0x2061u && cp <= 0x2064u) ||
+        (cp >= 0x2066u && cp <= 0x2069u)) {
+        return true;
+    }
+    return false;
+}
+
+// Exotic Unicode space width in em fractions when a font lacks the glyph
+// (RR3 strings use U+2006 six-per-em space, U+00A0 NBSP, U+202F narrow NBSP).
+// Returns 0.f if the codepoint is not an exotic space.
+float exoticSpaceEmFactor(uint32_t cp) {
+    switch (cp) {
+        case 0x00A0u: return 0.25f;   // NO-BREAK SPACE
+        case 0x2000u:
+        case 0x2002u: return 0.50f;   // EN QUAD / EN SPACE
+        case 0x2001u:
+        case 0x2003u:
+        case 0x3000u: return 1.00f;   // EM QUAD / EM SPACE / IDEOGRAPHIC SPACE
+        case 0x2004u: return 0.333f;  // THREE-PER-EM SPACE
+        case 0x2005u: return 0.25f;   // FOUR-PER-EM SPACE
+        case 0x2006u: return 0.167f;  // SIX-PER-EM SPACE
+        case 0x2007u: return 0.50f;   // FIGURE SPACE
+        case 0x2008u:
+        case 0x2009u:
+        case 0x202Fu:
+        case 0x205Fu: return 0.20f;   // PUNCT / THIN / NARROW NBSP / MMSP
+        case 0x200Au: return 0.10f;   // HAIR SPACE
+        default: return 0.f;
+    }
+}
+
+bool isBreakableSpaceCodepoint(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') {
+        return true;
+    }
+    return (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x205Fu || cp == 0x3000u;
 }
 
 // ---------------------------------------------------------------------------
@@ -434,18 +578,164 @@ Metrics metricsOf(FT_Face face) {
 }
 
 // The face that actually carries a codepoint, plus its glyph index.
+// Fallback order:
+//   1. primary face (the game's own requested face)
+//   2. bundled CJK bootstrap face (NotoSansCJKsc-RR3Bootstrap.otf)
+//   3. r3_symbols.ttf for PUA icon codepoints U+F000..U+F0FF
+//   4. Horizon OS shared fonts (SC, ExtSC, Standard/JP/EU, TC, KO, NintendoExt)
 FT_UInt glyphIndex(FT_Face face, FT_Face fallback, uint32_t codepoint,
                    FT_Face* used) {
-    FT_UInt index = FT_Get_Char_Index(face, codepoint);
+    FT_UInt index = face != nullptr ? FT_Get_Char_Index(face, codepoint) : 0;
     *used = face;
-    if (index == 0 && fallback != nullptr) {
+    if (index != 0) {
+        return index;
+    }
+    if (fallback != nullptr && fallback != face) {
         const FT_UInt alt = FT_Get_Char_Index(fallback, codepoint);
         if (alt != 0) {
-            index = alt;
             *used = fallback;
+            return alt;
         }
     }
-    return index;
+    if (codepoint >= 0xF000u && codepoint <= 0xF0FFu && rr3::gfxIconFontEnabled()) {
+        FT_Face sym = openFace("romfs:/ui/r3_symbols.ttf");
+        if (sym != nullptr && sym != face) {
+            const FT_UInt alt = FT_Get_Char_Index(sym, codepoint);
+            if (alt != 0) {
+                *used = sym;
+                return alt;
+            }
+        }
+    }
+    for (size_t i = 0; i < kSharedFontCount; ++i) {
+        FT_Face shared = sharedFontFace(i);
+        if (shared == nullptr || shared == face) {
+            continue;
+        }
+        const FT_UInt alt = FT_Get_Char_Index(shared, codepoint);
+        if (alt != 0) {
+            *used = shared;
+            return alt;
+        }
+    }
+    return 0;
+}
+
+// Direct-mapped per-(primaryFace, fallbackFace, pixels, codepoint) metric
+// cache. The guest re-measures the same UI strings thousands of times per
+// menu transition (e.g. 13,750 init/initWithParagraph calls in one frame for
+// 173 unique strings). Caching advance + rendered bitmap box eliminates both
+// Pass 1 FT_Load_Glyph(DEFAULT) and Pass 3 FT_Load_Glyph(RENDER) on every hit.
+struct GlyphMetricEntry {
+    uintptr_t primaryFace;
+    uintptr_t fallbackFace;
+    uint32_t pixels;
+    uint32_t codepoint;
+    FT_Face resolvedFace;
+    FT_UInt glyphIndex;
+    float advance;
+    int16_t bitmapLeft;
+    int16_t bitmapTop;
+    uint16_t bitmapWidth;
+    uint16_t bitmapRows;
+    uint8_t valid;
+    uint8_t hasBitmap;
+    uint8_t pad[2];
+};
+
+constexpr size_t kGlyphMetricCacheSlots = 8192;  // power of two
+GlyphMetricEntry g_glyphMetricCache[kGlyphMetricCacheSlots]{};
+
+inline size_t glyphMetricHash(uintptr_t primaryFace, uintptr_t fallbackFace,
+                              uint32_t pixels, uint32_t codepoint) {
+    uint64_t h = static_cast<uint64_t>(codepoint) * 2654435761ULL;
+    h ^= static_cast<uint64_t>(pixels) * 2246822519ULL;
+    h ^= (static_cast<uint64_t>(primaryFace) >> 4) * 3266489917ULL;
+    h ^= (static_cast<uint64_t>(fallbackFace) >> 4) * 668265263ULL;
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return static_cast<size_t>(h & (kGlyphMetricCacheSlots - 1));
+}
+
+const GlyphMetricEntry& resolveGlyphMetrics(FT_Face face, FT_Face fallback,
+                                            float sizePx, uint32_t codepoint) {
+    const uint32_t pixels = static_cast<uint32_t>(sizePx + 0.5f);
+    const uintptr_t pKey = reinterpret_cast<uintptr_t>(face);
+    const uintptr_t fKey = reinterpret_cast<uintptr_t>(fallback);
+    const size_t slot = glyphMetricHash(pKey, fKey, pixels, codepoint);
+    GlyphMetricEntry& entry = g_glyphMetricCache[slot];
+    if (entry.valid && entry.primaryFace == pKey &&
+        entry.fallbackFace == fKey && entry.pixels == pixels &&
+        entry.codepoint == codepoint) {
+        return entry;
+    }
+
+    entry.primaryFace = pKey;
+    entry.fallbackFace = fKey;
+    entry.pixels = pixels;
+    entry.codepoint = codepoint;
+    entry.resolvedFace = nullptr;
+    entry.glyphIndex = 0;
+    entry.advance = 0.f;
+    entry.bitmapLeft = 0;
+    entry.bitmapTop = 0;
+    entry.bitmapWidth = 0;
+    entry.bitmapRows = 0;
+    entry.hasBitmap = 0;
+    entry.valid = 1;
+
+    if (isZeroWidthCodepoint(codepoint)) {
+        return entry;
+    }
+
+    // Check primary + CJK first; if an exotic Unicode space is absent from
+    // both, synthesize a clean space advance instead of drawing .notdef.
+    const float exoticFactor = exoticSpaceEmFactor(codepoint);
+    if (exoticFactor > 0.f) {
+        FT_UInt idx = face != nullptr ? FT_Get_Char_Index(face, codepoint) : 0;
+        if (idx == 0) {
+            entry.advance = (sizePx > 0.f ? sizePx : 16.f) * exoticFactor;
+            return entry;
+        }
+    }
+
+    if (codepoint == '\t') {
+        FT_UInt spIdx = face != nullptr ? FT_Get_Char_Index(face, ' ') : 0;
+        if (face != nullptr && spIdx != 0) {
+            sizeFace(face, sizePx);
+            if (FT_Load_Glyph(face, spIdx, FT_LOAD_DEFAULT) == 0) {
+                entry.advance =
+                    static_cast<float>(face->glyph->advance.x) / 64.0f * 4.0f;
+                return entry;
+            }
+        }
+        entry.advance = (sizePx > 0.f ? sizePx : 16.f) * 1.0f;
+        return entry;
+    }
+
+    FT_Face glyphFace = face;
+    const FT_UInt index = glyphIndex(face, fallback, codepoint, &glyphFace);
+    entry.resolvedFace = glyphFace;
+    entry.glyphIndex = index;
+
+    if (glyphFace != nullptr) {
+        sizeFace(glyphFace, sizePx);
+        if (FT_Load_Glyph(glyphFace, index,
+                          FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
+            const FT_GlyphSlot gslot = glyphFace->glyph;
+            entry.advance = static_cast<float>(gslot->advance.x) / 64.0f;
+            if (gslot->format == FT_GLYPH_FORMAT_BITMAP &&
+                gslot->bitmap.width > 0 && gslot->bitmap.rows > 0) {
+                entry.hasBitmap = 1;
+                entry.bitmapLeft = static_cast<int16_t>(gslot->bitmap_left);
+                entry.bitmapTop = static_cast<int16_t>(gslot->bitmap_top);
+                entry.bitmapWidth = static_cast<uint16_t>(gslot->bitmap.width);
+                entry.bitmapRows = static_cast<uint16_t>(gslot->bitmap.rows);
+            }
+        }
+    }
+    return entry;
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +788,14 @@ struct Item {
     size_t byteOffset;
     size_t byteLength;
     float advance;
+    FT_Face resolvedFace;
+    FT_UInt glyphIndex;
+    int16_t bitmapLeft;
+    int16_t bitmapTop;
+    uint16_t bitmapWidth;
+    uint16_t bitmapRows;
     bool isSpace;
+    bool hasBitmap;
 };
 
 constexpr size_t kMaxItems = 4096;
@@ -520,10 +817,6 @@ struct Layout {
     Metrics metrics;
 };
 
-// The wrap width the guest asks for is a float; a non-positive or absurd one
-// means "do not wrap", which is what StaticLayout does with width 0.
-constexpr float kMaxWrapWidth = 4096.f;
-
 // Defined further down, next to the rest of the instrument.
 void noteFace(const char* romfsPath, FT_Face face, FT_Error error, float sizePx,
               FT_Error sizeError);
@@ -531,14 +824,12 @@ void noteGlyph(uint32_t codepoint, FT_Face face, FT_UInt index, int left, int to
                int width, int rows, float advance);
 
 void layoutParagraph(const char* text, size_t len, FT_Face face,
-                     FT_Face fallback, float widthScale, float wrapWidth,
-                     int alignment, Layout* out) {
+                     FT_Face fallback, float sizePx, float widthScale,
+                     float wrapWidth, bool wrap, int alignment, Layout* out) {
     memset(out, 0, sizeof(*out));
     out->metrics = metricsOf(face);
 
-    const bool wrap = wrapWidth > 0.f && wrapWidth < kMaxWrapWidth;
-
-    // Pass 1: measure every codepoint once.
+    // Pass 1: measure every codepoint once via the per-glyph metric cache.
     static Item items[kMaxItems];
     // The same measurement, in the shape the shared breaker wants. It is a
     // separate array so the breaker stays free of the port's byte offsets.
@@ -549,21 +840,21 @@ void layoutParagraph(const char* text, size_t len, FT_Face face,
     while (at < len && itemCount < kMaxItems) {
         uint32_t codepoint = 0;
         const size_t used = decodeUtf8(text, len, at, &codepoint);
-        FT_Face glyphFace = face;
-        const FT_UInt index =
-            glyphIndex(face, fallback, codepoint, &glyphFace);
-        float advance = 0.f;
-        if (glyphFace != nullptr &&
-            FT_Load_Glyph(glyphFace, index, FT_LOAD_DEFAULT) == 0) {
-            advance = static_cast<float>(glyphFace->glyph->advance.x) / 64.0f;
-        }
+        const GlyphMetricEntry& gm =
+            resolveGlyphMetrics(face, fallback, sizePx, codepoint);
         Item& item = items[itemCount];
         item.codepoint = codepoint;
         item.byteOffset = at;
         item.byteLength = used;
-        item.advance = advance * widthScale;
-        item.isSpace = (codepoint == ' ' || codepoint == '\t' ||
-                         codepoint == '\n' || codepoint == '\r');
+        item.advance = gm.advance * widthScale;
+        item.resolvedFace = gm.resolvedFace;
+        item.glyphIndex = gm.glyphIndex;
+        item.bitmapLeft = gm.bitmapLeft;
+        item.bitmapTop = gm.bitmapTop;
+        item.bitmapWidth = gm.bitmapWidth;
+        item.bitmapRows = gm.bitmapRows;
+        item.isSpace = isBreakableSpaceCodepoint(codepoint);
+        item.hasBitmap = gm.hasBitmap != 0;
         rr3::glyphwrap::Item& wrapItem = wrapItems[itemCount];
         wrapItem.codepoint = codepoint;
         wrapItem.advance = item.advance;
@@ -596,52 +887,37 @@ void layoutParagraph(const char* text, size_t len, FT_Face face,
     out->lineCount = segmentCount;
 
     // Pass 3: the ink box of every line, relative to that line's baseline.
+    // Uses the cached bitmap boxes captured during Pass 1 (zero FreeType calls).
     for (size_t l = 0; l < out->lineCount; ++l) {
         Line& line = out->lines[l];
         float pen = 0.f;
-        for (size_t k = 0; k < itemCount; ++k) {
+        const size_t first = segments[l].first;
+        const size_t end = segments[l].end;
+        for (size_t k = first; k < end && k < itemCount; ++k) {
             const Item& item = items[k];
-            if (item.byteOffset < line.start) {
-                continue;
-            }
-            if (item.byteOffset >= line.end) {
-                break;
-            }
-            if (!item.isSpace) {
-                FT_Face glyphFace = face;
-                const FT_UInt index =
-                    glyphIndex(face, fallback, item.codepoint, &glyphFace);
-                if (glyphFace != nullptr &&
-            FT_Load_Glyph(glyphFace, index, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
-                    const FT_GlyphSlot slot = glyphFace->glyph;
-                    noteGlyph(item.codepoint, glyphFace, index, slot->bitmap_left,
-                              slot->bitmap_top,
-                              slot->format == FT_GLYPH_FORMAT_BITMAP
-                                  ? static_cast<int>(slot->bitmap.width)
-                                  : 0,
-                              slot->format == FT_GLYPH_FORMAT_BITMAP
-                                  ? static_cast<int>(slot->bitmap.rows)
-                                  : 0,
-                              static_cast<float>(slot->advance.x) / 64.f);
-                    if (slot->format == FT_GLYPH_FORMAT_BITMAP && slot->bitmap.width > 0 &&
-                        slot->bitmap.rows > 0) {
-                        const float left = pen + static_cast<float>(slot->bitmap_left) * widthScale;
-                        const float right = left + static_cast<float>(slot->bitmap.width) * widthScale;
-                        const float top = -static_cast<float>(slot->bitmap_top);
-                        const float bottom = top + static_cast<float>(slot->bitmap.rows);
-                        if (!line.hasInk) {
-                            line.inkLeft = left;
-                            line.inkRight = right;
-                            line.inkTop = top;
-                            line.inkBottom = bottom;
-                            line.hasInk = true;
-                        } else {
-                            if (left < line.inkLeft) line.inkLeft = left;
-                            if (right > line.inkRight) line.inkRight = right;
-                            if (top < line.inkTop) line.inkTop = top;
-                            if (bottom > line.inkBottom) line.inkBottom = bottom;
-                        }
-                    }
+            if (!item.isSpace && item.hasBitmap) {
+                noteGlyph(item.codepoint, item.resolvedFace, item.glyphIndex,
+                          item.bitmapLeft, item.bitmapTop, item.bitmapWidth,
+                          item.bitmapRows,
+                          widthScale != 0.f ? item.advance / widthScale : 0.f);
+                const float left =
+                    pen + static_cast<float>(item.bitmapLeft) * widthScale;
+                const float right =
+                    left + static_cast<float>(item.bitmapWidth) * widthScale;
+                const float top = -static_cast<float>(item.bitmapTop);
+                const float bottom =
+                    top + static_cast<float>(item.bitmapRows);
+                if (!line.hasInk) {
+                    line.inkLeft = left;
+                    line.inkRight = right;
+                    line.inkTop = top;
+                    line.inkBottom = bottom;
+                    line.hasInk = true;
+                } else {
+                    if (left < line.inkLeft) line.inkLeft = left;
+                    if (right > line.inkRight) line.inkRight = right;
+                    if (top < line.inkTop) line.inkTop = top;
+                    if (bottom > line.inkBottom) line.inkBottom = bottom;
                 }
             }
             pen += item.advance;
@@ -653,7 +929,7 @@ void layoutParagraph(const char* text, size_t len, FT_Face face,
     float maxRight = 0.f;
     for (size_t l = 0; l < out->lineCount; ++l) {
         Line& line = out->lines[l];
-        const float reference = wrapWidth > 0.f ? wrapWidth : line.width;
+        const float reference = wrap || wrapWidth > 0.f ? wrapWidth : line.width;
         float left = 0.f;
         if (alignment == 1) {  // ALIGN_OPPOSITE
             left = reference - line.width;
@@ -716,6 +992,7 @@ struct RenderState {
     uintptr_t object;
     char* text;
     size_t textLen;
+    size_t textCap;
     float sizePx;
     float widthScale;
     bool bold;
@@ -736,32 +1013,121 @@ struct RenderState {
 
 // THE TABLE HAS TO COVER EVERY LIVE GlyphVector.
 //
-// The port's fake-object pool (jni_bridge.cpp, kFakeObjectSlots = 512) hands
-// out one handle per live Java object, and one run of the guest created 516
-// of them (the pool logged 4 recycles) -- so at most 516 GlyphVector states
-// can be alive at the same time.
-//
-// This table used to hold 24, which is SMALLER than the number of objects
-// the guest keeps alive. The layout that init() measured was therefore
-// thrown away before createTexture() could rasterise it: the guest called
-// createTexture 4045 times in that run and only 140 of them produced a
-// texture. The other 3905 returned 0, and every paragraph they carried was
-// invisible on screen -- the empty description bubble under the career card
-// was one of them.
-//
-// The size is twice the pool on purpose. The pool recycles its slots, so a
-// handle can come back around while a state for it is still in the table;
-// the table must never be the thing that runs out of room first.
-constexpr size_t kStateCount = 1024;
+// The port's fake-object pool (jni_bridge.cpp, kFakeObjectSlots = 1024) hands
+// out one handle per live Java object. The size is twice the pool on purpose
+// so a recycled handle can never evict another live GlyphVector's layout.
+constexpr size_t kStateCount = 16384;
+constexpr size_t kStateHashSize = 32768;  // power of two, 2x kStateCount
 RenderState g_states[kStateCount];
+size_t g_stateUsedCount = 0;
+size_t g_stateEvictCursor = 0;
+size_t g_stateFreeStack[kStateCount]{};
+size_t g_stateFreeTop = 0;
+size_t g_stateTombstones = 0;
+int16_t g_stateHash[kStateHashSize];  // 0 = empty, -1 = tombstone, slotIndex + 1 = occupied
 
-RenderState* stateFor(uintptr_t object) {
-    for (size_t i = 0; i < kStateCount; ++i) {
-        if (g_states[i].inUse && g_states[i].object == object) {
-            return &g_states[i];
+inline size_t stateHashSlot(uintptr_t object) {
+    uint64_t h = static_cast<uint64_t>(object) * 11400714819323198485ULL;
+    return static_cast<size_t>((h >> 49) & (kStateHashSize - 1));
+}
+
+void stateHashInsert(uintptr_t object, size_t slotIndex) {
+    size_t bucket = stateHashSlot(object);
+    size_t firstTombstone = kStateHashSize;
+    for (size_t probe = 0; probe < kStateHashSize; ++probe) {
+        const int16_t entry = g_stateHash[bucket];
+        if (entry == 0) {
+            const size_t dest =
+                firstTombstone < kStateHashSize ? firstTombstone : bucket;
+            if (firstTombstone < kStateHashSize && g_stateTombstones > 0) {
+                --g_stateTombstones;
+            }
+            g_stateHash[dest] = static_cast<int16_t>(slotIndex + 1);
+            return;
+        }
+        if (entry < 0) {
+            if (firstTombstone >= kStateHashSize) {
+                firstTombstone = bucket;
+            }
+        } else if (g_states[static_cast<size_t>(entry - 1)].object == object) {
+            g_stateHash[bucket] = static_cast<int16_t>(slotIndex + 1);
+            return;
+        }
+        bucket = (bucket + 1) & (kStateHashSize - 1);
+    }
+    if (firstTombstone < kStateHashSize) {
+        if (g_stateTombstones > 0) {
+            --g_stateTombstones;
+        }
+        g_stateHash[firstTombstone] = static_cast<int16_t>(slotIndex + 1);
+    }
+}
+
+void stateHashRebuild() {
+    memset(g_stateHash, 0, sizeof(g_stateHash));
+    g_stateTombstones = 0;
+    for (size_t i = 0; i < g_stateUsedCount; ++i) {
+        if (g_states[i].inUse) {
+            stateHashInsert(g_states[i].object, i);
         }
     }
+}
+
+RenderState* stateFor(uintptr_t object) {
+    if (object == 0) {
+        return nullptr;
+    }
+    size_t bucket = stateHashSlot(object);
+    for (size_t probe = 0; probe < kStateHashSize; ++probe) {
+        const int16_t entry = g_stateHash[bucket];
+        if (entry == 0) {
+            return nullptr;
+        }
+        if (entry > 0) {
+            RenderState& candidate = g_states[static_cast<size_t>(entry - 1)];
+            if (candidate.inUse && candidate.object == object) {
+                return &candidate;
+            }
+        }
+        bucket = (bucket + 1) & (kStateHashSize - 1);
+    }
     return nullptr;
+}
+
+void releaseState(uintptr_t object) {
+    if (object == 0) {
+        return;
+    }
+    size_t bucket = stateHashSlot(object);
+    for (size_t probe = 0; probe < kStateHashSize; ++probe) {
+        const int16_t entry = g_stateHash[bucket];
+        if (entry == 0) {
+            return;
+        }
+        if (entry > 0) {
+            const size_t slotIndex = static_cast<size_t>(entry - 1);
+            RenderState& candidate = g_states[slotIndex];
+            if (candidate.inUse && candidate.object == object) {
+                free(candidate.text);
+                candidate.text = nullptr;
+                candidate.textLen = 0;
+                candidate.textCap = 0;
+                candidate.inUse = false;
+                candidate.object = 0;
+                candidate.hasLayout = false;
+                g_stateHash[bucket] = -1;
+                ++g_stateTombstones;
+                if (g_stateFreeTop < kStateCount) {
+                    g_stateFreeStack[g_stateFreeTop++] = slotIndex;
+                }
+                if (g_stateTombstones >= kStateCount / 4) {
+                    stateHashRebuild();
+                }
+                return;
+            }
+        }
+        bucket = (bucket + 1) & (kStateHashSize - 1);
+    }
 }
 
 RenderState* acquireState(uintptr_t object) {
@@ -769,26 +1135,29 @@ RenderState* acquireState(uintptr_t object) {
     if (existing != nullptr) {
         return existing;
     }
-    RenderState* slot = nullptr;
-    for (size_t i = 0; i < kStateCount; ++i) {
-        if (!g_states[i].inUse) {
-            slot = &g_states[i];
-            break;
-        }
+    size_t slotIndex = kStateCount;
+    if (g_stateFreeTop > 0) {
+        slotIndex = g_stateFreeStack[--g_stateFreeTop];
+    } else if (g_stateUsedCount < kStateCount) {
+        slotIndex = g_stateUsedCount++;
+    } else {
+        // Every slot is busy. Release and reuse in ring order, rebuilding the
+        // hash table so stale entries cannot linger.
+        slotIndex = g_stateEvictCursor;
+        g_stateEvictCursor = (g_stateEvictCursor + 1) % kStateCount;
+        free(g_states[slotIndex].text);
+        g_states[slotIndex].text = nullptr;
+        g_states[slotIndex].textCap = 0;
+        g_states[slotIndex].inUse = false;
+        g_states[slotIndex].object = 0;
+        stateHashRebuild();
     }
-    if (slot == nullptr) {
-        // Every slot is busy. With kStateCount at twice the object pool's
-        // slot count this cannot happen for a guest that lives inside the
-        // pool, so this is the safety net: reuse a slot and CLEAR its
-        // layout, because a stale layout paired with a fresh text would
-        // rasterise the wrong glyphs.
-        slot = &g_states[0];
-        free(slot->text);
-    }
+    RenderState* slot = &g_states[slotIndex];
     slot->inUse = true;
     slot->object = object;
     slot->text = nullptr;
     slot->textLen = 0;
+    slot->textCap = 0;
     // The layout belongs to the text that was just measured. Clearing it
     // here means a slot that is handed out again can never carry the
     // previous object's layout into a new raster.
@@ -797,6 +1166,7 @@ RenderState* acquireState(uintptr_t object) {
     slot->widthScale = 1.f;
     slot->bold = false;
     slot->fontPath[0] = '\0';
+    stateHashInsert(object, slotIndex);
     return slot;
 }
 
@@ -814,6 +1184,7 @@ void discardState(uintptr_t object) {
     free(state->text);
     state->text = nullptr;
     state->textLen = 0;
+    state->textCap = 0;
     state->hasLayout = false;
 }
 
@@ -826,24 +1197,9 @@ void discardState(uintptr_t object) {
 // the difference is not visible in a screenshot.
 void noteFace(const char* romfsPath, FT_Face face, FT_Error error, float sizePx,
               FT_Error sizeError) {
-    // The dedup key has to be kept PER (path, size), not as one global "last
-    // key". uploadTexture() reports the requested face and the CJK fallback
-    // in turn, so a single global key alternates for ever and the dedup never
-    // fires: one run logged 50,064 of these lines for 4,045 createTexture()
-    // calls, which is most of a 60 MB log.
-    //
-    // AND THE TABLE HAS TO BE BIGGER THAN THE NUMBER OF DISTINCT KEYS.
-    // MEASURED 2026-11-04 (q142, archive
-    // 20261104-145617-eden-rr3-q142-corners): the 8-slot table was smaller
-    // than the number of (face, size) pairs the guest asks for -- seven
-    // faces at dozens of sizes each -- so the cache thrashed and the run
-    // wrote 33,643 of these lines.  That is 16 % of the whole guest log, and
-    // every line is one fprintf plus one fflush on the emulated card.
-    //
-    // The key is a 64-bit hash of the pair instead of the pair itself, so
-    // the table costs 32 KB instead of 200 KB of strings.  A collision can
-    // only cost one diagnostic line.
-    constexpr size_t kGlyphFaceSlots = 4096;
+    // Open-addressing hash set (O(1) lookup) replacing the previous O(N)
+    // scan over up to 4096 entries on every init/initWithParagraph call.
+    constexpr size_t kGlyphFaceSlots = 4096;  // power of two
     static uint64_t seenHashes[kGlyphFaceSlots] = {0};
     static size_t seenCount = 0;
     uint64_t hash = 1469598103934665603ULL;
@@ -856,14 +1212,20 @@ void noteFace(const char* romfsPath, FT_Face face, FT_Error error, float sizePx,
     if (hash == 0) {
         hash = 1;
     }
-    for (size_t i = 0; i < seenCount; ++i) {
-        if (seenHashes[i] == hash) {
+    size_t bucket = static_cast<size_t>(hash & (kGlyphFaceSlots - 1));
+    for (size_t probe = 0; probe < kGlyphFaceSlots; ++probe) {
+        const uint64_t existing = seenHashes[bucket];
+        if (existing == hash) {
             return;
         }
-    }
-    if (seenCount < kGlyphFaceSlots) {
-        seenHashes[seenCount] = hash;
-        ++seenCount;
+        if (existing == 0) {
+            if (seenCount < kGlyphFaceSlots - 64) {
+                seenHashes[bucket] = hash;
+                ++seenCount;
+            }
+            break;
+        }
+        bucket = (bucket + 1) & (kGlyphFaceSlots - 1);
     }
     const float em = face != nullptr && face->size != nullptr
                          ? static_cast<float>(face->units_per_EM)
@@ -948,12 +1310,36 @@ uint8_t* growBuffer(uint8_t*& buffer, size_t& capacity, size_t bytes) {
     return buffer;
 }
 
+// Average the source coverage over the destination pixel, including any
+// fractional glyph edge. Condensing a stroke should reduce its coverage,
+// even when no destination pixel centre lands inside it.
+void blitScaledGlyphRow(const uint8_t* src, int cols, uint8_t* dst, int width,
+                        double left, double widthScale) {
+    const double right = left + cols * widthScale;
+    const int begin = static_cast<int>(fmax(0.0, fmin(width, floor(left))));
+    const int end = static_cast<int>(fmax(0.0, fmin(width, ceil(right))));
+    for (int x = begin; x < end; ++x) {
+        const double first = fmax(0.0, (x - left) / widthScale);
+        const double last = fmin(cols, (x + 1.0 - left) / widthScale);
+        double coverage = 0.0;
+        for (int col = static_cast<int>(first); col < last; ++col) {
+            const double span = fmin(last, col + 1.0) - fmax(first, col);
+            coverage += src[col] * span;
+        }
+        const uint8_t value = static_cast<uint8_t>(coverage * widthScale + 0.5);
+        if (value > dst[x]) {
+            dst[x] = value;
+        }
+    }
+}
+
 // Draws `text` as one line into an 8-bit coverage buffer.
 //
 // `originX`/`originY` place the baseline. The buffer is `width` x `height`.
-void rasterizeLine(FT_Face face, FT_Face fallback, const char* text,
-                   size_t len, float widthScale, float originX, float originY,
-                   int width, int height, uint8_t* buffer, bool clear) {
+void rasterizeLine(FT_Face face, FT_Face fallback, float sizePx,
+                   const char* text, size_t len, float widthScale,
+                   float originX, float originY, int width, int height,
+                   uint8_t* buffer, bool clear) {
     // The buffer is cleared ONCE per texture, not once per line: a paragraph
     // draws every line into the same bitmap, and clearing per line erased the
     // lines already drawn.
@@ -969,49 +1355,53 @@ void rasterizeLine(FT_Face face, FT_Face fallback, const char* text,
     while (at < len) {
         uint32_t codepoint = 0;
         const size_t used = decodeUtf8(text, len, at, &codepoint);
-        FT_Face glyphFace = face;
-        const FT_UInt index =
-            glyphIndex(face, fallback, codepoint, &glyphFace);
-        if (glyphFace != nullptr &&
-            FT_Load_Glyph(glyphFace, index, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
-            const FT_GlyphSlot slot = glyphFace->glyph;
-            if (slot->format == FT_GLYPH_FORMAT_BITMAP && slot->bitmap.width > 0 &&
-                slot->bitmap.rows > 0) {
-                const int left = static_cast<int>(pen + slot->bitmap_left + 0.5f);
-                const int top = baselineY - slot->bitmap_top;
-                const int rows = static_cast<int>(slot->bitmap.rows);
-                const int cols = static_cast<int>(slot->bitmap.width);
-                const int pitch = slot->bitmap.pitch;
-                for (int row = 0; row < rows; ++row) {
-                    const int y = top + row;
-                    if (y < 0 || y >= height) {
-                        continue;
-                    }
-                    // FreeType's pitch is positive for a normal render, but a
-                    // negative pitch means the rows run backwards.
-                    const unsigned char* src =
-                        pitch >= 0
-                            ? slot->bitmap.buffer + static_cast<size_t>(row) * pitch
-                            : slot->bitmap.buffer +
-                                  static_cast<size_t>(rows - 1 - row) *
-                                      static_cast<size_t>(-pitch);
-                    for (int col = 0; col < cols; ++col) {
-                        const int x = left + col;
-                        if (x < 0 || x >= width) {
+        const GlyphMetricEntry& gm =
+            resolveGlyphMetrics(face, fallback, sizePx, codepoint);
+        if (gm.hasBitmap && gm.resolvedFace != nullptr) {
+            sizeFace(gm.resolvedFace, sizePx);
+            if (FT_Load_Glyph(gm.resolvedFace, gm.glyphIndex,
+                              FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
+                const FT_GlyphSlot slot = gm.resolvedFace->glyph;
+                if (slot->format == FT_GLYPH_FORMAT_BITMAP &&
+                    slot->bitmap.width > 0 && slot->bitmap.rows > 0) {
+                    const float left = pen + slot->bitmap_left * widthScale;
+                    const int top = baselineY - slot->bitmap_top;
+                    const int rows = static_cast<int>(slot->bitmap.rows);
+                    const int cols = static_cast<int>(slot->bitmap.width);
+                    const int pitch = slot->bitmap.pitch;
+                    for (int row = 0; row < rows; ++row) {
+                        const int y = top + row;
+                        if (y < 0 || y >= height) {
                             continue;
                         }
-                        uint8_t& dst = buffer[static_cast<size_t>(y) *
-                                                 static_cast<size_t>(width) +
-                                             static_cast<size_t>(x)];
-                        const uint8_t value = src[col];
-                        if (value > dst) {
-                            dst = value;
+                        // FreeType's pitch is positive for a normal render, but a
+                        // negative pitch means the rows run backwards.
+                        const unsigned char* src =
+                            pitch >= 0
+                                ? slot->bitmap.buffer + static_cast<size_t>(row) * pitch
+                                : slot->bitmap.buffer +
+                                      static_cast<size_t>(rows - 1 - row) *
+                                          static_cast<size_t>(-pitch);
+                        uint8_t* dst = buffer + static_cast<size_t>(y) * width;
+                        if (widthScale != 1.f) {
+                            blitScaledGlyphRow(src, cols, dst, width, left, widthScale);
+                            continue;
+                        }
+                        const int firstX = static_cast<int>(left + 0.5f);
+                        for (int col = 0; col < cols; ++col) {
+                            const int x = firstX + col;
+                            if (x < 0 || x >= width) {
+                                continue;
+                            }
+                            if (src[col] > dst[x]) {
+                                dst[x] = src[col];
+                            }
                         }
                     }
                 }
             }
-            pen += static_cast<float>(slot->advance.x) / 64.0f * widthScale;
         }
+        pen += gm.advance * widthScale;
         at += used;
     }
 }
@@ -1118,8 +1508,7 @@ void noteGlyphVector(const char* what, const GlyphVectorFacade* facade,
 // This line prints it. `wrap` is the guest's wrap width, `maxH` the height
 // limit, `break` the break style and `align` the alignment, exactly as the
 // guest passed them. `wrapping` says whether the port turned wrapping on at
-// all (a width that is not positive, or that is at or above
-// kMaxWrapWidth, turns it OFF), `lines` is how many lines came out, and
+// all (a width at or above kMaxWrapWidth turns it off), `lines` is the count, and
 // `boundsW`/`boundsH` are the box the guest will draw.
 //
 // WHAT IS LOGGED AND WHAT IS NOT
@@ -1226,10 +1615,12 @@ void renderText(uintptr_t self, uintptr_t fontHandle, const char* text,
         }
     }
 
+    const auto spec = rr3::glyphwrap::wrapSpec(paragraph, wrapWidth);
     Layout layout{};
     if (face != nullptr) {
-        layoutParagraph(text, textLen, face, fallback, request.widthScale,
-                        paragraph ? wrapWidth : 0.f, alignment, &layout);
+        layoutParagraph(text, textLen, face, fallback, request.sizePx,
+                        request.widthScale, spec.width, spec.wrap, alignment,
+                        &layout);
     }
     const Metrics metrics = layout.metrics;
     // Android's Layout.getDesiredLineHeight() is the font's ascent + descent +
@@ -1367,12 +1758,18 @@ void renderText(uintptr_t self, uintptr_t fontHandle, const char* text,
     // the same: createTexture() reads m_text, m_paint, m_layout and m_bounds.
     RenderState* state = acquireState(self);
     if (state != nullptr) {
-        char* copy = static_cast<char*>(malloc(textLen + 1));
-        if (copy != nullptr) {
-            memcpy(copy, text, textLen);
-            copy[textLen] = '\0';
-            free(state->text);
-            state->text = copy;
+        const size_t needed = textLen + 1;
+        if (state->text == nullptr || state->textCap < needed) {
+            const size_t allocCap = needed < 64 ? 64 : needed;
+            char* copy = static_cast<char*>(realloc(state->text, allocCap));
+            if (copy != nullptr) {
+                state->text = copy;
+                state->textCap = allocCap;
+            }
+        }
+        if (state->text != nullptr && state->textCap >= needed) {
+            memcpy(state->text, text, textLen);
+            state->text[textLen] = '\0';
             state->textLen = textLen;
         }
         state->sizePx = request.sizePx;
@@ -1426,7 +1823,7 @@ void renderText(uintptr_t self, uintptr_t fontHandle, const char* text,
         // is the line that says whether the wrap width the guest asked for
         // is the wrap width the port laid out with.
         noteParagraph(wrapWidth, maxHeight, breakStyle, alignment,
-                      wrapWidth > 0.f && wrapWidth < kMaxWrapWidth,
+                      spec.wrap,
                       layout.lineCount, static_cast<size_t>(facade->numLines),
                       facade->boundsW, facade->boundsH, request.sizePx,
                       request.widthScale, textLen, text);
@@ -1564,7 +1961,7 @@ bool uploadTexture(uintptr_t self) {
             const Line& line = state->layout.lines[l];
             const float baseline = static_cast<float>(l) * plan.lineHeight +
                                    plan.ascent - plan.pixelTopOffset;
-            rasterizeLine(face, fallback, state->text + line.start,
+            rasterizeLine(face, fallback, state->sizePx, state->text + line.start,
                           line.end - line.start, state->widthScale,
                           line.left - plan.boundsLeft, baseline, textureWidth,
                           textureHeight, coverage, l == 0);
@@ -1573,7 +1970,7 @@ bool uploadTexture(uintptr_t self) {
         // drawText(str, -rect.left, -rect.top, paint): the baseline sits one
         // pixel below the top of the grown ink box, and the pen starts at
         // -rect.left.
-        rasterizeLine(face, fallback, state->text, state->textLen,
+        rasterizeLine(face, fallback, state->sizePx, state->text, state->textLen,
                       state->widthScale, plan.singleOriginX, plan.singleOriginY,
                       textureWidth, textureHeight, coverage, true);
     }
@@ -1633,15 +2030,17 @@ bool uploadTexture(uintptr_t self) {
         snprintf(texKey, sizeof(texKey), "%dx%d", textureWidth, textureHeight);
         if (strcmp(lastTexKey, texKey) != 0) {
             snprintf(lastTexKey, sizeof(lastTexKey), "%s", texKey);
-            char details[160];
-            snprintf(details, sizeof(details),
-                     "texture=%s inked=%zu of %zu (%.1f%%) texId=%d",
-                     texKey, inked, pixels,
-                     pixels != 0 ? 100.0 * static_cast<double>(inked) /
-                                       static_cast<double>(pixels)
-                                 : 0.0,
-                     static_cast<int>(texture));
-            rr3::guestViewWideLog("glyph-tex", 0, 0, details);
+            if (rr3::gfxPerCallLog()) {
+                char details[160];
+                snprintf(details, sizeof(details),
+                         "texture=%s inked=%zu of %zu (%.1f%%) texId=%d",
+                         texKey, inked, pixels,
+                         pixels != 0 ? 100.0 * static_cast<double>(inked) /
+                                           static_cast<double>(pixels)
+                                     : 0.0,
+                         static_cast<int>(texture));
+                rr3::guestViewWideLog("glyph-tex", 0, 0, details);
+            }
         }
     }
     ::glBindTexture(GL_TEXTURE_2D, texture);
@@ -1720,7 +2119,17 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
         mutexUnlock(&g_glyphMutex);
         return 0;
     }
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    uint8_t* coverage =
+        growBuffer(g_coverage, g_coverageCapacity,
+                   static_cast<size_t>(w) * static_cast<size_t>(h));
+    if (coverage == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return 0;
+    }
     FT_Face face = nullptr;
+    FT_Face fallback = nullptr;
     // The guest's scale factor.  A scale outside this range is a bug in the
     // caller, not something to honour: the Java would produce a texture with
     // no visible text, and so would the port.
@@ -1755,14 +2164,14 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
             const float scaledSize = state->sizePx * f;
             const FT_Error sizeError = sizeFace(face, scaledSize);
             noteFace(state->fontPath, face, 0, scaledSize, sizeError);
+            fallback = cjkFace();
+            if (fallback != nullptr && fallback != face) {
+                const FT_Error fallbackSizeError = sizeFace(fallback, scaledSize);
+                noteFace(kCjkFacePath, fallback, 0, scaledSize, fallbackSizeError);
+            }
         }
     }
-    const int w = static_cast<int>(width);
-    const int h = static_cast<int>(height);
-    uint8_t* coverage =
-        growBuffer(g_coverage, g_coverageCapacity,
-                   static_cast<size_t>(w) * static_cast<size_t>(h));
-    if (coverage == nullptr || face == nullptr) {
+    if (face == nullptr) {
         mutexUnlock(&g_glyphMutex);
         return 0;
     }
@@ -1775,8 +2184,8 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
     const float penX = inkLeft + facade->offsetX * f;
     const float inkTop = -facade->offsetY - facade->boundsH;
     const float baselineY = static_cast<float>(h) * 0.5f + inkH * 0.5f + inkTop * f;
-    rasterizeLine(face, nullptr, state->text, state->textLen, state->widthScale,
-                  penX, baselineY, w, h, coverage, true);
+    rasterizeLine(face, fallback, state->sizePx * f, state->text, state->textLen,
+                  state->widthScale, penX, baselineY, w, h, coverage, true);
     {
         char details[256];
         char preview[48];
@@ -1799,9 +2208,11 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
     ::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     ::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_ALPHA, GL_UNSIGNED_BYTE,
                       coverage);
-    // The face is cached and shared, so it must not be left at the scaled
-    // size for the next caller.
+    // Restore the shared faces for the next caller.
     sizeFace(face, state->sizePx);
+    if (fallback != nullptr && fallback != face) {
+        sizeFace(fallback, state->sizePx);
+    }
     mutexUnlock(&g_glyphMutex);
     return 1;
 }
@@ -1848,13 +2259,24 @@ bool onNewObject(uintptr_t classHandle, uintptr_t object) {
     if (!isGlyphVectorClass(classHandle)) {
         return false;
     }
+    mutexLock(&g_glyphMutex);
     discardState(object);
+    mutexUnlock(&g_glyphMutex);
     GlyphVectorFacade* facade = reinterpret_cast<GlyphVectorFacade*>(object);
     memset(facade, 0, sizeof(*facade));
     facade->magic = kGlyphVectorMagic;
     facade->stateIndex = -1;
     facade->texId = -1;
     return true;
+}
+
+void onDeleteObject(uintptr_t object) {
+    if (object == 0) {
+        return;
+    }
+    mutexLock(&g_glyphMutex);
+    releaseState(object);
+    mutexUnlock(&g_glyphMutex);
 }
 
 bool readIntField(uintptr_t object, const char* name, int32_t* out) {
@@ -1945,6 +2367,9 @@ void fontRequest(uintptr_t fontHandle, FontRequest* out) {
     // in jni_bridge.cpp.
     rr3::glyphFontRequest(fontHandle, &out->sizePx, &out->widthScale, &out->bold,
                      out->path, sizeof(out->path));
+    if (!(out->widthScale > 0.f) || !isfinite(out->widthScale)) {
+        out->widthScale = 1.f;
+    }
 }
 
 // The metrics of the face the guest named, at the size it asked for.
@@ -1989,6 +2414,191 @@ bool fontMetricsFor(const char* path, bool bold, float sizePx, FontMetrics* out)
     }
     mutexUnlock(&g_glyphMutex);
     return ok;
+}
+
+bool measureSingleGlyph(const char* path, bool bold, float sizePx,
+                        float widthScale, uint32_t codepoint,
+                        SingleGlyphMetrics* out) {
+    if (out == nullptr || !(sizePx > 0.f) || !isfinite(sizePx)) {
+        return false;
+    }
+    if (!(widthScale > 0.f) || !isfinite(widthScale)) {
+        widthScale = 1.f;
+    }
+    memset(out, 0, sizeof(*out));
+    mutexLock(&g_glyphMutex);
+    if (g_library == nullptr && FT_Init_FreeType(&g_library) != 0) {
+        g_library = nullptr;
+    }
+    if (g_library == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return false;
+    }
+    FT_Face face = openFaceFor(path, bold);
+    if (face == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return false;
+    }
+    FT_Face fallback = cjkFace();
+    const GlyphMetricEntry& gm =
+        resolveGlyphMetrics(face, fallback, sizePx, codepoint);
+    if (gm.hasBitmap) {
+        const float rectLeft =
+            floorf(static_cast<float>(gm.bitmapLeft) * widthScale);
+        const float rectRight =
+            ceilf(static_cast<float>(gm.bitmapLeft + gm.bitmapWidth) * widthScale);
+        const float rectTop = -static_cast<float>(gm.bitmapTop);
+        const float rectBottom =
+            static_cast<float>(gm.bitmapRows) - static_cast<float>(gm.bitmapTop);
+        out->offX = rectLeft;
+        out->offY = -rectTop;
+        out->width = rectRight - rectLeft;
+        out->height = rectBottom - rectTop;
+    } else {
+        out->offX = 0.f;
+        out->offY = 0.f;
+        out->width = 0.f;
+        out->height = 0.f;
+    }
+    out->advance = gm.advance * widthScale;
+    mutexUnlock(&g_glyphMutex);
+    return true;
+}
+
+bool rasterizeSingleGlyph(const char* path, bool bold, float sizePx,
+                          float widthScale, uint32_t codepoint,
+                          float offsetX, float offsetY, float stroke,
+                          int32_t outline, bool dynamic,
+                          SingleGlyphAllocFn allocFn, void* allocCtx,
+                          SingleGlyphBitmap* out) {
+    (void)dynamic;
+    if (out == nullptr || allocFn == nullptr || !(sizePx > 0.f) ||
+        !isfinite(sizePx)) {
+        return false;
+    }
+    if (!(widthScale > 0.f) || !isfinite(widthScale)) {
+        widthScale = 1.f;
+    }
+    if (!isfinite(offsetX)) offsetX = 0.f;
+    if (!isfinite(offsetY)) offsetY = 0.f;
+    if (!isfinite(stroke) || stroke < 0.f) {
+        stroke = 0.f;
+    } else if (stroke > 32.f) {
+        stroke = 32.f;
+    }
+    memset(out, 0, sizeof(*out));
+
+    mutexLock(&g_glyphMutex);
+    if (g_library == nullptr && FT_Init_FreeType(&g_library) != 0) {
+        g_library = nullptr;
+    }
+    if (g_library == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return false;
+    }
+    FT_Face face = openFaceFor(path, bold);
+    if (face == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return false;
+    }
+    FT_Face fallback = cjkFace();
+    const GlyphMetricEntry& gm =
+        resolveGlyphMetrics(face, fallback, sizePx, codepoint);
+
+    float rectLeft = 0.f;
+    float rectRight = 0.f;
+    float rectTop = 0.f;
+    float rectBottom = 0.f;
+    if (gm.hasBitmap) {
+        rectLeft = floorf(static_cast<float>(gm.bitmapLeft) * widthScale);
+        rectRight =
+            ceilf(static_cast<float>(gm.bitmapLeft + gm.bitmapWidth) * widthScale);
+        rectTop = -static_cast<float>(gm.bitmapTop);
+        rectBottom =
+            static_cast<float>(gm.bitmapRows) - static_cast<float>(gm.bitmapTop);
+    }
+
+    const float pad = (outline == 1 || outline == 3) ? (1.0f + stroke) : 1.0f;
+    const float f5 = -offsetY;
+    const float fFloor = floorf((rectLeft + offsetX) - pad);
+    const float fCeil = ceilf(rectRight + offsetX + pad);
+    const float fFloor2 = floorf((rectTop + f5) - pad);
+    const float fCeil2 = ceilf(rectBottom + f5 + pad);
+
+    int32_t bmpW = static_cast<int32_t>(fCeil - fFloor);
+    int32_t bmpH = static_cast<int32_t>(fCeil2 - fFloor2);
+    if (bmpW < 1) bmpW = 1;
+    if (bmpH < 1) bmpH = 1;
+    if (bmpW > 512) bmpW = 512;
+    if (bmpH > 512) bmpH = 512;
+    const int32_t byteCount = bmpW * bmpH;
+
+    uint8_t* dst = allocFn(allocCtx, byteCount);
+    if (dst == nullptr) {
+        mutexUnlock(&g_glyphMutex);
+        return false;
+    }
+    memset(dst, 0, static_cast<size_t>(byteCount));
+
+    if (gm.hasBitmap && gm.resolvedFace != nullptr) {
+        sizeFace(gm.resolvedFace, sizePx);
+        if (FT_Load_Glyph(gm.resolvedFace, gm.glyphIndex,
+                          FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0) {
+            const FT_GlyphSlot slot = gm.resolvedFace->glyph;
+            if (slot->format == FT_GLYPH_FORMAT_BITMAP &&
+                slot->bitmap.width > 0 && slot->bitmap.rows > 0) {
+                const float penX = offsetX - fFloor;
+                const int baselineY = static_cast<int>((f5 - fFloor2) + 0.5f);
+                const float left = penX + slot->bitmap_left * widthScale;
+                const int top = baselineY - slot->bitmap_top;
+                const int rows = static_cast<int>(slot->bitmap.rows);
+                const int cols = static_cast<int>(slot->bitmap.width);
+                const int pitch = slot->bitmap.pitch;
+                for (int row = 0; row < rows; ++row) {
+                    const int y = top + row;
+                    if (y < 0 || y >= bmpH) {
+                        continue;
+                    }
+                    const unsigned char* src =
+                        pitch >= 0
+                            ? slot->bitmap.buffer + static_cast<size_t>(row) * pitch
+                            : slot->bitmap.buffer +
+                                  static_cast<size_t>(rows - 1 - row) *
+                                      static_cast<size_t>(-pitch);
+                    uint8_t* dstRow = dst + static_cast<size_t>(y) * bmpW;
+                    if (widthScale != 1.f) {
+                        blitScaledGlyphRow(src, cols, dstRow, bmpW, left, widthScale);
+                        continue;
+                    }
+                    const int firstX = static_cast<int>(left + 0.5f);
+                    for (int col = 0; col < cols; ++col) {
+                        const int x = firstX + col;
+                        if (x < 0 || x >= bmpW) {
+                            continue;
+                        }
+                        if (src[col] > dstRow[x]) {
+                            dstRow[x] = src[col];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out->left = static_cast<int32_t>(fFloor);
+    out->top = -static_cast<int32_t>(fFloor2);
+    out->width = bmpW;
+    out->height = bmpH;
+    out->pitch = bmpW;
+    out->byteCount = byteCount;
+    mutexUnlock(&g_glyphMutex);
+    return true;
+}
+
+void initSharedFonts() {
+    mutexLock(&g_glyphMutex);
+    probeSharedFontDataLocked();
+    mutexUnlock(&g_glyphMutex);
 }
 
 }  // namespace glyphvector

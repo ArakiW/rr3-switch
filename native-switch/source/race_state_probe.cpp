@@ -80,6 +80,7 @@
 #include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_spline.hpp"
 #include "rr3/guest_rtti.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/member_value_store.hpp"
 #include "rr3/race_line.hpp"
 #include "rr3/race_metrics_probe.hpp"
@@ -1291,7 +1292,8 @@ bool refreshRaceLine(unsigned long long frame) {
     }
     const uint32_t generation = rr3::splineGeneration();
     if (gRaceLine.fitted && gRaceLine.generation == generation &&
-        frame - gRaceLine.lastFitFrame < kRaceLineRefitFrames) {
+        (gRaceLine.line.residual < 5.0 ||
+         frame - gRaceLine.lastFitFrame < kRaceLineRefitFrames)) {
         return true;
     }
     if (gRaceLine.count < kRaceLineMinSamples) {
@@ -1490,7 +1492,12 @@ void fillCarState(RaceMetricsSample* out) {
     // THE GUARD: the line is used only when the car is on it.  A car far
     // from the line is not on this track's line, and aiming at it would be
     // aiming at noise -- the exact failure the guest's own target produced.
-    if (out->positionPlausible) {
+    // Race-line fitting serves autopilot and explicit diagnostics. Manual
+    // play still samples the live car position and race metrics.
+    const bool raceLineRequested =
+        (g_driveConfig.present && (g_driveConfig.enable || g_driveConfig.probeOnly)) ||
+        gfxPerCallLog();
+    if (out->positionPlausible && raceLineRequested) {
         rememberRaceLinePosition(out->carX, out->carY);
         const rr3::SplineFile* spline = rr3::splineLastOpened();
         if (spline != nullptr && refreshRaceLine(gRaceLineFrame)) {
@@ -1661,7 +1668,7 @@ void fillCarState(RaceMetricsSample* out) {
     // off it (CAR+0x448), and the record is a DIFF, so it stays readable: one
     // line per tick, only the words that changed, each with its integer and
     // its float reading.
-    {
+    if (gfxPerCallLog()) {
         // The probe is pumped once per frame by the frame loop, so a local
         // counter is the frame number.  It is a LOCAL static on purpose:
         // this file has no global pump counter, and borrowing one from
@@ -1741,7 +1748,7 @@ void fillCarState(RaceMetricsSample* out) {
     // the port already trusts for the spline node index (+0x1a8) and the
     // distance travelled (+0x1c8), and which is where a racing line or a
     // target point would live.  Same diff, same unit, same discipline.
-    {
+    if (gfxPerCallLog()) {
         constexpr int kWords = 0x400 / 4;
         static uint32_t s_prev[kWords];
         static bool s_havePrev = false;
@@ -2942,6 +2949,9 @@ void updateDrive(unsigned long long frame, const RaceStateSample& sample) {
 }
 
 void logSample(unsigned long long frame, const RaceStateSample& sample) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     char detail[1536];
     const int active = sample.activeIndex;
     const uintptr_t bias = resolveMainImageLoadBias();
@@ -3144,6 +3154,9 @@ void logSample(unsigned long long frame, const RaceStateSample& sample) {
 //                             guest's CGlobal and every offset above is
 //                             meaningless.
 void logGameModeSlots(unsigned long long frame) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     const uintptr_t g = cGlobalObject();
     if (g == 0) {
         return;
@@ -3183,8 +3196,27 @@ void pumpRaceStateProbe(unsigned long long frame) {
     }
     const uintptr_t bias = resolveMainImageLoadBias();
     g_sample = RaceStateSample{};
-    if (bias == 0) {
+    const bool biasReady = (bias != 0);
+    if (!biasReady) {
         return;
+    }
+
+    // While in menus (no race screen / start lights opened, no active race
+    // objects, autopilot disabled, and percall logging off), throttle menu-time
+    // probes to every 180 frames instead of every 15/30 frames so menu
+    // transitions never pay repeated svcQueryMemory / log-append bursts.
+    const bool inMenuIdle =
+        (g_gameMode == 0) && (g_metricsCount == 0) && !g_forceSearch &&
+        !g_drive.enabled && !gfxPerCallLog() &&
+        (rr3::guestRaceScreenOpens() == 0) &&
+        (rr3::guestStartLightsOpens() == 0);
+    static unsigned long long s_lastMenuProbeFrame = 0;
+    if (inMenuIdle && frame > 0 &&
+        frame < s_lastMenuProbeFrame + 180ULL) {
+        return;
+    }
+    if (inMenuIdle) {
+        s_lastMenuProbeFrame = frame;
     }
 
     // THE VALUE STORE PROBE GOES FIRST, NOT LAST.
@@ -3239,7 +3271,15 @@ void pumpRaceStateProbe(unsigned long long frame) {
     const unsigned long long period = found ? 600ULL : 300ULL;
     const bool needCheap = !found &&
                            (frame >= g_lastCheapSearchFrame + cheapPeriod);
-    const bool needFull = g_forceSearch || (frame >= g_lastSearchFrame + period);
+    // Avoid periodic 345 ms full-heap scans during active racing: once found,
+    // lines 3305..3345 already validate the live vptr every frame and reset
+    // g_metricsCount on teardown, while raceMetricsValueSample() + discover(false)
+    // resolve GameMode and RuleSet_RaceMetrics in O(1) pointer reads. Only run
+    // the expensive full heap scan when explicitly forced or when autopilot is
+    // enabled and cheap resolution has failed.
+    const bool needFull = g_forceSearch ||
+                          (!found && g_drive.enabled &&
+                           (frame >= g_lastSearchFrame + period));
     if (needCheap || needFull) {
         if (needCheap) {
             g_lastCheapSearchFrame = frame;
@@ -3450,7 +3490,7 @@ void pumpRaceStateProbe(unsigned long long frame) {
     //        the metrics would be.
     //   e=   the vector's element, printed FIRST because the line has a
     //        budget and the interesting number must not be the one cut.
-    if (g_metricsCount > 0 && g_ruleSetRaceMetrics != 0) {
+    if (gfxPerCallLog() && g_metricsCount > 0 && g_ruleSetRaceMetrics != 0) {
         char raw[4096];
         int written = std::snprintf(raw, sizeof(raw), "f=%llu", frame);
         uint64_t vectorBegin = 0;
@@ -3688,6 +3728,11 @@ uintptr_t raceStateResolveRuleSetRaceMetrics() {
     // is looked for by the guest's own shape instead.  This is what the
     // 844-of-846 failures needed: the guest's lap counter does not use the
     // CGlobal slot the probe was reading.
+    // Skip the expensive CGlobal sweep in menus when no race has ever started.
+    if (!g_drive.enabled && rr3::guestRaceScreenOpens() == 0 &&
+        rr3::guestStartLightsOpens() == 0) {
+        return 0;
+    }
     if (++g_gameModeScanCall >= kGameModeScanPeriod) {
         g_gameModeScanCall = 0;
         g_gameModeScan = scanForGameMode(bias, g);

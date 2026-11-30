@@ -25,6 +25,27 @@ def main() -> None:
     finalizer_call = linker.index("reinterpret_cast<void (*)()>(target)()", finalizer_scope)
     assert init < init_scope < init_call
     assert finalizer < finalizer_scope < finalizer_call
+    bridge = (root / "source" / "jni_bridge.cpp").read_text(encoding="utf-8")
+    alert_worker = bridge.split("void alertPumpWorker(void* opaque)", 1)[1].split(
+        "void startAlertPump()", 1
+    )[0]
+    # The alert pump is a raw libnx thread. Run the queue only after Android TLS
+    # is established and check restoration after the RAII scope has ended.
+    pump = 'cloudcell_pump("alert-pump", false)'
+    assert alert_worker.count(pump) == 1
+    scope = alert_worker.index("GuestTlsScope guestTls;")
+    activation = alert_worker.index("if (guestTls.active()) {", scope)
+    restore = alert_worker.index("if (pumpReturned && !tlsReturnReported)", activation)
+    assert scope < activation < alert_worker.index(pump) < restore
+    assert alert_worker[activation:restore].splitlines()[:5] == [
+        "if (guestTls.active()) {",
+        f"                {pump};",
+        "                pumpReturned = true;",
+        "            }",
+        "        }",
+    ]
+    assert "const bool restored = readThreadPointer() == hostTls;" in alert_worker[restore:]
+    assert '"active=0 pump_skipped=1"' in alert_worker
     pthread = (root / "source" / "pthread_bridge.cpp").read_text(encoding="utf-8")
     trampoline = pthread.split("void* guestThreadStart(void* opaque)", 1)[1].split("struct ThreadTlsSelfTest", 1)[0]
     assert trampoline.index("std::free(opaque)") < trampoline.index("GuestTlsScope tlsScope")
@@ -79,7 +100,7 @@ def main() -> None:
     trace = (root / "source" / "guest_view_trace.cpp").read_text(encoding="utf-8")
     assert "thread_local bool g_enabled = false" in trace
     assert "view-sync-blocked-%s" in trace
-    print("PASS: guest lifecycle and pthread TLS entry/exit/destructor contracts")
+    print("PASS: guest lifecycle, deferred callback and pthread TLS contracts")
 
 
 if __name__ == "__main__":

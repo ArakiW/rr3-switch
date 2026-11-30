@@ -106,6 +106,14 @@ constexpr uint32_t kGlyphVectorMagic = 0x50564C47;  // GLVP
 bool onNewObject(uintptr_t classHandle, uintptr_t object);
 
 /*
+ * Called by the bridge when a pooled object's JNI references all drop to
+ * zero and its pool slot is reclaimed. Releases any RenderState attached to
+ * `object` immediately so dead temporary GlyphVectors never exhaust g_states
+ * or alias later objects at the same address.
+ */
+void onDeleteObject(uintptr_t object);
+
+/*
  * The ten field reads. The bridge asks with the field name the guest used;
  * each returns false when the object is not a GlyphVector or the name is not
  * one of the ten, so the caller can fall through to its other answers.
@@ -181,6 +189,49 @@ struct FontMetrics {
  * own fallback.
  */
 bool fontMetricsFor(const char* path, bool bold, float sizePx, FontMetrics* out);
+
+/*
+ * Dynamic single-glyph measurement and rasterisation for
+ * com.firemint.realracing.Font.loadGlyph / loadBitmap / loadBitmapDynamic.
+ *
+ * The game uses this dynamic atlas pipeline for in-race HUD digits
+ * (speedometer, lap counter, race clock, positions) and dynamic labels.
+ */
+struct SingleGlyphMetrics {
+    float offX;
+    float offY;
+    float width;
+    float height;
+    float advance;
+};
+
+struct SingleGlyphBitmap {
+    int32_t left;
+    int32_t top;
+    int32_t width;
+    int32_t height;
+    int32_t pitch;
+    int32_t byteCount;
+};
+
+using SingleGlyphAllocFn = uint8_t* (*)(void* ctx, int32_t neededBytes);
+
+bool measureSingleGlyph(const char* path, bool bold, float sizePx,
+                        float widthScale, uint32_t codepoint,
+                        SingleGlyphMetrics* out);
+
+bool rasterizeSingleGlyph(const char* path, bool bold, float sizePx,
+                          float widthScale, uint32_t codepoint,
+                          float offsetX, float offsetY, float stroke,
+                          int32_t outline, bool dynamic,
+                          SingleGlyphAllocFn allocFn, void* allocCtx,
+                          SingleGlyphBitmap* out);
+
+/*
+ * Pre-fetches Nintendo Switch OS shared font descriptors (via pl:u) on the
+ * host thread before guest TLS is active. Safe to call once at startup.
+ */
+void initSharedFonts();
 
 }  // namespace glyphvector
 

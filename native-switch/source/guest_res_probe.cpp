@@ -100,13 +100,29 @@ bool guestPageReadable(uint64_t bias, uintptr_t address) {
         return s_cachedReadable;
     }
     bool readable = false;
-    const uintptr_t lo = static_cast<uintptr_t>(bias - kGuestWindowRadius);
+    const uintptr_t lo =
+        bias > kGuestWindowRadius ? static_cast<uintptr_t>(bias - kGuestWindowRadius) : 0;
     const uintptr_t hi = static_cast<uintptr_t>(bias + kGuestWindowRadius);
-    if (address >= lo && address < hi) {
-        MemoryInfo info{};
-        u32 pageInfo = 0;
-        if (!R_FAILED(svcQueryMemory(&info, &pageInfo, static_cast<u64>(address)))) {
-            readable = (info.perm & Perm_R) != 0;
+    const bool inWindow = (address >= lo && address < hi);
+    MemoryInfo info{};
+    u32 pageInfo = 0;
+    if (!R_FAILED(svcQueryMemory(&info, &pageInfo, static_cast<u64>(address))) &&
+        (info.perm & Perm_R) != 0) {
+        if (inWindow) {
+            readable = true;
+        } else if ((info.perm & Perm_Rw) == Perm_Rw && page >= info.addr &&
+                   info.size >= 0x1000ULL &&
+                   page - info.addr <= info.size - 0x1000ULL) {
+            if (envHasHeapOverride()) {
+                const uintptr_t heap =
+                    reinterpret_cast<uintptr_t>(envGetHeapOverrideAddr());
+                const uint64_t heapSize = envGetHeapOverrideSize();
+                readable = heap != 0 && page >= heap &&
+                           heapSize >= 0x1000ULL &&
+                           page - heap <= heapSize - 0x1000ULL;
+            } else {
+                readable = (info.type & MemState_Type) == MemType_Heap;
+            }
         }
     }
     s_cachedBias = bias;

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Package the port as an installable NSP.
 
@@ -131,7 +131,8 @@ foreach ($required in @(
     (Join-Path $SdkRoot 'Resources\SpecFiles\Desc\NX-NXFP2-a64\Application.autogen.desc'),
     (Join-Path $SdkRoot 'Resources\SpecFiles\NintendoSDK_Application.bmp'),
     $Packer, $Keyset, (Join-Path $native 'rr3-native-rehost.elf'),
-    (Join-Path $native 'rr3.nmeta'))) {
+    (Join-Path $native 'rr3.nmeta'),
+    (Join-Path $native 'rr3-cfw-npdm.json'))) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw ("required input is missing: {0}" -f $required)
     }
@@ -152,8 +153,12 @@ $romfsBytes = [long](($romfsFiles | Measure-Object -Property Length -Sum).Sum)
 # The tools that make an NSO and a meta.  The local devkitPro has them.
 $toolBin = Join-Path $ProjectRoot '.tools\devkitPro\msys64\opt\devkitpro\tools\bin'
 $elf2nso = Join-Path $toolBin 'elf2nso.exe'
+$npdmtool = Join-Path $toolBin 'npdmtool.exe'
 if (-not (Test-Path -LiteralPath $elf2nso -PathType Leaf)) {
     throw ("elf2nso is missing: {0}" -f $elf2nso)
+}
+if (-not (Test-Path -LiteralPath $npdmtool -PathType Leaf)) {
+    throw ("npdmtool is missing: {0}" -f $npdmtool)
 }
 
 # --- the stage ----------------------------------------------------------------
@@ -226,9 +231,81 @@ foreach ($dir in @('exefs', 'control', 'nsp', 'backup')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $cfw $dir) | Out-Null
 }
 Copy-Item -LiteralPath (Join-Path $stage 'code\main') -Destination (Join-Path $cfw 'exefs\main')
-Copy-Item -LiteralPath (Join-Path $stage 'code\main.npdm') -Destination (Join-Path $cfw 'exefs\main.npdm')
+# Build an owned unsigned CFW main.npdm via devkitPro's npdmtool instead of
+# copying MakeMeta.exe's development NPDM.  MakeMeta.exe omits SdCard FAH
+# permission (0x200000) and omits svcCreateCodeMemory (0x4b) /
+# svcControlCodeMemory (0x4c), causing real Switch kernels to kill the process
+# with InvalidSvc as soon as jitCreate() or the NSO CodeMemory loader executes.
+$cfwNpdmJson = Join-Path $native 'rr3-cfw-npdm.json'
+$cfwNpdmPath = Join-Path $cfw 'exefs\main.npdm'
+$prevPrefNpdm = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $npdmtool $cfwNpdmJson $cfwNpdmPath 1>$null 2>$null
+$npdmExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPrefNpdm
+if ($npdmExit -ne 0 -or -not (Test-Path -LiteralPath $cfwNpdmPath -PathType Leaf)) {
+    throw ("npdmtool failed (exit {0}) building {1}" -f $npdmExit, $cfwNpdmPath)
+}
+
+# Verify the generated CFW main.npdm carries our Title ID, SdCard FAH bit
+# (0x200000), and svcCreateCodeMemory (0x4b) + svcControlCodeMemory (0x4c).
+$npdmBytes = [System.IO.File]::ReadAllBytes($cfwNpdmPath)
+if ($npdmBytes.Length -lt 0x80 -or
+    [System.Text.Encoding]::ASCII.GetString($npdmBytes, 0, 4) -ne 'META') {
+    throw 'generated main.npdm does not start with META magic'
+}
+$aciOff = [System.BitConverter]::ToUInt32($npdmBytes, 0x70)
+$aciSz = [System.BitConverter]::ToUInt32($npdmBytes, 0x74)
+$npdmTid = [System.BitConverter]::ToUInt64($npdmBytes, $aciOff + 0x10)
+$nmetaTidMatch = [regex]::Match($metaText, '<ApplicationId>0x([0-9a-fA-F]+)</ApplicationId>')
+if (-not $nmetaTidMatch.Success) {
+    throw 'could not parse <ApplicationId> from rr3.nmeta'
+}
+$expectedTid = [Convert]::ToUInt64($nmetaTidMatch.Groups[1].Value, 16)
+if ($npdmTid -ne $expectedTid) {
+    throw ("main.npdm Title ID 0x{0:X16} disagrees with rr3.nmeta 0x{1:X16}" -f $npdmTid, $expectedTid)
+}
+$fahOff = [System.BitConverter]::ToUInt32($npdmBytes, $aciOff + 0x20)
+$fahPerm = [System.BitConverter]::ToUInt64($npdmBytes, $aciOff + $fahOff + 4)
+if (($fahPerm -band [uint64]0x200000) -eq 0) {
+    throw ("main.npdm FAH permissions 0x{0:X16} missing SdCard bit (0x200000)" -f $fahPerm)
+}
+$kacOff = [System.BitConverter]::ToUInt32($npdmBytes, $aciOff + 0x30)
+$kacSz = [System.BitConverter]::ToUInt32($npdmBytes, $aciOff + 0x34)
+$hasSvc4b = $false
+$hasSvc4c = $false
+for ($k = 0; $k -lt $kacSz; $k += 4) {
+    $word = [System.BitConverter]::ToUInt32($npdmBytes, $aciOff + $kacOff + $k)
+    if (($word -band 0x1F) -eq 0x0F) {
+        $svcIdx = ([uint32]($word -shr 29)) -band 0x7
+        $svcMask = ([uint32]($word -shr 5)) -band 0xFFFFFF
+        if ($svcIdx -eq 3) {
+            if (($svcMask -band (1 -shl 3)) -ne 0) { $hasSvc4b = $true }
+            if (($svcMask -band (1 -shl 4)) -ne 0) { $hasSvc4c = $true }
+        }
+    }
+}
+if (-not $hasSvc4b -or -not $hasSvc4c) {
+    throw ("main.npdm KAC missing required CodeMemory SVCs (0x4b={0}, 0x4c={1})" -f $hasSvc4b, $hasSvc4c)
+}
+
 Copy-Item -LiteralPath $controlNacp.FullName -Destination (Join-Path $cfw 'control\control.nacp')
 Copy-Item -LiteralPath $controlIcon.FullName -Destination (Join-Path $cfw 'control\icon_AmericanEnglish.dat')
+
+# Verify that control.nacp offset 0x3035 (VideoCapture) is 0x00 (Disable),
+# matching the NRO's rr3-native-rehost.nacp.  If VideoCapture is 0x02 (Enable),
+# am (0100000000000023) attempts to reserve 96 MiB (0x6000000) for continuous
+# recording during OpenApplicationProxy (after libnx __libnx_initheap has
+# already claimed the full Application memory pool) and aborts with
+# 2128-0007 (0xe80) at am+0x5a414 (BT[06]=+0x5a418).
+$stagedNacpPath = Join-Path $cfw 'control\control.nacp'
+$stagedNacpBytes = [System.IO.File]::ReadAllBytes($stagedNacpPath)
+if ($stagedNacpBytes.Length -ne 0x4000) {
+    throw ("unexpected control.nacp size: {0}" -f $stagedNacpBytes.Length)
+}
+if ($stagedNacpBytes[0x3035] -ne 0) {
+    throw ("control.nacp[0x3035] (VideoCapture) is 0x{0:X2}, expected 0x00 (Disable)" -f $stagedNacpBytes[0x3035])
+}
 
 # WSL paths: /mnt/<drive>/<rest>.  The path does NOT have to exist -- the
 # packer's own temp and nca directories are supposed to be absent.

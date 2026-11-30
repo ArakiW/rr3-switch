@@ -5,7 +5,6 @@
 #include <strings.h>
 #include <time.h>
 #include <deque>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -22,6 +21,8 @@
 #include "cc_http_headers.h"
 #include "cloudcell_defer.h"
 #include "cloudcell_natives.h"
+#include "rr3/elf_preflight.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_view_trace.hpp"
 #include "rr3/rr3_md5.hpp"
@@ -1151,8 +1152,9 @@ static void runAssetEndpointControls(void)
 /* The response bodies waiting to be delivered, and the lock that guards
  * them. The body is built in init() (where the request is read) and
  * delivered in post() (where the guest's own Java thread would have
- * answered), so it has to survive the gap between the two calls. */
-static std::mutex g_assetResponsesMutex;
+ * answered), so it has to survive the gap between the two calls.
+ * Uses libnx Mutex (never std::mutex on guest-visible paths). */
+static Mutex g_assetResponsesMutex{};
 static std::deque<PendingAssetResponse> g_assetResponses;
 
 static void queueAssetResponse(const CCHttpRequest *request, uint64_t callback,
@@ -1161,22 +1163,25 @@ static void queueAssetResponse(const CCHttpRequest *request, uint64_t callback,
     PendingAssetResponse pending;
     pending.request  = request;
     pending.callback = callback;
-    pending.body     = body;
-    std::lock_guard<std::mutex> lock(g_assetResponsesMutex);
-    g_assetResponses.push_back(pending);
+    pending.body     = std::move(body);
+    mutexLock(&g_assetResponsesMutex);
+    g_assetResponses.push_back(std::move(pending));
+    mutexUnlock(&g_assetResponsesMutex);
 }
 
 static bool takeAssetResponse(const CCHttpRequest *request, uint64_t callback,
                               std::vector<uint8_t> &body)
 {
-    std::lock_guard<std::mutex> lock(g_assetResponsesMutex);
+    mutexLock(&g_assetResponsesMutex);
     for (auto it = g_assetResponses.begin(); it != g_assetResponses.end(); ++it) {
         if (it->request == request && it->callback == callback) {
-            body = it->body;
+            body = std::move(it->body);
             g_assetResponses.erase(it);
+            mutexUnlock(&g_assetResponsesMutex);
             return true;
         }
     }
+    mutexUnlock(&g_assetResponsesMutex);
     return false;
 }
 
@@ -1962,40 +1967,52 @@ static void appendText(char *out, size_t cap, size_t *used, const char *text)
  * first version of the hunt spent about 1500 of them and cost the run
  * thousands of frames (16200 -> 8280).
  */
-static uintptr_t g_checkedPage = 0;
-static bool     g_checkedPageOk = false;
+static thread_local uintptr_t g_checkedPage = 0;
+static thread_local bool      g_checkedPageOk = false;
+
+static constexpr bool inGuestProbeWindow(uintptr_t address, uintptr_t bias)
+{
+    constexpr uint64_t below = 0x1000000000ull;
+    constexpr uint64_t above = 0x8000000000ull;
+    return address >= bias ? address - bias < above
+                           : bias >= below && bias - address <= below;
+}
+
+static bool isNativeHeapMemoryInfo(uintptr_t addr, size_t bytes, const MemoryInfo &info)
+{
+    constexpr uintptr_t kPlausibleLo = 0x10000ull;
+    constexpr uintptr_t kPlausibleHi = 0x0000800000000000ull;
+    if (addr < kPlausibleLo || addr >= kPlausibleHi || bytes == 0) {
+        return false;
+    }
+    if ((info.perm & Perm_Rw) != Perm_Rw || addr < info.addr ||
+        info.size < bytes || addr - info.addr > info.size - bytes) {
+        return false;
+    }
+    if (envHasHeapOverride()) {
+        const uintptr_t heap = reinterpret_cast<uintptr_t>(envGetHeapOverrideAddr());
+        const uint64_t heapSize = envGetHeapOverrideSize();
+        return heap != 0 && addr >= heap && heapSize >= bytes &&
+               addr - heap <= heapSize - bytes;
+    }
+    // Standalone NSP/NSO launches have no hbloader heap override; libnx maps
+    // the application heap directly via svcSetHeapSize as MemType_Heap.
+    return (info.type & MemState_Type) == MemType_Heap;
+}
 
 static bool guestReadable(uintptr_t addr)
 {
     if (addr == 0 || (addr & 7u) != 0u) {
         return false;
     }
+    if (rr3::guestImageContains(addr, sizeof(uint64_t))) {
+        return true;
+    }
     const uintptr_t bias = rr3::resolveMainImageLoadBias();
     if (bias == 0) {
         return false;
     }
-    /* THE WINDOW IS ASYMMETRIC, AND IT HAS TO BE.
-     *
-     * MEASURED 2026-11-03 on the console: the guest's worker object was at
-     * 0x562EA7C4C0 and the guest's image bias was 0x18361F3000, so the
-     * worker sits 0x4E2CC44C0 = 259 GiB ABOVE the image.  The old window
-     * was [bias - 4 GiB, bias + 4 GiB), so the port called a perfectly
-     * good guest object "unreadable" -- and then handed it to the guest
-     * anyway (see workerAlive() below).
-     *
-     * The host's own addresses are BELOW the image on both machines (host
-     * objects 0x87e1147b0 and 0x80e209c0, host stack 0x6d20958940), and the
-     * guest's heap is ABOVE it, so a symmetric window cannot tell them
-     * apart.  The lower bound stays where it was (it is what keeps the
-     * probe out of the host's address space, which is what the Eden
-     * archive 20261021-072048-eden-srvtime4 needed) and the upper bound
-     * covers the guest's heap.
-     */
-    const uintptr_t lo = bias - 0x1000000000ull;
-    const uintptr_t hi = bias + 0x8000000000ull;
-    if (addr < lo || addr >= hi) {
-        return false;
-    }
+    const bool inWindow = inGuestProbeWindow(addr, bias);
     const uintptr_t page = addr & ~0xfffull;
     if (page != g_checkedPage) {
         MemoryInfo info{};
@@ -2006,7 +2023,9 @@ static bool guestReadable(uintptr_t addr)
             return false;
         }
         g_checkedPage = page;
-        g_checkedPageOk = (info.perm & Perm_R) != 0;
+        g_checkedPageOk =
+            (info.perm & Perm_R) != 0 &&
+            (inWindow || isNativeHeapMemoryInfo(page, 0x1000u, info));
     }
     return g_checkedPageOk;
 }
@@ -2017,6 +2036,34 @@ static bool readU64(uintptr_t addr, uint64_t *out)
         return false;
     }
     memcpy(out, reinterpret_cast<const void *>(addr), sizeof(uint64_t));
+    return true;
+}
+
+/* Native heap worker read for ASLR layouts where the process heap sits far
+ * outside inGuestProbeWindow (e.g., standalone NSP where AliasCode is at
+ * 0x76xxxxxxxx and MemType_Heap is at 0x58xxxxxxxx, >118 GiB below bias).
+ * Supports both hbloader heap overrides (NRO) and svcSetHeapSize MemType_Heap
+ * (standalone NSO/NSP). */
+static bool readNativeHeapWorkerVtable(uintptr_t worker, uint64_t *vptr)
+{
+    if (vptr == nullptr || (worker & 7u) != 0u) {
+        return false;
+    }
+    if (envHasHeapOverride()) {
+        const uintptr_t heap = reinterpret_cast<uintptr_t>(envGetHeapOverrideAddr());
+        const uint64_t heapSize = envGetHeapOverrideSize();
+        if (heap == 0 || worker < heap || heapSize < sizeof(*vptr) ||
+            worker - heap > heapSize - sizeof(*vptr)) {
+            return false;
+        }
+    }
+    MemoryInfo info{};
+    u32 pageInfo = 0;
+    if (R_FAILED(svcQueryMemory(&info, &pageInfo, worker)) ||
+        !isNativeHeapMemoryInfo(worker, sizeof(*vptr), info)) {
+        return false;
+    }
+    memcpy(vptr, reinterpret_cast<const void *>(worker), sizeof(*vptr));
     return true;
 }
 
@@ -2052,13 +2099,27 @@ static bool guestWorkerAlive(const CCHttpRequest *req)
                               "no worker: the delivery is skipped");
         return false;
     }
+    const uintptr_t worker = static_cast<uintptr_t>(req->callback);
+    const uintptr_t bias = rr3::resolveMainImageLoadBias();
+    const bool inWindow = bias != 0 && inGuestProbeWindow(worker, bias);
     uint64_t vptr = 0;
-    if (!readU64((uintptr_t)req->callback, &vptr)) {
+    const bool gotVptr = inWindow ? readU64(worker, &vptr)
+                                  : readNativeHeapWorkerVtable(worker, &vptr);
+    if (!gotVptr) {
         rr3::guestViewWideLog("cc-worker-dead",
                               (unsigned long long)req->callback, 0,
-                              "the guest's worker is not readable: the guest "
-                              "has already released it, so the delivery is "
-                              "skipped");
+                              "the guest's worker is not in readable memory; delivery skipped");
+        return false;
+    }
+    // The native request callbacks dispatch through vtable slots 3 through 5.
+    // The out-of-window path requires the worker class observed in successful
+    // deliveries. Its address point is the relocated vtable at ELF 0x1f64b28.
+    constexpr uintptr_t kWorkerVtable = 0x1f64b28;
+    const bool knownWorker = bias != 0 && vptr >= bias && vptr - bias == kWorkerVtable;
+    if ((!inWindow && !knownWorker) || (vptr & 7u) != 0u ||
+        !rr3::guestImageContains(static_cast<uintptr_t>(vptr), 6 * sizeof(uintptr_t))) {
+        rr3::guestViewWideLog("cc-worker-dead", worker, vptr,
+                              "the request worker vtable did not validate; delivery skipped");
         return false;
     }
     return true;
@@ -3441,6 +3502,9 @@ static void mgr2Worker(void *opaque)
  * thread: it is only a comparison and, once, a threadCreate. */
 void startMgr2Probe(void)
 {
+    if (!rr3::gfxPerCallLog()) {
+        return;
+    }
     if (__atomic_exchange_n(&g_mgr2Started, 1, __ATOMIC_RELAXED) != 0) {
         return;
     }
@@ -3449,12 +3513,21 @@ void startMgr2Probe(void)
      * the one the other diagnostic threads use (grep
      * kDiagnosticThreadPriority).  0x2C is the main thread's priority
      * and is NOT time-sliced. */
+    s32 mgr2Core = -2;
+    u64 allowedMask = 0;
+    if (R_SUCCEEDED(svcGetInfo(&allowedMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+        if ((allowedMask & (1ULL << 1)) != 0) mgr2Core = 1;
+        else if ((allowedMask & (1ULL << 2)) != 0) mgr2Core = 2;
+    }
     if (R_FAILED(threadCreate(&g_mgr2Thread, mgr2Worker, nullptr, nullptr,
-                              0x4000, 0x3B, -2 /* default core */))) {
+                              0x4000, 0x3B, mgr2Core))) {
         __atomic_store_n(&g_mgr2Running, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_mgr2Started, 0, __ATOMIC_RELAXED);
         rr3::guestViewWideLog("cc-probe-mgr2", 0, 0, "threadCreate failed");
         return;
+    }
+    if (mgr2Core >= 0 && (allowedMask & ~1ULL) != 0) {
+        svcSetThreadCoreMask(g_mgr2Thread.handle, mgr2Core, static_cast<u32>(allowedMask & ~1ULL));
     }
     threadStart(&g_mgr2Thread);
     rr3::guestViewWideLog("cc-probe-mgr2", 0, 0, "carrier started (250 ms tick, 1 line/s)");

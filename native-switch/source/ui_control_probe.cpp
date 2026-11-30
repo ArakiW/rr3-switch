@@ -915,6 +915,10 @@ void pumpUiControlProbe(unsigned long long frame) {
     if (frame < g_lastWalkFrame + kProbePeriodFrames) {
         return;
     }
+    if (g_sample.screensLive > 0 && !gfxUiAutoPressEnabled() &&
+        !gfxPerCallLog() && !uiControlHasPendingRequests()) {
+        return;
+    }
     g_lastWalkFrame = frame;
 
     const uintptr_t g = raceStateResolveGlobal();
@@ -1218,6 +1222,18 @@ void readRequestFile() {
 }
 
 }  // namespace
+
+bool uiControlHasPendingRequests() {
+    if (!g_requestsRead) {
+        readRequestFile();
+    }
+    for (int i = 0; i < g_requestCount; ++i) {
+        if (!g_requests[i].served) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool uiControlNextRequest(UiControl* out) {
     if (!g_requestsRead) {

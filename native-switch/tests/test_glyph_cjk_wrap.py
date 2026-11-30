@@ -253,7 +253,7 @@ def main() -> int:
 
     # The port's own upper bound on a wrap width. It is the one place where a
     # LARGE width silently turns wrapping off, so the test pins its value.
-    assert "kMaxWrapWidth = 4096.f" in source, (
+    assert "kMaxWrapWidth = 4096.f" in header, (
         "the port's maximum wrap width is no longer 4096.f, so a guest wrap "
         "width above it would stop wrapping without saying so")
 

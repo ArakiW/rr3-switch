@@ -1,6 +1,7 @@
 #include "rr3/guest_touch.hpp"
 
 #include "rr3/elf_preflight.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/recovery_guard.hpp"
 
 #include <switch.h>
@@ -362,7 +363,7 @@ int g_queueTail = 0;
 
 // How often the control file is read. NOT every frame: the card is emulated
 // and every read is a card access on the frame-loop thread.
-constexpr unsigned kControlPollEveryFrames = 3;
+constexpr unsigned kControlPollEveryFrames = 15;
 // How many polls to wait before looking for the control file again when it
 // is not there. The file is OPTIONAL, so a failed open is the normal case and
 // must not cost a card access on every poll.
@@ -397,6 +398,7 @@ bool g_controlInjectedThisFrame = false;
 // this a synthetic finger injected on pump 2 reached the guest while a
 // control file was on the card.
 bool g_controlPolledOnce = false;
+bool g_controlYieldedToHuman = false;
 // The port's frame counter. The frame loop pumps input once per iteration,
 // so this counts the guest's frames to within one.
 unsigned g_pumpCount = 0;
@@ -559,7 +561,6 @@ void drainControlFile() {
         g_controlFilePresent = false;
         return;
     }
-    g_controlFilePresent = true;
     if (!g_armed) {
         g_armed = true;
         char detail[320];
@@ -657,6 +658,7 @@ void drainControlFile() {
             g_controlConsumed += cursor - (length + 1);
             break;
         }
+        g_controlFilePresent = true;
         char detail[192];
         std::snprintf(detail, sizeof(detail),
                       "queued x=%d y=%d action=%s id=%d due=%d", event.x,
@@ -686,6 +688,7 @@ bool prepareGuestTouchInput() {
     g_controlHaveSignature = false;
     g_controlFilePresent = false;
     g_controlPolledOnce = false;
+    g_controlYieldedToHuman = false;
     g_pumpCount = 0;
     g_queueHead = 0;
     g_queueTail = 0;
@@ -781,9 +784,12 @@ void injectGuestTouchEvent(void* jniEnvironment, void* activityObject,
                   static_cast<unsigned long long>(state.touchObject),
                   state.paused, state.focus, state.enabled, state.pointerId,
                   state.x, state.y, state.down);
-    appendGuestBootLine(kTouchLogPath,
-                        phase != nullptr ? phase : "touch-inject", 941,
-                        static_cast<unsigned long long>(fnAddress), detail);
+    if (phase == nullptr || std::strcmp(phase, "touch-hw-inject") != 0 ||
+        rr3::gfxPerCallLog()) {
+        appendGuestBootLine(kTouchLogPath,
+                            phase != nullptr ? phase : "touch-inject", 941,
+                            static_cast<unsigned long long>(fnAddress), detail);
+    }
 }
 
 bool guestTouchControlFilePresent() {
@@ -802,12 +808,29 @@ bool guestTouchControlHasPolled() {
     return g_controlPolledOnce;
 }
 
+void yieldGuestTouchControlToHuman() {
+    if (g_controlYieldedToHuman) {
+        return;
+    }
+    g_controlYieldedToHuman = true;
+    g_controlFilePresent = false;
+    g_controlInjectedThisFrame = false;
+    g_queueHead = 0;
+    g_queueTail = 0;
+    logControl("touch-control-yield",
+               "human finger touched screen; yielding rr3-touch.txt to hardware touch");
+}
+
+bool guestTouchControlYieldedToHuman() {
+    return g_controlYieldedToHuman;
+}
+
 void pumpGuestTouchInput(void* jniEnvironment, void* activityObject) {
     // Cleared first, and before the early-out below: this flag says "the
     // file control injected in THIS frame", and the hardware path is pumped
     // right after this one, in the same frame.
     g_controlInjectedThisFrame = false;
-    if (!g_ready || jniEnvironment == nullptr) {
+    if (!g_ready || jniEnvironment == nullptr || g_controlYieldedToHuman) {
         return;
     }
     ++g_pumpCount;

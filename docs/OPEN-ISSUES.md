@@ -4986,16 +4986,19 @@ THE SAME ARCHIVE.**
 
 - **THE GAME POPS AN ERROR DIALOG.**  `gate-show-message ... title='Error'
   body='EngineRamp::Load() failed to load audio/Vehicles'` -- 32 times a
-  round, once per car.  The game wants
-  `audio/Vehicles/v8_10/id_303_accel.decomp` (a content version and a car
-  id), and the shipped data has `audio/Vehicles/bmw_m3_coupe/BMW_M3_GTS_ENG_Accel.decomp`
-  (a model name).  **=> THE GAME'S LOOKUP PATH AND THE SHIPPED LAYOUT ARE
-  TWO DIFFERENT NAMING SCHEMES.**  The game's own asset list
-  (`asset_list_audio.txt`, 325 entries) matches the shipped files
-  exactly -- 325 entries, 325 files -- so the list is not the broken part;
-  the game builds this particular path itself.  **=> THIS IS A DATA-NAMING
-  GAP, NOT A RESOLVER BUG**, and it is the visible symptom of the audio
-  work that is still to be done.
+  round. **Correction for the hybrid volume:** the 325-entry list previously
+  cited here belongs to different data. In the hybrid core.romfs all 909
+  audio-list entries exist; all 692 engine recipes reference an existing WAV
+  in the same directory. In particular, the guest stat results for
+  v8_10/id_303_accel.decomp and id_303_decel.decomp (3418 and 4880 bytes)
+  match the exact volume members. In the fmodpool1 archive, lines 164778
+  through 164797 then report a full-path failure before EngineRamp fails.
+  Do not manufacture car-name aliases. The guest does not import realpath:
+  its internal candidate check calls stat at 0x12a4c08 and reads mode at
+  sp+0x10 (0x12a4c3c). The former encoder put inode there and mode at +0x18.
+  The guest could therefore reject a regular file despite the correct size at
+  +0x30. The shared stat/lstat encoder now places mode at +0x10. The native
+  regression fails on the previous encoder; race playback is a separate check.
 - **THE AUDIO SUBSYSTEM'S STATE IS NOW VISIBLE IN EVERY ROUND.**  Before
   this, the only trace of the FMOD layer was one log line per session; the
   round summary could not say whether the API worked.  It can now.

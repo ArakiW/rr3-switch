@@ -15,6 +15,7 @@
 #include "rr3/guest_input_doors.hpp"
 
 #include "rr3/elf_preflight.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/guest_frame_capture.hpp"
 #include "rr3/guest_touch.hpp"
 #include "rr3/recovery_guard.hpp"
@@ -562,6 +563,9 @@ unsigned int dpadMask(const int* buttons) {
 // a diagnostic that can crash the run it is measuring is worse than no
 // diagnostic.
 void captureFrame(unsigned long long frame) {
+    if (!gfxFrameCaptureEnabled()) {
+        return;
+    }
     static unsigned char* pixels = nullptr;
     if (pixels == nullptr) {
         pixels = static_cast<unsigned char*>(
@@ -636,8 +640,7 @@ bool virtualPadForFrame(unsigned long long frame, VirtualPadState* out) {
 void probeGuestInputDoors(unsigned long long frame,
                           const GuestPushedInput* pushed,
                           uintptr_t setJoystickExport) {
-    // Rate limited: one line every 30 frames, plus one whenever the pushed
-    // state changes (so a steering change is never missed).
+    // Keep a heartbeat in normal play. Detailed traces also record changes.
     static unsigned long long s_lastLoggedFrame = 0;
     static unsigned int s_lastPushedButtons = 0;
     static bool s_lastValid = false;
@@ -707,7 +710,8 @@ void probeGuestInputDoors(unsigned long long frame,
         --s_capturePending;
     }
 
-    if (!changed && frame < s_lastLoggedFrame + 30ULL) {
+    if (s_lastLoggedFrame != 0 && frame < s_lastLoggedFrame + 30ULL &&
+        (!changed || !gfxPerCallLog())) {
         return;
     }
     s_lastLoggedFrame = frame;
@@ -815,7 +819,9 @@ void probeGuestInputDoors(unsigned long long frame,
         touch.pointerId, touch.x, touch.y,
         virtualPadControlFilePresent() ? 1 : 0, virtualPadStepCount());
 
-    appendGuestBootLine(kGuestViewLogPath, "input-door", 945, 0, detail);
+    if (gfxPerCallLog()) {
+        appendGuestBootLine(kGuestViewLogPath, "input-door", 945, 0, detail);
+    }
 }
 
 }  // namespace rr3

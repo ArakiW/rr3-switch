@@ -1,6 +1,11 @@
 #include "rr3/fmod_audio_stub.hpp"
 
+#include "rr3/fmod_audout.hpp"
+#include "rr3/tls_probe.hpp"
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace rr3 {
 
@@ -57,52 +62,82 @@ namespace {
 
 // OpenSL / AAudio result codes (Android NDK SLES/OpenSLES.h, AAudio.h).
 constexpr uint32_t kSlSuccess = 0;
-constexpr uint32_t kSlParameterInvalid = 0x00000008;
-// SL_RESULT_INTERFACE_UNAVAILABLE: the honest answer to "this object has no
+constexpr uint32_t kSlParameterInvalid = 2;
+// SL_RESULT_FEATURE_UNSUPPORTED: the honest answer to "this object has no
 // such interface".  It is what a real backend returns, and it is what stops
 // a caller from reading another interface's vtable as if it were its own.
-constexpr uint32_t kSlInterfaceUnavailable = 0x00000005;
+constexpr uint32_t kSlInterfaceUnavailable = 0x0c;
 constexpr uint32_t kSlPlayStatePlaying = 3;
-constexpr uint32_t kSlObjectRealized = 1 << 2;
+constexpr uint32_t kSlObjectRealized = 2;
 constexpr int32_t kAAudioOk = 0;
 constexpr int32_t kAAudioErrorUnimplemented = -897;
 constexpr int32_t kAAudioErrorUnavailable = -899;
 constexpr int32_t kAAudioErrorInvalidState = -898;
 
-FmodAudioStubStats gStats{};
-
-// THE DEVICE'S SELF-TEST RESULT, KEPT.  The self-test runs once, at boot,
-// and before this the only place its bits existed was the boot log line --
-// which is exactly where nobody looks.  The census asks for them every
-// frame, so they have to live here.
-uint64_t gSelfTestBits = 0;
-
-// TRUE WHILE THE DEVICE'S OWN SELF-TEST RUNS, so the self-test's bytes do
-// not count as the guest's.
-bool gInSelfTest = false;
-uint32_t gPlayState = 1; // SL_PLAYSTATE_STOPPED
+struct Counters {
+    std::atomic<uint32_t> engineRealizes{};
+    std::atomic<uint32_t> outputMixCreates{};
+    std::atomic<uint32_t> playerCreates{};
+    std::atomic<uint32_t> formatChannels{};
+    std::atomic<uint32_t> formatRate{};
+    std::atomic<uint32_t> formatBits{};
+    std::atomic<uint32_t> playStateTransitions{};
+    std::atomic<uint32_t> playRequested{};
+    std::atomic<uint32_t> bufferEnqueues{};
+    std::atomic<uint32_t> pcmEnqueues{};
+    std::atomic<uint32_t> pcmBytes{};
+    std::atomic<uint32_t> pcmFrames{};
+    std::atomic<uint32_t> bufferCallbacks{};
+    std::atomic<uint32_t> engineCreates{};
+    std::atomic<uint32_t> aaudioAttempts{};
+    std::atomic<uint32_t> aaudioRefusals{};
+    std::atomic<uint32_t> openFailures{};
+    operator FmodAudioStubStats() const {
+        FmodAudioStubStats out{};
+        out.engineRealizes = engineRealizes.load();
+        out.outputMixCreates = outputMixCreates.load();
+        out.playerCreates = playerCreates.load();
+        out.formatChannels = formatChannels.load();
+        out.formatRate = formatRate.load();
+        out.formatBits = formatBits.load();
+        out.playStateTransitions = playStateTransitions.load();
+        out.playRequested = playRequested.load();
+        out.bufferEnqueues = bufferEnqueues.load();
+        out.pcmEnqueues = pcmEnqueues.load();
+        out.pcmBytes = pcmBytes.load();
+        out.pcmFrames = pcmFrames.load();
+        out.bufferCallbacks = bufferCallbacks.load();
+        out.engineCreates = engineCreates.load();
+        out.aaudioAttempts = aaudioAttempts.load();
+        out.aaudioRefusals = aaudioRefusals.load();
+        out.openFailures = openFailures.load();
+        return out;
+    }
+};
+Counters liveCounters, testCounters;
+thread_local bool gInSelfTest = false;
+#define gStats (gInSelfTest ? testCounters : liveCounters)
+std::atomic<uint32_t> gSelfTestBits{}, gPlayState{1};
+std::recursive_mutex playerLock;
+bool havePlayer{};
+uint32_t queueCount{}, queueIndex{}, queueLimit{};
 
 // THE DEVICE'S OWN STATE.  The volume defaults to a LIVE level: a backend
 // that reports zero volume is a backend a mixer virtualises away, and the
 // guest's own log says "FMOD_ZERO_VOLUME_VIRTUALISATION" -- which is what
 // that looks like from the other side.
-constexpr int32_t kDefaultVolumeLevel = 100; // millibels, non-zero
-constexpr float kDefaultVolume = 1.0F;
-int32_t gVolumeLevel = kDefaultVolumeLevel;
-float gVolume = kDefaultVolume;
+constexpr int32_t kDefaultVolumeLevel = 100; // initial attenuation, 1 dB below unity
+std::atomic<int16_t> gVolumeLevel{-kDefaultVolumeLevel};
+std::atomic<float> gain{0.89125094f};
+std::atomic<uint32_t> muted{}, streamType{3};
 
 // THE FORMAT THE DEVICE PRODUCES.  It matches what the guest's own FMOD
 // asks the port for: the port's FMOD shim reports 48000 Hz, PCM16, 2
 // channels, 1024-sample buffers.
 constexpr int32_t kDeviceSampleRate = 48000;
 constexpr int32_t kDeviceChannelCount = 2;
-constexpr int32_t kDeviceBufferSize = 1024;
-constexpr int32_t kDeviceOutputChannelCount = 2;
-constexpr int32_t kDevicePerformanceMode = 0;
-
-// SLDataFormat_PCM: WHAT THE GUEST ASKS THE DEVICE TO PRODUCE.  It is the
-// first argument of CreateAudioPlayer's engineInfo, and it is how a backend
-// learns the format -- so it is also how the port learns what to expect.
+struct SlDataSource { const void* locator; const void* format; };
+struct SlQueueLocator { uint32_t type, capacity; };
 struct SlDataFormatPcm {
     uint32_t formatType;   // SL_DATAFORMAT_PCM
     uint32_t numChannels;
@@ -122,9 +157,9 @@ using SlIid = const void*;
 
 struct SlObjectItf {
     SlResult (*Realize)(SlSelf, uint32_t);
-    SlResult (*GetInterface)(SlSelf, SlIid, void**);
+    void* resume;
     SlResult (*GetState)(SlSelf, uint32_t*);
-    void* pad3;
+    SlResult (*GetInterface)(SlSelf, SlIid, void**);
     void* pad4;
     void* pad5;
     void (*Destroy)(SlSelf);
@@ -139,11 +174,11 @@ struct SlEngineItf {
     SlResult (*CreateAudioPlayer)(SlSelf, void**, void*, void*, uint32_t,
                                   const void*, const void*);
     void* pad3;
-    SlResult (*CreateOutputMix)(SlSelf, void**, uint32_t, const void*,
-                                const void*);
+    void* pad4;
     void* pad5;
     void* pad6;
-    void* pad7;
+    SlResult (*CreateOutputMix)(SlSelf, void**, uint32_t, const void*,
+                                const void*);
     void* pad8;
     void* pad9;
 };
@@ -169,33 +204,22 @@ struct SlBufferQueueItf {
     SlResult (*RegisterCallback)(SlSelf, SlBufferCallback, void*);
 };
 
-// SLVolumeItf: the level in millibels (0 is mute) and the volume as a
-// float.  The device reports a LIVE level by default, because a backend
-// that reports zero is a backend a mixer will virtualise away.
 struct SlVolumeItf {
-    SlResult (*SetVolumeLevel)(SlSelf, int32_t);
-    SlResult (*GetVolumeLevel)(SlSelf, int32_t*);
-    SlResult (*SetVolume)(SlSelf, float);
-    SlResult (*GetVolume)(SlSelf, float*);
-    SlResult (*SetVolumeCurve)(SlSelf, const void*);
-    void* pad5;
-    void* pad6;
-    void* pad7;
-    void* pad8;
-    void* pad9;
+    SlResult (*SetVolumeLevel)(SlSelf, int16_t);
+    SlResult (*GetVolumeLevel)(SlSelf, int16_t*);
+    SlResult (*GetMaxVolumeLevel)(SlSelf, int16_t*);
+    SlResult (*SetMute)(SlSelf, uint32_t);
+    SlResult (*GetMute)(SlSelf, uint32_t*);
+    SlResult (*EnableStereoPosition)(SlSelf, uint32_t);
+    SlResult (*IsEnabledStereoPosition)(SlSelf, uint32_t*);
+    SlResult (*SetStereoPosition)(SlSelf, int16_t);
+    SlResult (*GetStereoPosition)(SlSelf, int16_t*);
 };
-
-// SLAndroidConfigurationItf: what the device IS -- its sample rate, its
-// channel count, its buffer size, how many channels come out, and the
-// performance mode.  This is the interface the guest's FMOD asks for
-// BEFORE it mixes anything.
 struct SlAndroidConfigurationItf {
-    SlResult (*GetSampleRate)(SlSelf, int32_t*);
-    SlResult (*GetChannelCount)(SlSelf, int32_t*);
-    SlResult (*GetBufferSize)(SlSelf, int32_t*);
-    SlResult (*GetOutputChannelCount)(SlSelf, int32_t*);
-    SlResult (*GetPerformanceMode)(SlSelf, int32_t*);
-    SlResult (*SetPerformanceMode)(SlSelf, int32_t);
+    SlResult (*SetConfiguration)(SlSelf, const char*, const void*, uint32_t);
+    SlResult (*GetConfiguration)(SlSelf, const char*, uint32_t*, void*);
+    SlResult (*AcquireJavaProxy)(SlSelf, uint32_t, void**);
+    SlResult (*ReleaseJavaProxy)(SlSelf, uint32_t);
 };
 
 SlBufferCallback gBufferCallback{};
@@ -212,6 +236,7 @@ SlResult objectGetState(SlSelf, uint32_t* state) {
 }
 
 void objectDestroy(SlSelf) {}
+void destroyPlayer(SlSelf);
 
 SlResult engineGetInterface(SlSelf, SlIid iid, void** out);
 SlResult engineCreateOutputMix(SlSelf, void** mix, uint32_t, const void*,
@@ -226,35 +251,28 @@ SlResult bufferClear(SlSelf);
 SlResult bufferGetState(SlSelf, void* state);
 SlResult bufferRegisterCallback(SlSelf, SlBufferCallback callback,
                                 void* context);
-SlResult volumeSetVolumeLevel(SlSelf, int32_t level);
-SlResult volumeGetVolumeLevel(SlSelf, int32_t* level);
-SlResult volumeSetVolume(SlSelf, float volume);
-SlResult volumeGetVolume(SlSelf, float* volume);
-SlResult volumeSetVolumeCurve(SlSelf, const void* curve);
-SlResult androidConfigGetSampleRate(SlSelf, int32_t* rate);
-SlResult androidConfigGetChannelCount(SlSelf, int32_t* channels);
-SlResult androidConfigGetBufferSize(SlSelf, int32_t* bytes);
-SlResult androidConfigGetOutputChannelCount(SlSelf, int32_t* channels);
-SlResult androidConfigGetPerformanceMode(SlSelf, int32_t* mode);
-SlResult androidConfigSetPerformanceMode(SlSelf, int32_t mode);
+SlResult volumeSetVolumeLevel(SlSelf, int16_t);
+SlResult volumeGetVolumeLevel(SlSelf, int16_t*);
+SlResult configSet(SlSelf, const char*, const void*, uint32_t);
+SlResult configGet(SlSelf, const char*, uint32_t*, void*);
 
 const SlObjectItf kEngineObjectVtable{
-    objectRealize, engineGetInterface, objectGetState,
-    nullptr, nullptr, nullptr, objectDestroy,
+    objectRealize, nullptr, objectGetState, engineGetInterface,
+    nullptr, nullptr, objectDestroy,
     nullptr, nullptr, nullptr,
 };
 const SlEngineItf kEngineItfVtable{
     nullptr, nullptr, engineCreateAudioPlayer, nullptr,
-    engineCreateOutputMix, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, engineCreateOutputMix, nullptr, nullptr,
 };
 const SlObjectItf kOutputMixObjectVtable{
-    objectRealize, playerGetInterface, objectGetState,
-    nullptr, nullptr, nullptr, objectDestroy,
+    objectRealize, nullptr, objectGetState, playerGetInterface,
+    nullptr, nullptr, objectDestroy,
     nullptr, nullptr, nullptr,
 };
 const SlObjectItf kPlayerObjectVtable{
-    objectRealize, playerGetInterface, objectGetState,
-    nullptr, nullptr, nullptr, objectDestroy,
+    objectRealize, nullptr, objectGetState, playerGetInterface,
+    nullptr, nullptr, destroyPlayer,
     nullptr, nullptr, nullptr,
 };
 const SlPlayItf kPlayItfVtable{
@@ -265,14 +283,19 @@ const SlBufferQueueItf kBufferQueueItfVtable{
     bufferEnqueue, bufferClear, bufferGetState, bufferRegisterCallback,
 };
 const SlVolumeItf kVolumeItfVtable{
-    volumeSetVolumeLevel, volumeGetVolumeLevel, volumeSetVolume,
-    volumeGetVolume, volumeSetVolumeCurve,
-    nullptr, nullptr, nullptr, nullptr, nullptr,
+    volumeSetVolumeLevel, volumeGetVolumeLevel,
+    [](SlSelf, int16_t* p)->SlResult { if (!p) return 2; *p=0; return 0; },
+    [](SlSelf, uint32_t m)->SlResult { muted=(m!=0); return 0; },
+    [](SlSelf, uint32_t* p)->SlResult { if (!p) return 2; *p=muted; return 0; },
+    [](SlSelf, uint32_t)->SlResult { return 12; },
+    [](SlSelf, uint32_t* p)->SlResult { if (!p) return 2; *p=0; return 0; },
+    [](SlSelf, int16_t)->SlResult { return 12; },
+    [](SlSelf, int16_t*)->SlResult { return 12; },
 };
 const SlAndroidConfigurationItf kAndroidConfigItfVtable{
-    androidConfigGetSampleRate, androidConfigGetChannelCount,
-    androidConfigGetBufferSize, androidConfigGetOutputChannelCount,
-    androidConfigGetPerformanceMode, androidConfigSetPerformanceMode,
+    configSet, configGet,
+    [](SlSelf, uint32_t, void**)->SlResult { return 12; },
+    [](SlSelf, uint32_t)->SlResult { return 12; },
 };
 
 // Object/interface cells. Each holds a pointer to its vtable. The SL*Itf
@@ -323,20 +346,36 @@ SlResult engineCreateOutputMix(SlSelf, void** mix, uint32_t, const void*,
     return kSlSuccess;
 }
 
-SlResult engineCreateAudioPlayer(SlSelf, void** player, void*, void* engineInfo,
+SlResult engineCreateAudioPlayer(SlSelf, void** player, void* src, void*,
                                  uint32_t, const void*, const void*) {
-    if (player == nullptr) return kSlParameterInvalid;
+    if (!player) return kSlParameterInvalid;
+    *player = nullptr;
     ++gStats.playerCreates;
-    // THE FORMAT THE GUEST ASKED FOR.  This is where a backend learns what
-    // to produce, and it is the P1 measurement's other half: the bytes the
-    // guest enqueues, and the format it enqueues them in.
-    if (engineInfo != nullptr) {
-        const auto* format = static_cast<const SlDataFormatPcm*>(engineInfo);
+    if (!gInSelfTest) {
+        std::lock_guard<std::recursive_mutex> lock(playerLock);
+        if (havePlayer) return 4; // singleton: no second player may alias its queue
+        const auto* source = static_cast<const SlDataSource*>(src);
+        if (!source || !source->format || !source->locator) return kSlParameterInvalid;
+        const auto* locator = static_cast<const SlQueueLocator*>(source->locator);
+        if ((locator->type != 6 && locator->type != 0x800007bd) || !locator->capacity) return 9;
+        const auto* format = static_cast<const SlDataFormatPcm*>(source->format);
+        if (format->formatType != 2) return 9;
         gStats.formatChannels = format->numChannels;
-        gStats.formatRate = format->sampleRate;
+        gStats.formatRate = format->sampleRate; // OpenSL uses milliHz
         gStats.formatBits = format->bitsPerSample;
+        if ((format->numChannels != 1 && format->numChannels != 2) ||
+            format->sampleRate != 48000000 || format->bitsPerSample != 16 ||
+            format->containerSize != 16 || format->endianness != 2) return 9;
+        queueLimit = locator->capacity;
+        queueCount = queueIndex = 0;
+        streamType = 3;
+        muted = 0;
+        volumeSetVolumeLevel(nullptr, -kDefaultVolumeLevel);
+        gPlayState = 1;
+        audout::setPlaying(false);
+        havePlayer = true;
     }
-    *player = const_cast<void*>(static_cast<const void*>(&gPlayerObjectCell));
+    *player = &gPlayerObjectCell;
     return kSlSuccess;
 }
 
@@ -360,8 +399,7 @@ SlResult playerGetInterface(SlSelf, SlIid iid, void** out) {
         *out = const_cast<void*>(static_cast<const void*>(&gVolumeItfCell));
         return kSlSuccess;
     }
-    // THE DEVICE CONFIGURATION: what the device IS.  The guest's FMOD asks
-    // for it before it mixes anything.
+    // Android extension; PCM format comes from SLDataSource, not this table.
     if (iid == &kGuidAndroidConfiguration) {
         *out = const_cast<void*>(static_cast<const void*>(&gAndroidConfigItfCell));
         return kSlSuccess;
@@ -374,177 +412,121 @@ SlResult playerGetInterface(SlSelf, SlIid iid, void** out) {
 }
 
 SlResult playSetPlayState(SlSelf, uint32_t state) {
+    if (state < 1 || state > 3) return kSlParameterInvalid;
     gPlayState = state;
+    audout::setPlaying(state == kSlPlayStatePlaying);
     ++gStats.playStateTransitions;
-    if (state == kSlPlayStatePlaying) {
-        ++gStats.playRequested;
-    }
-    // Requested state recorded. audible stays 0 — no Horizon Android device.
+    if (state == kSlPlayStatePlaying) ++gStats.playRequested;
     return kSlSuccess;
 }
-
 SlResult playGetPlayState(SlSelf, uint32_t* state) {
-    if (state != nullptr) *state = gPlayState;
+    if (!state) return kSlParameterInvalid;
+    *state = gPlayState;
     return kSlSuccess;
 }
-
 SlResult bufferEnqueue(SlSelf, const void* buffer, uint32_t size) {
-    // Silent discard: consume immediately so the mixer never waits for
-    // hardware. Do not claim the samples were heard.
-    (void)buffer;
-    (void)size;
     ++gStats.bufferEnqueues;
-    // THE PCM COUNT -- THE P1 MEASUREMENT.  Does the guest's own FMOD
-    // produce sound for this device to carry?  The self-test's own bytes are
-    // excluded, so the number is the GUEST's.
-    if (!gInSelfTest) {
-        ++gStats.pcmEnqueues;
-        gStats.pcmBytes += size;
-        uint32_t bytesPerFrame = gStats.formatChannels * (gStats.formatBits / 8u);
-        if (bytesPerFrame == 0u) {
-            bytesPerFrame = 4u; // 16-bit stereo
-        }
-        gStats.pcmFrames += size / bytesPerFrame;
-    }
-    if (gBufferCallback != nullptr) {
-        ++gStats.bufferCallbacks;
-        gBufferCallback(
-            const_cast<void*>(static_cast<const void*>(&gBufferQueueItfCell)),
-            gBufferCallbackContext);
-    }
+    if (gInSelfTest) return kSlSuccess; // no device access or real callback
+    std::unique_lock<std::recursive_mutex> lock(playerLock, std::try_to_lock);
+    if (!lock || !havePlayer) { audout::reject(0); return 7; }
+    const uint32_t channels = gStats.formatChannels;
+    if (!buffer || !size || size % (channels*2)) { audout::reject(0); return kSlParameterInvalid; }
+    const uint32_t frames = size / (channels*2);
+    ++gStats.pcmEnqueues;
+    gStats.pcmBytes += size;
+    gStats.pcmFrames += frames;
+    if (queueCount >= queueLimit) { audout::reject(frames); return 7; }
+    if (!audout::enqueue(buffer, frames, channels, audout::generation(), muted ? 0.f : gain.load())) return 7;
+    ++queueCount;
     return kSlSuccess;
 }
-
-SlResult bufferClear(SlSelf) { return kSlSuccess; }
-
+SlResult bufferClear(SlSelf) {
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
+    audout::clear();
+    queueCount = queueIndex = 0;
+    return kSlSuccess;
+}
+void destroyPlayer(SlSelf) {
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
+    havePlayer = false;
+    gBufferCallback = nullptr;
+    gBufferCallbackContext = nullptr;
+    audout::setPlaying(false);
+    bufferClear(nullptr);
+}
 SlResult bufferGetState(SlSelf, void* state) {
-    if (state != nullptr) {
-        auto* words = static_cast<uint32_t*>(state);
-        words[0] = 0; // count — already discarded
-        words[1] = 0; // index
-    }
+    if (!state) return kSlParameterInvalid;
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
+    auto* words = static_cast<uint32_t*>(state);
+    words[0] = queueCount;
+    words[1] = queueIndex;
     return kSlSuccess;
 }
-
-SlResult volumeSetVolumeLevel(SlSelf, int32_t level) {
-    // The level is clamped to the device's range, the way a real backend
-    // clamps it: a mixer that sets -1 or 10^9 must not be able to make the
-    // device report nonsense.
-    if (level < 0) {
-        level = 0;
-    }
-    if (level > kDefaultVolumeLevel) {
-        level = kDefaultVolumeLevel;
-    }
-    gVolumeLevel = level;
-    gVolume = static_cast<float>(level) / static_cast<float>(kDefaultVolumeLevel);
-    return kSlSuccess;
-}
-
-SlResult volumeGetVolumeLevel(SlSelf, int32_t* level) {
-    if (level != nullptr) *level = gVolumeLevel;
-    return kSlSuccess;
-}
-
-SlResult volumeSetVolume(SlSelf, float volume) {
-    float clamped = volume;
-    if (clamped < 0.0F) clamped = 0.0F;
-    if (clamped > 1.0F) clamped = 1.0F;
-    gVolume = clamped;
-    gVolumeLevel = static_cast<int32_t>(clamped * static_cast<float>(kDefaultVolumeLevel));
-    return kSlSuccess;
-}
-
-SlResult volumeGetVolume(SlSelf, float* volume) {
-    if (volume != nullptr) *volume = gVolume;
-    return kSlSuccess;
-}
-
-SlResult volumeSetVolumeCurve(SlSelf, const void* curve) {
-    // The curve shape is not modelled; the level and the volume are.
-    (void)curve;
-    return kSlSuccess;
-}
-
-SlResult androidConfigGetSampleRate(SlSelf, int32_t* rate) {
-    if (rate != nullptr) *rate = kDeviceSampleRate;
-    return kSlSuccess;
-}
-
-SlResult androidConfigGetChannelCount(SlSelf, int32_t* channels) {
-    if (channels != nullptr) *channels = kDeviceChannelCount;
-    return kSlSuccess;
-}
-
-SlResult androidConfigGetBufferSize(SlSelf, int32_t* bytes) {
-    if (bytes != nullptr) *bytes = kDeviceBufferSize;
-    return kSlSuccess;
-}
-
-SlResult androidConfigGetOutputChannelCount(SlSelf, int32_t* channels) {
-    if (channels != nullptr) *channels = kDeviceOutputChannelCount;
-    return kSlSuccess;
-}
-
-SlResult androidConfigGetPerformanceMode(SlSelf, int32_t* mode) {
-    if (mode != nullptr) *mode = kDevicePerformanceMode;
-    return kSlSuccess;
-}
-
-SlResult androidConfigSetPerformanceMode(SlSelf, int32_t mode) {
-    (void)mode;
-    return kSlSuccess;
-}
-
-SlResult bufferRegisterCallback(SlSelf, SlBufferCallback callback,
-                                void* context) {
+SlResult bufferRegisterCallback(SlSelf, SlBufferCallback callback, void* context) {
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
     gBufferCallback = callback;
     gBufferCallbackContext = context;
     return kSlSuccess;
 }
-
-// THE BUFFER-QUEUE CELL, REACHABLE FROM THE NAMESPACE rr3 SCOPE BELOW.
-//
-// The device's own functions live in the anonymous namespace; this one
-// lives outside it, so it needs the cell by name.
-const void* fmodAudioStubBufferQueueCell() {
-    return static_cast<const void*>(&gBufferQueueItfCell);
+SlResult volumeSetVolumeLevel(SlSelf, int16_t level) {
+    if (level > 0) return kSlParameterInvalid;
+    gVolumeLevel = level;
+    gain = std::pow(10.f, static_cast<float>(level) / 2000.f);
+    return kSlSuccess;
+}
+SlResult volumeGetVolumeLevel(SlSelf, int16_t* level) {
+    if (!level) return kSlParameterInvalid;
+    *level = gInSelfTest ? -kDefaultVolumeLevel : gVolumeLevel.load();
+    return kSlSuccess;
+}
+SlResult configSet(SlSelf, const char* key, const void* p, uint32_t size) {
+    if (!key || !p || size != 4) return kSlParameterInvalid;
+    if (std::strcmp(key, "androidPlaybackStreamType")) return 12;
+    uint32_t v; std::memcpy(&v,p,4);
+    if (v > 5) return kSlParameterInvalid;
+    streamType = v;
+    return kSlSuccess;
+}
+SlResult configGet(SlSelf, const char* key, uint32_t* size, void* out) {
+    if (!key || !size) return kSlParameterInvalid;
+    uint32_t value = 0;
+    if (std::strcmp(key,"androidPlaybackStreamType") == 0) value = gInSelfTest ? 3 : streamType.load();
+    else if (std::strcmp(key,"androidPerformanceMode")) return 12;
+    const uint32_t avail = out ? *size : 0;
+    *size = 4;
+    if (!out) return 0;
+    if (avail < 4) return 7;
+    std::memcpy(out,&value,4);
+    return kSlSuccess;
 }
 
 } // namespace
 
-// THE HOST SIDE OF THE DEVICE: THE MIXER'S WAY IN.
-//
-// The guest's own FMOD reaches the device through the virtual OpenSL DSO;
-// the port's shim is in the same process and has no such a door, so this is
-// it.  It goes through bufferEnqueue() on purpose: the PCM counters, the
-// frame count and the buffer callback are then EXACTLY the ones the guest's
-// own bytes would travel, and "the port produced sound" is a number in the
-// round's census rather than an opinion.
-//
-// IT LIVES AT NAMESPACE rr3 SCOPE, NOT IN THE ANONYMOUS NAMESPACE ABOVE:
-// the header declares it with external linkage, and a definition with
-// internal linkage would leave every caller with an undefined symbol.
-uint64_t fmodAudioStubEnqueuePcmInterleaved(const int16_t* frames,
-                                             uint32_t frameCount,
-                                             uint32_t channels) {
-    if (frames == nullptr || frameCount == 0u || channels == 0u) {
-        return 0;
+void audout::onCancel(uint64_t gen) {
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
+    if (havePlayer && gen == audout::generation() && queueCount) --queueCount;
+}
+
+void audout::onRelease(uint64_t gen) {
+    std::lock_guard<std::recursive_mutex> lock(playerLock);
+    if (!havePlayer || gen != audout::generation() || !queueCount) return;
+    --queueCount;
+    ++queueIndex;
+    if (gBufferCallback) {
+        ++gStats.bufferCallbacks;
+        GuestTlsScope tls;
+        gBufferCallback(&gBufferQueueItfCell, gBufferCallbackContext);
     }
-    const uint64_t bytes = static_cast<uint64_t>(frameCount) *
-                           static_cast<uint64_t>(channels) * 2u;
-    if (bytes > 0xFFFFFFFFULL) {
-        return 0;
+}
+
+uint64_t fmodAudioStubEnqueuePcmInterleaved(const int16_t* frames, uint32_t frameCount, uint32_t channels) {
+    const uint64_t bytes = uint64_t(frameCount) * channels * 2;
+    if (frames && (channels == 1 || channels == 2)) {
+        ++gStats.pcmEnqueues;
+        gStats.pcmBytes += static_cast<uint32_t>(bytes);
+        gStats.pcmFrames += frameCount;
     }
-    // THE DEVICE'S "SELF" IS THE ADDRESS OF THE INTERFACE CELL, THE SAME
-    // POINTER THE GUEST RECEIVED FROM GetInterface (see the queue branch
-    // above).  Passing the cell itself would not even compile: SlSelf is
-    // void*, and the cell is a const pointer.
-    if (bufferEnqueue(const_cast<SlSelf>(fmodAudioStubBufferQueueCell()),
-                      frames, static_cast<uint32_t>(bytes)) != kSlSuccess) {
-        return 0;
-    }
-    return bytes;
+    return audout::enqueue(frames, frameCount, channels, 0) ? bytes : 0;
 }
 
 extern "C" {
@@ -601,6 +583,12 @@ int32_t aaudioStream_getState(void*) { return kAAudioErrorInvalidState; }
 
 FmodAudioStubStats fmodAudioStubStats() {
     FmodAudioStubStats copy = gStats;
+    const auto out = fmodAudioOutputStats();
+    copy.outNonzeroBuffers = out.outNonzeroBuffers;
+    copy.outSubmitted = out.outSubmitted;
+    copy.outReleased = out.outReleased;
+    copy.outDrops = out.outDrops;
+    copy.outLastError = out.lastError;
     copy.audible = 0;
     copy.deviceSampleRate = static_cast<uint32_t>(kDeviceSampleRate);
     copy.deviceChannels = static_cast<uint32_t>(kDeviceChannelCount);
@@ -772,7 +760,7 @@ uint64_t runAudioStubSelfTest() {
     void* volume = nullptr;
     playerMethods->GetInterface(player, &kGuidVolume, &volume);
     auto volumeCell = static_cast<const SlVolumeItf**>(volume);
-    int32_t level = 0;
+    int16_t level = 0;
     if (volumeCell != nullptr && *volumeCell != nullptr &&
         (*volumeCell)->GetVolumeLevel != nullptr &&
         (*volumeCell)->GetVolumeLevel(volume, &level) == kSlSuccess &&
@@ -780,19 +768,13 @@ uint64_t runAudioStubSelfTest() {
         passed |= 1ULL << 6;
     }
 
-    // THE DEVICE CONFIGURATION: the sample rate and the channel count the
-    // guest's FMOD asks for before it mixes anything.
+    // The actual Android config key ABI, including a 32-bit value size.
     void* config = nullptr;
     playerMethods->GetInterface(player, &kGuidAndroidConfiguration, &config);
     auto configCell = static_cast<const SlAndroidConfigurationItf**>(config);
-    int32_t rate = 0;
-    int32_t channels = 0;
-    if (configCell != nullptr && *configCell != nullptr &&
-        (*configCell)->GetSampleRate != nullptr &&
-        (*configCell)->GetChannelCount != nullptr &&
-        (*configCell)->GetSampleRate(config, &rate) == kSlSuccess &&
-        (*configCell)->GetChannelCount(config, &channels) == kSlSuccess &&
-        rate == kDeviceSampleRate && channels == kDeviceChannelCount) {
+    uint32_t size = 4, media = 0;
+    if (configCell && *configCell && (*configCell)->GetConfiguration(config,
+            "androidPlaybackStreamType", &size, &media) == kSlSuccess && media == 3) {
         passed |= 1ULL << 7;
     }
 

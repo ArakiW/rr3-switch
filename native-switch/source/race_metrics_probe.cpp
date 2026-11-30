@@ -50,6 +50,7 @@
 #include "rr3/race_metrics_probe.hpp"
 
 #include "rr3/elf_preflight.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/member_value_store.hpp"
 #include "rr3/race_state_probe.hpp"
 #include "rr3/recovery_guard.hpp"
@@ -172,6 +173,9 @@ int32_t telemetrySpeed(int32_t raw) {
 void logRaceMetrics(unsigned long long frame, const RaceMetricsValueSample& sample,
                     const member_value_store::Lookup* laps,
                     const member_value_store::Lookup* topspeed) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     char status[160];
     if (sample.ok) {
         std::snprintf(status, sizeof(status), "ok=1");
@@ -357,7 +361,7 @@ void pumpRaceMetricsProbe(unsigned long long frame) {
             lapsSlot = slot;
         }
     }
-    {
+    if (gfxPerCallLog()) {
         char detail[1024];
         // THE REGISTRY ITSELF, so a reader can see whether the port is
         // looking at the right structure: the four seeds and the four tables

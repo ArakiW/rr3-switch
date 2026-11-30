@@ -69,18 +69,24 @@
 
 #include "rr3/elf_preflight.hpp"
 #include "rr3/gamepad.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/raw_hid.hpp"
 #include "rr3/guest_action.hpp"
+#include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_input_doors.hpp"
 #include "rr3/guest_touch.hpp"
 #include "rr3/guest_touch_hw.hpp"
+#include "rr3/guest_view_trace.hpp"
+#include "rr3/race_metrics_probe.hpp"
 #include "rr3/race_state_probe.hpp"
 #include "rr3/recovery_guard.hpp"
+#include "rr3/switch_platform.hpp"
 #include "rr3/ui_control_probe.hpp"
 #include "rr3/front_end_driver.hpp"
 
 #include <switch.h>
 
+#include <cmath>
 #include <cstdio>
 
 namespace rr3 {
@@ -127,6 +133,61 @@ constexpr u32 kNpadStyleSet =
 
 // The raw analogue trigger is 0x0..0x7FFF (hid.h:1094-1095).
 constexpr float kGcTriggerFull = 32767.0f;
+
+// In-race HUD shortcut taps triggered by physical controller buttons:
+//   Y / Minus (-) -> top-right Camera button (1240, 26 in 1280x720 view coords)
+//   Plus (+)      -> top-left Pause button   (  25, 25 in 1280x720 view coords)
+// Coordinates were measured directly from the 1280x720 live race HUD and scale
+// proportionally with gfxViewWidth() / gfxViewHeight().
+struct HudShortcutTap {
+    bool active{false};
+    int x{0};
+    int y{0};
+    unsigned int endFrame{0};
+    unsigned int cooldownUntil{0};
+};
+HudShortcutTap g_hudShortcut{};
+uint32_t g_prevCanonicalButtons = 0;
+
+void serviceHudShortcutTap(void* jniEnvironment, void* activityObject,
+                           unsigned int frame) {
+    if (!g_hudShortcut.active || frame < g_hudShortcut.endFrame) {
+        return;
+    }
+    g_hudShortcut.active = false;
+    injectGuestTouchEvent(jniEnvironment, activityObject,
+                          GuestTouchAction::End, 0,
+                          g_hudShortcut.x, g_hudShortcut.y,
+                          true, "hud-shortcut-up");
+}
+
+void triggerHudShortcutTap(void* jniEnvironment, void* activityObject,
+                           unsigned int frame, int refX1280, int refY720,
+                           const char* phase) {
+    if (g_hudShortcut.active || frame < g_hudShortcut.cooldownUntil ||
+        !guestTouchInputReady()) {
+        return;
+    }
+    const int viewW = gfxViewWidth() > 0 ? gfxViewWidth() : 1280;
+    const int viewH = gfxViewHeight() > 0 ? gfxViewHeight() : 720;
+    const int x = (refX1280 * viewW) / 1280;
+    const int y = (refY720 * viewH) / 720;
+    const GuestTouchState before = readGuestTouchState();
+    if (before.valid && before.down) {
+        injectGuestTouchEvent(jniEnvironment, activityObject,
+                              GuestTouchAction::Release, before.pointerId,
+                              before.x, before.y, false,
+                              "hud-shortcut-release");
+    }
+    injectGuestTouchEvent(jniEnvironment, activityObject,
+                          GuestTouchAction::Begin, 0, x, y,
+                          false, phase);
+    g_hudShortcut.active = true;
+    g_hudShortcut.x = x;
+    g_hudShortcut.y = y;
+    g_hudShortcut.endFrame = frame + 2u;
+    g_hudShortcut.cooldownUntil = frame + 14u;
+}
 
 // Java: void SetButtonValueJNI(int id, boolean pressed, int ordinal)
 using SetButtonFn = void (*)(void* env, void* self, int id, int pressed,
@@ -267,6 +328,9 @@ void loadGamepadMapping() {
 void logGamepadState(unsigned long long frame, const rr3::gamepad::State& canonical,
                      const rr3::gamepad::GuestState& guest, bool driving,
                      int mode) {
+    if (!rr3::gfxPerCallLog()) {
+        return;
+    }
     static unsigned long long s_lastLogged = 0;
     if (frame < s_lastLogged + 300ULL) {
         return;
@@ -355,7 +419,8 @@ void emitOrdinalButton(void* env, void* self, int id, int ordinal, bool pressed,
 
 void emitAxis(void* env, void* self, int id, float value, int axis,
               float* last) {
-    if (value > *last - 0.01f && value < *last + 0.01f) {
+    // Send neutral on release or disconnect even when the last value was small.
+    if (!rr3::gamepad::axisUpdateNeeded(value, *last)) {
         return;
     }
     *last = value;
@@ -396,6 +461,9 @@ float triggerValue(const PadState* pad, uint64_t held, uint64_t digitalMask,
 // trigger is not being delivered" are the same observation.
 void logTriggerState(unsigned long long frame, const PadState* pad,
                      uint64_t held) {
+    if (!rr3::gfxPerCallLog()) {
+        return;
+    }
     static unsigned long long s_lastLogged = 0;
     if (frame < s_lastLogged + 300ULL) {
         return;
@@ -629,6 +697,7 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     // card, and the hardware path stands down for it -- so the two never
     // inject in the same frame.
     pumpGuestTouchHardware(jniEnvironment, activityObject);
+    serviceHudShortcutTap(jniEnvironment, activityObject, g_frameCounter);
     // The guest's OWN action commands run here, and for the same reason the
     // input is pumped here: this is the frame-loop thread, just before the
     // guest's render call, so the guest's state is consistent and the call
@@ -750,43 +819,28 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     physical.lt = triggerValue(pad, held, HidNpadButton_ZL, 0);
     physical.rt = triggerValue(pad, held, HidNpadButton_ZR, 1);
 
-    const uint64_t kPhysicalButtons =
-        HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y |
-        HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZL |
-        HidNpadButton_ZR | HidNpadButton_Minus | HidNpadButton_Plus |
-        HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_Up |
-        HidNpadButton_Down | HidNpadButton_StickL | HidNpadButton_StickR;
+    rr3::gamepad::State canonical = rr3::gamepad::canonicalFromNpad(physical);
+    const bool startHeld =
+        (canonical.buttons & (1u << rr3::gamepad::kInStart)) != 0;
     const bool npadInUse =
-        (held & kPhysicalButtons) != 0 ||
-        physical.lx != 0.0f || physical.ly != 0.0f ||
-        physical.rx != 0.0f || physical.ry != 0.0f ||
-        physical.lt > 0.0f || physical.rt > 0.0f;
+        rr3::gamepad::hasControllerInput(canonical, g_gamepadMapping) || startHeld;
 
-    static bool s_npadEverPressed = false;
-    if (npadInUse) {
-        s_npadEverPressed = true;
-    }
-
-    // NON-NPAD CONTROLLER FALLBACK (RAW-HID)
-    //
-    // On a PC under an emulator, non-Switch controllers (Xbox 360/One/Elite,
-    // DualShock 4, DualSense, generic USB pads) are not reported as Npads.
-    // When the Npad reports no active buttons or sticks, poll raw HID devices.
-    // Keep raw HID fallback silent during Npad activity and at 15-frame cadence.
+    // Poll raw HID while the Npad is idle. Probe every 15 frames until a
+    // report is available, then poll each frame to catch the next input.
     rr3::raw_hid::RawHidDevice rawDev{};
     rr3::gamepad::NpadState rawPhysical{};
-    static bool s_lastRawActive = false;
+    static bool s_lastRawReport = false;
+    const bool rawReport =
+        !npadInUse && (s_lastRawReport || g_frameCounter % 15 == 0) &&
+        rr3::raw_hid::pollRawHidInput(&rawPhysical, &rawDev);
+    s_lastRawReport = rawReport;
     bool rawActive = false;
-    if (!npadInUse) {
-        if (s_lastRawActive || (g_frameCounter % 15 == 0)) {
-            rawActive = rr3::raw_hid::pollRawHidInput(&rawPhysical, &rawDev);
-            s_lastRawActive = rawActive;
-            if (rawActive) {
-                physical = rawPhysical;
-            }
+    if (rawReport) {
+        const auto rawCanonical = rr3::gamepad::canonicalFromNpad(rawPhysical);
+        rawActive = rr3::gamepad::hasControllerInput(rawCanonical, g_gamepadMapping);
+        if (rawActive) {
+            canonical = rawCanonical;
         }
-    } else {
-        s_lastRawActive = false;
     }
 
     // THE SCRIPT YIELDS TO THE HUMAN.
@@ -809,15 +863,7 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     // plugged in and left on the table must not steal the input from the
     // experiment, and a pad that is being rested on must not steal it from
     // the script either.
-    const bool physicalActive =
-        npadInUse || rawActive ||
-        physical.a || physical.b || physical.x || physical.y ||
-        physical.l || physical.r || physical.zl || physical.zr ||
-        physical.minus || physical.plus || physical.left || physical.right ||
-        physical.up || physical.down || physical.stickL || physical.stickR ||
-        physical.lx != 0.0f || physical.ly != 0.0f ||
-        physical.rx != 0.0f || physical.ry != 0.0f ||
-        physical.lt > 0.0f || physical.rt > 0.0f;
+    const bool physicalActive = npadInUse || rawActive;
     const bool scriptDrives = scriptedActive && !physicalActive;
     // What the script asked for, before anything can override it.  The
     // instrument compares this with what the guest actually got.
@@ -933,10 +979,227 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     //
     // THE PHYSICAL STATE ITSELF IS READ ABOVE, before the branch, because
     // the script branch has to know whether anyone is using a controller.
-    const rr3::gamepad::State canonical =
-        rr3::gamepad::canonicalFromNpad(physical);
     rr3::gamepad::GuestState guest;
     rr3::gamepad::applyMapping(g_gamepadMapping, canonical, &guest);
+
+    // '+' (canonical START) now pauses the game instead of quitting the app:
+    // forward it to BTN_START, and on rising edge during a live race also tap
+    // the HUD Pause icon (top-left). Pressing Y or '-' (Minus) during a live
+    // race taps the HUD Camera icon (top-right) to cycle camera views cleanly.
+    const uint32_t canonPressed = canonical.buttons & ~g_prevCanonicalButtons;
+    g_prevCanonicalButtons = canonical.buttons;
+    const bool canonStartHeld =
+        (canonical.buttons & (1u << rr3::gamepad::kInStart)) != 0;
+    if (canonStartHeld) {
+        guest.buttons |= (1u << kBtnStart);
+    }
+    const RaceStateSample& raceNow = raceStateSample();
+    const RaceMetricsValueSample& metricsNow = raceMetricsValueSample();
+    const bool inRaceNow = raceNow.metricsCount > 0 || raceNow.activeIndex >= 0 ||
+                           (metricsNow.ok && metricsNow.vptrOk);
+    {
+        // Pre-race "Driver Assists / 车手辅助" popup (DriverAssists.gui) is a
+        // touch-driven dialog whose orange "OK / 确定" button sits at (633, 578)
+        // in 1280x720 view coordinates. Allow gamepad A / B / ZR to dismiss it
+        // cleanly without blocking mid-race controls once dismissed.
+        static bool s_assistsTracked = false;
+        static double s_assistsOpenProgress = 0.0;
+        static bool s_assistsTapped = false;
+        static uint32_t s_assistsTapDraws = 0;
+        static uint32_t s_assistsLastDraws = 0;
+        static unsigned s_assistsStallFrames = 0;
+        static bool s_assistsWasStalled = false;
+
+        const bool assistsActive = guestDriverAssistsPopupActive();
+        if (!inRaceNow && assistsActive) {
+            clearGuestDriverAssistsPopup();
+            s_assistsTracked = false;
+            s_assistsTapped = false;
+        } else if (inRaceNow && assistsActive) {
+            const double curProgress =
+                (raceNow.metricsFound && raceNow.activeIndex >= 0 &&
+                 raceNow.activeIndex < raceNow.metricsCount)
+                    ? raceNow.metrics[raceNow.activeIndex].progress
+                    : 0.0;
+            const float curTimeF =
+                (raceNow.metricsFound && raceNow.activeIndex >= 0 &&
+                 raceNow.activeIndex < raceNow.metricsCount)
+                    ? raceNow.metrics[raceNow.activeIndex].totalTimeF
+                    : 0.0f;
+            const uint32_t curDraws = guestViewGlStats().drawElements;
+            if (!s_assistsTracked) {
+                s_assistsTracked = true;
+                s_assistsOpenProgress = curProgress;
+                s_assistsTapped = false;
+                s_assistsTapDraws = curDraws;
+                s_assistsLastDraws = curDraws;
+                s_assistsStallFrames = 0;
+                s_assistsWasStalled = false;
+            } else {
+                if (curDraws == s_assistsLastDraws) {
+                    if (s_assistsStallFrames < 60u) {
+                        ++s_assistsStallFrames;
+                    }
+                    if (s_assistsStallFrames >= 6u) {
+                        s_assistsWasStalled = true;
+                    }
+                } else {
+                    s_assistsStallFrames = 0;
+                }
+                s_assistsLastDraws = curDraws;
+            }
+            const double progDelta = curProgress - s_assistsOpenProgress;
+            const bool raceAdvanced =
+                curTimeF > 0.1f || progDelta > 5.0 || progDelta < -5.0;
+            const bool resumedAfterTap =
+                s_assistsTapped && s_assistsWasStalled &&
+                curDraws > s_assistsTapDraws + 50u;
+            if (raceAdvanced || resumedAfterTap) {
+                clearGuestDriverAssistsPopup();
+                s_assistsTracked = false;
+                s_assistsTapped = false;
+            } else {
+                constexpr uint32_t kAssistsDismissButtons =
+                    (1u << rr3::gamepad::kInA) | (1u << rr3::gamepad::kInB) |
+                    (1u << rr3::gamepad::kInR2);
+                if ((canonPressed & kAssistsDismissButtons) != 0) {
+                    triggerHudShortcutTap(jniEnvironment, activityObject,
+                                          g_frameCounter, 633, 578,
+                                          "hud-assists-ok");
+                    s_assistsTapped = true;
+                    s_assistsTapDraws = curDraws;
+                    // Suppress A/B button pass-through on this rising edge so
+                    // the dialog closes cleanly without triggering unintended
+                    // menu/back actions underneath.
+                    guest.buttons &= ~((1u << kBtnA) | (1u << kBtnB));
+                }
+            }
+        } else {
+            s_assistsTracked = false;
+            s_assistsTapped = false;
+        }
+    }
+    if (inRaceNow) {
+        constexpr uint32_t kCameraButtons =
+            (1u << rr3::gamepad::kInY) | (1u << rr3::gamepad::kInSelect);
+        if ((canonPressed & kCameraButtons) != 0) {
+            triggerHudShortcutTap(jniEnvironment, activityObject, g_frameCounter,
+                                  1240, 26, "hud-camera-down");
+        } else if ((canonPressed & (1u << rr3::gamepad::kInStart)) != 0) {
+            triggerHudShortcutTap(jniEnvironment, activityObject, g_frameCounter,
+                                  25, 25, "hud-pause-down");
+        }
+    }
+
+    // Switch SixAxis Gyro Steering (zero-drift gravity tilt) & Accel forwarding.
+    {
+        float gyroSteer = 0.0f;
+        float ax = 0.0f;
+        float ay = -9.81f;
+        float az = 0.0f;
+        if (sampleSwitchGyro(pad, &gyroSteer, &ax, &ay, &az)) {
+            if (switchPlatformSettings().gyroEnabled && inRaceNow &&
+                std::fabs(guest.axes[kAxisLThumbX]) < 0.14f) {
+                guest.axes[kAxisLThumbX] = gyroSteer;
+            }
+            if (guestAccelEnabled()) {
+                using UpdateAccelFn =
+                    void (*)(void* env, void* self, float x, float y, float z);
+                static UpdateAccelFn s_updateAccel = nullptr;
+                static bool s_accelResolved = false;
+                if (!s_accelResolved) {
+                    s_accelResolved = true;
+                    const uintptr_t addr = resolveMainImageExport(
+                        "Java_com_firemint_realracing_Input_updateAccelValues");
+                    if (addr != 0) {
+                        s_updateAccel = reinterpret_cast<UpdateAccelFn>(addr);
+                    }
+                }
+                if (s_updateAccel != nullptr) {
+                    s_updateAccel(jniEnvironment, activityObject, ax, ay, az);
+                }
+            }
+        }
+    }
+
+    // Telemetry-driven Switch HD Rumble (collisions, curbs, braking, road hum).
+    {
+        static bool s_hasPrevCarPos = false;
+        static int32_t s_prevCarX = 0;
+        static int32_t s_prevCarY = 0;
+        static int32_t s_prevCarZ = 0;
+        static float s_prevSpeedNorm = 0.0f;
+
+        if (inRaceNow && !guestDriverAssistsPopupActive()) {
+            float speedNorm = 0.0f;
+            float offTrackNorm = 0.0f;
+            if (raceNow.metricsFound && raceNow.activeIndex >= 0 &&
+                raceNow.activeIndex < raceNow.metricsCount) {
+                const RaceMetricsSample& m =
+                    raceNow.metrics[raceNow.activeIndex];
+                double metresPerFrame = 0.0;
+                if (m.positionPlausible) {
+                    if (s_hasPrevCarPos) {
+                        const double dx =
+                            static_cast<double>(m.carX - s_prevCarX) / 256.0;
+                        const double dy =
+                            static_cast<double>(m.carY - s_prevCarY) / 256.0;
+                        const double dz =
+                            static_cast<double>(m.carZ - s_prevCarZ) / 256.0;
+                        metresPerFrame =
+                            std::sqrt(dx * dx + dy * dy + dz * dz);
+                    }
+                    s_prevCarX = m.carX;
+                    s_prevCarY = m.carY;
+                    s_prevCarZ = m.carZ;
+                    s_hasPrevCarPos = true;
+                } else {
+                    s_hasPrevCarPos = false;
+                    // progressRate is in RR3 1/256-metre units per frame.
+                    metresPerFrame = std::fabs(m.progressRate) / 256.0;
+                }
+                // Typical top race speed ~95 m/s => ~1.60 m per 60 Hz frame.
+                speedNorm = platform::clampFloat(
+                    static_cast<float>(metresPerFrame / 1.60), 0.0f, 1.0f);
+
+                const double lat = (m.racingResidual >= 0.0)
+                                       ? m.racingResidual
+                                       : m.projDistance;
+                if (lat > 4.5 && lat < 35.0) {
+                    offTrackNorm = platform::clampFloat(
+                        static_cast<float>((lat - 4.5) / 6.0), 0.0f, 1.0f);
+                }
+            } else {
+                s_hasPrevCarPos = false;
+            }
+
+            float decelSpike = 0.0f;
+            if (s_prevSpeedNorm > 0.28f &&
+                (s_prevSpeedNorm - speedNorm) > 0.18f) {
+                decelSpike = platform::clampFloat(
+                    (s_prevSpeedNorm - speedNorm) * 2.4f, 0.0f, 1.0f);
+            }
+            s_prevSpeedNorm = speedNorm;
+
+            const float brakeIn =
+                (guest.axes[kAxisLTrigger] > 0.10f)
+                    ? guest.axes[kAxisLTrigger]
+                    : (((guest.buttons & (1u << kBtnX)) != 0) ? 1.0f : 0.0f);
+            const float throttleIn =
+                (guest.axes[kAxisRTrigger] > 0.10f)
+                    ? guest.axes[kAxisRTrigger]
+                    : (((guest.buttons & (1u << kBtnA)) != 0) ? 1.0f : 0.0f);
+
+            updateSwitchRumble(pad, true, false, speedNorm, decelSpike,
+                               offTrackNorm, brakeIn, throttleIn,
+                               g_frameCounter);
+        } else {
+            s_hasPrevCarPos = false;
+            s_prevSpeedNorm = 0.0f;
+            updateSwitchRumble(pad, false, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                               g_frameCounter);
+        }
+    }
 
     // THE CLOSED LOOP'S OVERRIDES, IN GUEST SPACE.
     //
@@ -1011,17 +1274,13 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
              kAxisLTrigger, &g_lastLt);
     emitAxis(jniEnvironment, activityObject, deviceId, guest.axes[kAxisRTrigger],
              kAxisRTrigger, &g_lastRt);
-    logGamepadState(g_frameCounter, canonical, guest, driving, mode);
-    logTriggerState(g_frameCounter, pad, held);
-    if (!npadInUse) {
-        rr3::raw_hid::logRawHidState(g_frameCounter, rawActive ? &rawDev : nullptr, &physical);
-        // THE DEVICE INVENTORY, EVERY 300 FRAMES, UNCONDITIONALLY WHEN RAW HID CAN BE USED.
-        //
-        // It is deliberately NOT next to the other loggers: the question it
-        // answers -- "does the port see my controller at all?" -- has to be
-        // answerable on a round where nobody touched anything, and that is
-        // exactly the round where the state line says nothing.
-        rr3::raw_hid::logRawHidInventory(g_frameCounter);
+    if (rr3::gfxPerCallLog()) {
+        logGamepadState(g_frameCounter, canonical, guest, driving, mode);
+        logTriggerState(g_frameCounter, pad, held);
+        if (!npadInUse) {
+            rr3::raw_hid::logRawHidState(g_frameCounter, rawReport ? &rawDev : nullptr, &rawPhysical);
+            rr3::raw_hid::logRawHidInventory(g_frameCounter);
+        }
     }
     }
 
@@ -1039,6 +1298,8 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
         slotSnapshot.ry = physical.ry;
         slotSnapshot.lt = physical.lt;
         slotSnapshot.rt = physical.rt;
+        static bool s_npadEverPressed = false;
+        s_npadEverPressed |= rr3::gamepad::isNpadSlotActive(slotSnapshot);
         slotSnapshot.everPressed = s_npadEverPressed;
         slotSnapshot.autopilotInjected = autopilotInjected;
         logNpadHeartbeat(g_frameCounter, slotSnapshot);

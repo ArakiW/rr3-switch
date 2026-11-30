@@ -16,6 +16,9 @@ The port's per-frame census line carries the answer (added 2026-11-04):
     tp   the port's own per-frame work and the input/Cloudcell pumps
     ts   eglSwapBuffers -- the PRESENT, the host's display path
 
+These boundaries apply to timing=2 records. Older records split the frame at the
+end of guest rendering and include host work on both sides of the split.
+
 This script reads those and splits them BY PHASE, because a mean over the
 whole run mixes the two and says nothing (that is the mistake the October
 "23 fps" and the November "3.9 fps" were).
@@ -42,7 +45,7 @@ FRAME_RE = re.compile(r"\bframe=(\d+)")
 # split silently fall back to "the whole log is the menu", which is how the
 # first run of this script reported a race it had plainly seen.
 RACE_FRAME_RE = re.compile(r"\bf=(\d+)\b")
-TIMING_RE = re.compile(r"\btt=(\d+)\s+tr=(\d+)\s+ts=(\d+)\s+tp=(\d+)")
+TIMING_RE = re.compile(r"\btt=(\d+)\s+tr=(\d+)\s+ts=(\d+)\s+tp=(\d+)(?:\s+timing=(\d+)\b)?")
 RACE_RE = re.compile(r"phase=race-state\b")
 METRICS_RE = re.compile(r"metrics=1")
 
@@ -85,6 +88,7 @@ def main():
                 "tr": int(timing.group(2)),
                 "ts": int(timing.group(3)),
                 "tp": int(timing.group(4)),
+                "precise": timing.group(5) == "2",
             })
 
     if not samples:
@@ -106,13 +110,16 @@ def main():
 
     print("race starts at frame %s" % (race_first_frame if race_first_frame else "-"))
     for name, group in phases:
+        precise = [sample for sample in group if sample["precise"]]
+        if precise:
+            group = precise
+            labels = (("tr", "guest render"), ("tp", "port work"), ("ts", "present (swap)"))
+        else:
+            labels = (("tr", "through render return"), ("ts", "after render through swap"))
         count = len(group)
         print("")
         print("=== %s phase: %d timed frames ===" % (name, count))
-        for key, label in (("tt", "the whole frame"),
-                           ("tr", "the guest's render"),
-                           ("tp", "the port's own work"),
-                           ("ts", "the present (swap)")):
+        for key, label in (("tt", "whole frame"), *labels):
             values = [s[key] for s in group]
             mean = sum(values) / float(count)
             print("  %-22s mean %7.1f ms   median %7.1f   p90 %7.1f   max %7.1f"
@@ -120,13 +127,9 @@ def main():
                      percentiles(values, (50,))[0][1],
                      percentiles(values, (90,))[0][1],
                      max(values)))
-            if key == "tt" and mean > 0.0:
-                print("      of which: guest %.1f%%, port %.1f%%, present %.1f%%"
-                      % (100.0 * sum(s["tr"] for s in group) / sum(s["tt"] for s in group),
-                         100.0 * sum(s["tp"] for s in group) / sum(s["tt"] for s in group),
-                         100.0 * sum(s["ts"] for s in group) / sum(s["tt"] for s in group)))
-        fps = 1000.0 / (sum(s["tt"] for s in group) / float(count))
-        print("  %-22s %.2f fps" % ("implied frame rate", fps))
+        total_ms = sum(s["tt"] for s in group)
+        if total_ms:
+            print("  %-22s %.2f fps" % ("implied frame rate", 1000.0 * count / total_ms))
     return 0
 
 

@@ -635,7 +635,7 @@ struct Binding {
 };
 
 struct Mapping {
-    int autopilot{kAutopilotAuto};
+    int autopilot{kAutopilotManual};
     float deadzone{0.12f};
     // ONE list, because a binding may cross the kinds: the right trigger
     // (an axis) may drive the guest's BTN_A (a button), which is exactly
@@ -806,6 +806,43 @@ inline void applyMapping(const Mapping& mapping, const State& state,
         }
         out->axes[axis] = value;
     }
+}
+
+inline bool hasControllerInput(const State& state, const Mapping& mapping) {
+    if (state.buttons != 0 || state.triggers[0] > 0.0f || state.triggers[1] > 0.0f) {
+        return true;
+    }
+    bool stickMoved = false;
+    for (float stick : state.sticks) {
+        if (applyDeadzone(stick, mapping.deadzone) != 0.0f) {
+            return true;
+        }
+        stickMoved |= stick != 0.0f;
+    }
+    if (!stickMoved) {
+        return false;
+    }
+
+    // A remap can scale a small stick movement or bind it to a button with
+    // its own threshold. Allow takeover if that movement reaches the guest.
+    GuestState mapped;
+    applyMapping(mapping, state, &mapped);
+    if (mapped.buttons != 0) {
+        return true;
+    }
+    for (float axis : mapped.axes) {
+        if (axis != 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool axisUpdateNeeded(float value, float last) {
+    if (value == 0.0f) {
+        return last != 0.0f;
+    }
+    return value <= last - 0.01f || value >= last + 0.01f;
 }
 
 // ---------------------------------------------------------------------------

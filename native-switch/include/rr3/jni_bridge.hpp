@@ -162,6 +162,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window,
 // onCreateJNI/onStartJNI/onResumeJNI.
 void* guestJniEnvironment();
 void* guestActivityObject();
+void* guestNewJniStringUtf(const char* text);
 
 // Capture/diff helpers used to attribute unsupported JNI calls to a phase.
 JniSlotHistogram captureJniHistogram();
@@ -207,5 +208,9 @@ uint64_t jniGetFrameStrTicks();
 uint64_t jniGetFrameFileTicks();
 uint64_t jniGetFrameOtherTicks();
 const char* jniGetDominantSite(uint64_t* outTicks = nullptr);
+
+// Track the longest completed JNI call on the current thread for one render.
+void jniBeginThreadCallTiming();
+const char* jniEndThreadCallTiming(uint64_t* outTicks);
 
 } // namespace rr3

@@ -294,6 +294,9 @@ struct ConfState {
     // fs-candidate, guest-scanf-bounded, ...), which are not per-call lines
     // and are not gated yet.  They are the next target.
     bool perCallLog = false;
+    bool assetAudit = false;
+    bool frameCapture = false;
+    bool uiAutoPress = false;
     // "ccloginok=1" -- the Cloudcell account manager answers LoginCompleteCallback
     // with SUCCESS rather than with an honest failure.
     //
@@ -817,6 +820,15 @@ void readConf() {
                  std::strcmp(key, "percall-log") == 0) {
             s_conf.perCallLog = parseSwitch(value);
         }
+        else if (std::strcmp(key, "assetaudit") == 0) {
+            s_conf.assetAudit = parseSwitch(value);
+        }
+        else if (std::strcmp(key, "framecapture") == 0) {
+            s_conf.frameCapture = parseSwitch(value);
+        }
+        else if (std::strcmp(key, "uiauto") == 0) {
+            s_conf.uiAutoPress = parseSwitch(value);
+        }
         else if (std::strcmp(key, "ccloginok") == 0 ||
                  std::strcmp(key, "cc-login-ok") == 0 ||
                  std::strcmp(key, "loginsuccess") == 0) {
@@ -919,10 +931,11 @@ void resolveBackend() {
     s_backend = null ? GfxBackend::kNull : GfxBackend::kMesa;
     s_backendSource = source != nullptr ? source : "default";
 
-    char details[256];
+    char details[288];
     std::snprintf(details, sizeof(details),
                   " backend=%s source=%s value=%s dumpdir=%s zeropage=%d"
-                  " ccmode=%s menugate=%d ccdone=%d ccdisp=%d percall=%d conf_trunc=%d conf_bytes=%zu",
+                  " ccmode=%s menugate=%d ccdone=%d ccdisp=%d percall=%d"
+                  " assetaudit=%d framecapture=%d uiauto=%d conf_trunc=%d conf_bytes=%zu",
                   gfxBackendName(), s_backendSource,
                   chosen[0] != '\0' ? chosen : "(unset)", kDumpDir,
                   s_conf.zeroPage ? 1 : 0,
@@ -931,6 +944,9 @@ void resolveBackend() {
                   s_conf.cloudcellComplete ? 1 : 0,
                   s_conf.ccDispatch,
                   s_conf.perCallLog ? 1 : 0,
+                  s_conf.assetAudit ? 1 : 0,
+                  s_conf.frameCapture ? 1 : 0,
+                  s_conf.uiAutoPress ? 1 : 0,
                   s_confTruncated ? 1 : 0, s_confBytes);
     writeLine("gfx-backend", 300, static_cast<unsigned long long>(s_backend), details);
 }
@@ -1107,6 +1123,21 @@ bool gfxPerCallLog() {
     return s_conf.perCallLog;
 }
 
+bool gfxAssetAuditEnabled() {
+    ensureResolved();
+    return s_conf.assetAudit;
+}
+
+bool gfxFrameCaptureEnabled() {
+    ensureResolved();
+    return s_conf.frameCapture;
+}
+
+bool gfxUiAutoPressEnabled() {
+    ensureResolved();
+    return s_conf.uiAutoPress;
+}
+
 // "ccloginok=1": the Cloudcell account manager reports a successful login.
 bool gfxCloudcellLoginOk() {
     ensureResolved();
@@ -1245,12 +1276,26 @@ int gfxViewHeightOverride() {
     return s_screen.viewHeight;
 }
 
-// The size of the surface the guest actually renders into: the 1280x720
-// window.  (On the Switch the framebuffer is 1280x720; on Eden the guest's
-// window is that same framebuffer, and the emulator is the one that scales it
-// into whatever size the host window is.)
-constexpr int kRealSurfaceWidth = 1280;
-constexpr int kRealSurfaceHeight = 720;
+// The live native surface size of the Switch NWindow: 1280x720 in Handheld,
+// 1920x1080 in Docked (updated via gfxSetRealSurfaceSize before EGL surface
+// creation). Defaults to 1280x720.
+static int s_realSurfaceWidth = 1280;
+static int s_realSurfaceHeight = 720;
+
+void gfxSetRealSurfaceSize(int width, int height) {
+    if (width >= 640 && width <= 3840 && height >= 360 && height <= 2160) {
+        s_realSurfaceWidth = width;
+        s_realSurfaceHeight = height;
+    }
+}
+
+int gfxRealSurfaceWidth() {
+    return s_realSurfaceWidth;
+}
+
+int gfxRealSurfaceHeight() {
+    return s_realSurfaceHeight;
+}
 
 // Whether the port owns an offscreen target of the view size.  The view probe
 // sets it once the FBO and its blit program are really there.
@@ -1292,10 +1337,11 @@ void gfxSetOffscreenTargetReady(bool ready) {
 // hardware is" and "the picture is 720p because the config asked for more and
 // the port could not deliver it".
 void gfxViewSize(int* width, int* height) {
-    int w = gfxViewWidthOverride() > 0 ? gfxViewWidthOverride() : kRealSurfaceWidth;
-    int h = gfxViewHeightOverride() > 0 ? gfxViewHeightOverride() : kRealSurfaceHeight;
-    if (!s_offscreenTargetReady &&
-        (w > kRealSurfaceWidth || h > kRealSurfaceHeight)) {
+    const int surfW = s_realSurfaceWidth;
+    const int surfH = s_realSurfaceHeight;
+    int w = gfxViewWidthOverride() > 0 ? gfxViewWidthOverride() : surfW;
+    int h = gfxViewHeightOverride() > 0 ? gfxViewHeightOverride() : surfH;
+    if (!s_offscreenTargetReady && (w > surfW || h > surfH)) {
         static bool s_loggedClamp = false;
         if (!s_loggedClamp) {
             s_loggedClamp = true;
@@ -1305,27 +1351,27 @@ void gfxViewSize(int* width, int* height) {
                 "view %dx%d clamped to %dx%d: the port owns no offscreen "
                 "target of the view size, and a viewport bigger than the buffer "
                 "draws the picture in a corner (measured, q67)",
-                w, h, kRealSurfaceWidth, kRealSurfaceHeight);
+                w, h, surfW, surfH);
             writeLine("view-clamped", 0, 0, details);
         }
-        if (w > kRealSurfaceWidth) w = kRealSurfaceWidth;
-        if (h > kRealSurfaceHeight) h = kRealSurfaceHeight;
+        if (w > surfW) w = surfW;
+        if (h > surfH) h = surfH;
     }
     if (width != nullptr) *width = w;
     if (height != nullptr) *height = h;
 }
 
-// The view size with the historical default applied.
+// The view size with the live surface default applied.
 int gfxViewWidth() {
-    int w = kRealSurfaceWidth;
-    int h = kRealSurfaceHeight;
+    int w = s_realSurfaceWidth;
+    int h = s_realSurfaceHeight;
     gfxViewSize(&w, &h);
     return w;
 }
 
 int gfxViewHeight() {
-    int w = kRealSurfaceWidth;
-    int h = kRealSurfaceHeight;
+    int w = s_realSurfaceWidth;
+    int h = s_realSurfaceHeight;
     gfxViewSize(&w, &h);
     return h;
 }
@@ -1509,18 +1555,20 @@ void gfxRecordShaderSource(uint32_t shader, const char* joined, size_t length,
     s_nextGlslIndex += 1;
 
     bool wrote = false;
-    if (std::FILE* f = std::fopen(path, "wb")) {
-        wrote = std::fwrite(joined, 1, length, f) == length;
-        std::fclose(f);
-    }
-    if (wrote) {
-        s_counters.glslDumps += 1;
-        rememberDumpName(path);
+    if (s_backend == GfxBackend::kNull || s_conf.perCallLog) {
+        if (std::FILE* f = std::fopen(path, "wb")) {
+            wrote = std::fwrite(joined, 1, length, f) == length;
+            std::fclose(f);
+        }
+        if (wrote) {
+            s_counters.glslDumps += 1;
+            rememberDumpName(path);
+        }
     }
 
     // The first few get a line of their own: a shader arriving at all is rare
     // and load-bearing, and 116 lines of glsl would drown the log.
-    if (s_counters.shaderSource <= 4 || !wrote) {
+    if (s_counters.shaderSource <= 4 || (s_backend == GfxBackend::kNull && !wrote)) {
         char head[64] = {0};
         if (joined != nullptr) {
             std::snprintf(head, sizeof(head), "%.48s", joined);
@@ -1556,7 +1604,8 @@ void gfxRecordShaderBinary(uint32_t count, uint32_t format, const void* binary,
     s_nextBinIndex += 1;
 
     bool wrote = false;
-    if (binary != nullptr && length > 0 && length <= 4u * 1024u * 1024u) {
+    if ((s_backend == GfxBackend::kNull || s_conf.perCallLog) &&
+        binary != nullptr && length > 0 && length <= 4u * 1024u * 1024u) {
         if (std::FILE* f = std::fopen(path, "wb")) {
             wrote = std::fwrite(binary, 1, length, f) == length;
             std::fclose(f);
@@ -1779,10 +1828,15 @@ void gfxTickFrame() {
     const uint64_t frame = s_counters.frames;
     // Front-load the signal (the interesting window is the first seconds) and
     // then settle to a ~2 s cadence at 60 Hz. Never per-call.
-    bool log = frame <= 4 || frame == 8 || frame == 16 || frame == 32 ||
-               frame == 64 || frame == 120 || frame == 240;
-    if (frame > 240) {
-        log = (frame % 120) == 0;
+    bool log = false;
+    if (gfxPerCallLog()) {
+        log = frame <= 4 || frame == 8 || frame == 16 || frame == 32 ||
+              frame == 64 || frame == 120 || frame == 240;
+        if (frame > 240) {
+            log = (frame % 120) == 0;
+        }
+    } else {
+        log = (frame == 1 || frame == 120);
     }
     if (log) {
         gfxLogCounters("frame");

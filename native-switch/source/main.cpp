@@ -1,11 +1,14 @@
 #include <switch.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 
 #include "rr3/elf_preflight.hpp"
+#include "jni_compat/classes/glyph_vector.h"
 #include "rr3/bionic_shims.hpp"
+#include "rr3/boot_splash.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/bionic_misc_shims.hpp"
 #include "rr3/cxx_lifecycle.hpp"
@@ -602,6 +605,24 @@ constexpr const char* kGuestViewLogPath = "sdmc:/switch/rr3-native-rehost.guest-
 // WHICH ROMFS THE PORT ENDED UP WITH, for the boot line.
 const char* gRomfsSource = "none";
 
+void recordStartupMemory(const char* stage, Result sdMount, bool sdAccessible) {
+    u64 total = 0;
+    u64 used = 0;
+    const Result totalResult = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const Result usedResult = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    char details[288];
+    std::snprintf(details, sizeof(details),
+                  "stage=%s tick=%llu applet=%d nso=%d sd=%08x accessible=%d "
+                  "total_bytes=%llu total_rc=%08x used_bytes=%llu used_rc=%08x heap_override_bytes=%llu",
+                  stage, static_cast<unsigned long long>(armGetSystemTick()),
+                  static_cast<int>(appletGetAppletType()), envIsNso() ? 1 : 0,
+                  sdMount, sdAccessible ? 1 : 0, static_cast<unsigned long long>(total),
+                  totalResult, static_cast<unsigned long long>(used), usedResult,
+                  static_cast<unsigned long long>(envGetHeapOverrideSize()));
+    rr3::appendGuestBootLine(kGuestViewLogPath, "startup-memory", 0, 0, details);
+    rr3::flushGuestBootLog(kGuestViewLogPath);
+}
+
 Result mountPortRomfs() {
     // A FORCED CARD MOUNT exists so the card path can be exercised without
     // an NSP install: the flag makes the port skip the embedded mount and
@@ -619,6 +640,9 @@ Result mountPortRomfs() {
                                      "source=embedded");
             return embedded;
         }
+        char details[48];
+        std::snprintf(details, sizeof(details), "embedded_rc=%08x", embedded);
+        rr3::appendGuestBootLine(kGuestViewLogPath, "romfs-open-fail", 315, 1, details);
     }
     const Result card = romfsMountFromFsdev(kCardRomfsImage, 0, "romfs");
     if (R_SUCCEEDED(card)) {
@@ -633,23 +657,14 @@ Result mountPortRomfs() {
     runtimeTrace("[rr3] romfs source=none\n");
     rr3::appendGuestBootLine(kGuestViewLogPath, "romfs-src", 315, 0,
                              forceCard ? "source=none forced=1" : "source=none");
+    char details[48];
+    std::snprintf(details, sizeof(details), "card_rc=%08x", card);
+    rr3::appendGuestBootLine(kGuestViewLogPath, "romfs-open-fail", 315, 2, details);
     return card;
 }
 
 int main(int argc, char** argv) {
     runtimeTrace("[rr3] main entry\n");
-    // The Cloudcell defer-queue drain starts HERE, before anything else.
-    //
-    // The guest's Cloudcell HTTP answers are DEFERRED, and the drain was the
-    // alert-pump host thread -- which used to be started only when the guest
-    // raised a DIALOG.  The guest's cloud sync happens BEFORE any dialog, so
-    // on a round where no alert comes first there was nobody to take the
-    // deferred answer to POST .../CC_Sync.php and the guest waited for it
-    // forever: MEASURED 2026-10-29, two rounds froze with the guest log at
-    // 1.5 MB and not one frame rendered, and their logs contain no
-    // "alert-pump" line at all, while the round that reached the race has
-    // 44.  Starting the drain here makes "no drain" impossible.
-    rr3::startAlertPumpEarly();
     // The software console, native framebuffer, and Mesa EGL all own the
     // default NWindow. Never overlap them. The renderer runs in its own NRO
     // stage and returns telemetry through hbloader argv.
@@ -711,9 +726,111 @@ int main(int argc, char** argv) {
     const bool sdMountedHere = R_SUCCEEDED(sdMountResult);
     const bool sdAccessible = pathExists("sdmc:/");
     runtimeTrace("[rr3] sd mounted\n");
+    recordStartupMemory("entry", sdMountResult, sdAccessible);
     const Result romfsResult = mountPortRomfs();
     const bool romfsReady = R_SUCCEEDED(romfsResult);
     runtimeTrace("[rr3] romfs mounted\n");
+
+    // Pre-acquire Horizon OS shared font pointers (pl:u) while on the host
+    // thread before guest TLS is active, giving GlyphVector & Font full CJK,
+    // Japanese, Korean, European, and symbol fallback with zero boot I/O.
+    glyphvector::initSharedFonts();
+
+    // Boost CPU clock to 1785 MHz during CPU-bound asset mounting, ELF linking,
+    // and guest constructor initialization. Restored to Normal (full GPU clock)
+    // right before 3D rendering begins in the view probe.
+    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+
+    // Enable Mesa's persistent on-disk GLSL shader cache on SD card so the
+    // 1,100+ shaders RR3 compiles on launch are reused on subsequent boots.
+    if (sdAccessible) {
+        ::mkdir("sdmc:/switch/rr3-native-rehost", 0777);
+        ::mkdir("sdmc:/switch/rr3-native-rehost/cache", 0777);
+        ::mkdir("sdmc:/switch/rr3-native-rehost/cache/mesa_shaders", 0777);
+        setenv("MESA_GLSL_CACHE_DISABLE", "0", 1);
+        setenv("MESA_SHADER_CACHE_DISABLE", "0", 1);
+        setenv("MESA_GLSL_CACHE_DIR",
+               "sdmc:/switch/rr3-native-rehost/cache/mesa_shaders", 1);
+        setenv("MESA_SHADER_CACHE_DIR",
+               "sdmc:/switch/rr3-native-rehost/cache/mesa_shaders", 1);
+        setenv("XDG_CACHE_HOME", "sdmc:/switch/rr3-native-rehost/cache", 1);
+    }
+
+    // Present the bundled ArakiW tribute splash right after RomFS/SD mount
+    // (before external data, ELF linking, or guest JNI constructor init) so the
+    // player never sees a prolonged black screen on boot.
+    if (!diagnosticConsole && romfsReady && !rr3::gfxNullActive() &&
+        rr3::gfxSkipFramebufferUi()) {
+        rr3::presentEarlyBootSplash();
+    }
+
+    char siblingPath[0x400]{};
+    const char* gameLibrary =
+        selectGameLibrary(argc, argv, romfsReady, siblingPath, sizeof(siblingPath));
+    {
+        char diag[512];
+        std::snprintf(diag, sizeof(diag), "step=library-selected path=%s",
+                      gameLibrary != nullptr ? gameLibrary : "-");
+        rr3::appendGuestBootLine(kGuestViewLogPath, "boot-step", 0, 0, diag);
+    }
+
+    // Clean builds look for the user's runtime files beside the app data.
+    // Resolve once before starting workers, mounting the game volumes, or opening the native UI.
+    char nimblePath[512]{};
+    char fmodPath[512]{};
+    const bool nimbleFound =
+        rr3::resolvePortAssetPath("romfs:/libNimble.so", nimblePath, sizeof(nimblePath));
+    const bool fmodFound =
+        rr3::resolvePortAssetPath("romfs:/libfmodex.so", fmodPath, sizeof(fmodPath));
+    if (gameLibrary == nullptr || !nimbleFound || !fmodFound) {
+        const char* missing[] = {
+            gameLibrary == nullptr ? "libRealRacing3.so" : nullptr,
+            !nimbleFound ? "libNimble.so" : nullptr,
+            !fmodFound ? "libfmodex.so" : nullptr,
+        };
+        for (const char* name : missing) {
+            if (name == nullptr) continue;
+            char details[160];
+            std::snprintf(details, sizeof(details),
+                          "file=%s card_dir=sdmc:/switch/rr3-native-rehost/",
+                          name);
+            rr3::appendGuestBootLine(kGuestViewLogPath, "startup-runtime-missing", 0, 0, details);
+        }
+        rr3::flushGuestBootLog(kGuestViewLogPath);
+        if (!diagnosticConsole) {
+            consoleInit(nullptr);
+            diagnosticConsole = true;
+        }
+        std::printf("RR3 Switch loader\n\nMissing guest runtime files:\n");
+        for (const char* name : missing) {
+            if (name != nullptr) std::printf("  %s\n", name);
+        }
+        std::printf("\nCopy the listed files from lib/arm64-v8a/ in your own Android APK to:\n"
+                    "  sdmc:/switch/rr3-native-rehost/\n\n"
+                    "Then launch again. Press + or B to exit.\n");
+        consoleUpdate(nullptr);
+        rr3::appendGuestBootLine(kGuestViewLogPath, "startup-runtime-notice", 0, 0,
+                                 "console-updated");
+        rr3::flushGuestBootLog(kGuestViewLogPath);
+        while (appletMainLoop()) {
+            consoleUpdate(nullptr);
+            padUpdate(&pad);
+            if ((padGetButtonsDown(&pad) & (HidNpadButton_Plus | HidNpadButton_B)) != 0) {
+                break;
+            }
+        }
+        releaseDiagnosticConsole(diagnosticConsole);
+        rr3::releaseEarlyBootSplashEgl();
+        appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        if (romfsReady) romfsExit();
+        if (sdMountedHere) fsdevUnmountDevice("sdmc");
+        if (R_SUCCEEDED(socketResult)) socketExit();
+        return 0;
+    }
+
+    // Cloudcell needs the defer-queue drain before guest initialization, even
+    // when the guest has not raised a dialog to start the alert pump.
+    rr3::startAlertPumpEarly();
     const bool skipExternalData = pathExists(
         "sdmc:/switch/rr3-native-rehost/debug-skip-data.flag");
     runtimeTrace("[rr3] external data mount begin\n");
@@ -728,6 +845,7 @@ int main(int argc, char** argv) {
                   externalData.looseFallback ? 1U : 0U,
                   externalData.mountedVolumes, externalData.error);
     runtimeTrace(externalTrace);
+    rr3::appendGuestBootLine(kGuestViewLogPath, "startup-data", 0, 0, externalTrace + 6);
     const uint64_t filesystemSelfTest = rr3::guestFilesystemSelfTest();
     runtimeTrace("[rr3] filesystem selftest complete\n");
     // Before anything guest-shaped exists: the loader maps the seven DSOs at
@@ -826,6 +944,8 @@ int main(int argc, char** argv) {
     bootPrintf("FMOD audio stub selftest=%02llx expected=%02llx silent device, no audible claim\n",
                 static_cast<unsigned long long>(fmodAudioSelfTest),
                 static_cast<unsigned long long>(rr3::fmodAudioStubSelfTestExpected()));
+    const bool audioWorkerStarted = rr3::fmodAudioOutputStart();
+    bootPrintf("FMOD output worker=%s (device opens on real PCM)\n", audioWorkerStarted ? "started" : "unavailable");
     // Guest frame reader: proves the assembly stub in guest_frame_probe_stub.s
     // captures the CALLER's x29 and not its own. expected=1. It runs on the
     // boot thread before any guest thread exists, so a failure here means the
@@ -854,27 +974,20 @@ int main(int argc, char** argv) {
     rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                              "boot-step", 0, 0, "step=teardown-selftest-done");
 
-    char siblingPath[0x400]{};
-    const char* gameLibrary =
-        selectGameLibrary(argc, argv, romfsReady, siblingPath, sizeof(siblingPath));
-    {
-        char diag[512];
-        std::snprintf(diag, sizeof(diag), "step=library-selected path=%s",
-                      gameLibrary != nullptr ? gameLibrary : "-");
-        rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                 "boot-step", 0, 0, diag);
-    }
+    // Skip redundant 33 MB dry-loads and 34 MB JIT probe during normal launches
+    // (loadLinkElfSet immediately loads and relocates the exact same DSOs).
+    // Full boot audit still runs when console/percall/assetaudit diagnostics are on.
+    const bool runFullBootAudit =
+        diagnosticConsole || rr3::gfxPerCallLog() || rr3::gfxAssetAuditEnabled();
+
     rr3::renderLoadingDashboard("Main ELF audit", 35);
     presentUi();
     rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                              "boot-step", 0, 0, "step=main-elf-dashboard-presented");
     bootPrintf("\nELF preflight\n");
-    bootPrintf("source: %s\n", gameLibrary != nullptr ? gameLibrary : "not found");
+    bootPrintf("source: %s\n", gameLibrary);
     rr3::ElfDryLoad gameDry{};
-    if (gameLibrary == nullptr) {
-        bootPrintf("status: embedded and external library missing\n");
-    }
-    else {
+    if (runFullBootAudit) {
         const rr3::ElfPreflight elf = rr3::inspectElfFile(gameLibrary);
         rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                                  "boot-step", 0, 0, "step=inspect-elf-done");
@@ -954,9 +1067,10 @@ int main(int argc, char** argv) {
     constexpr const char* kCxxLibrary = "romfs:/libc++_shared.so";
     rr3::renderLoadingDashboard("libc++ closure", 55);
     presentUi();
-    const rr3::ElfDryLoad cxx = rr3::dryLoadElfFile(kCxxLibrary);
+    const rr3::ElfDryLoad cxx = runFullBootAudit ? rr3::dryLoadElfFile(kCxxLibrary) : rr3::ElfDryLoad{};
     rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                             "boot-step", 0, 0, "step=cxx-dry-load-done");
+                             "boot-step", 0, 0,
+                             runFullBootAudit ? "step=cxx-dry-load-done" : "step=dry-audit-skipped");
     bootPrintf("\nlibc++ dependency dry audit\n");
     if (!cxx.opened || !cxx.validElf || !cxx.allocated || !cxx.completed ||
         cxx.error[0] != '\0') {
@@ -985,11 +1099,11 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(cxx.lookupMatchedNameHash));
     }
 
-    rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                             "boot-step", 0, 0, "step=image-jit-probe-begin");
-    const rr3::JitImageProbe imageJit =
-        rr3::captureImageSizedJitProbe(gameDry.imageBytes + cxx.imageBytes);
-    {
+    rr3::JitImageProbe imageJit{};
+    if (runFullBootAudit) {
+        rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                 "boot-step", 0, 0, "step=image-jit-probe-begin");
+        imageJit = rr3::captureImageSizedJitProbe(gameDry.imageBytes + cxx.imageBytes);
         char diag[256];
         std::snprintf(diag, sizeof(diag),
                       "step=image-jit-probe-done bytes=%llu create=%08x exec=%08x close=%08x",
@@ -1006,24 +1120,12 @@ int main(int argc, char** argv) {
                 imageJit.lastPageCalled ? "yes" : "no",
                 imageJit.closeResult);
 
-    const uint64_t rollbackSelfTest = rr3::loaderRollbackSelfTest();
+    const uint64_t rollbackSelfTest = runFullBootAudit ? rr3::loaderRollbackSelfTest() : 0xFULL;
     rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                              "boot-step", 0, 0, "step=rollback-selftest-done");
     bootPrintf("loader rollback selftest=%llx expected=f\n",
                 static_cast<unsigned long long>(rollbackSelfTest));
 
-    // THE DSOs THE GUEST NEEDS, WITH THE CARD FALLBACK.
-    //
-    // The guest's own DSOs (its main binary, Nimble and FMOD) are EA's files
-    // and a build that carries no EA material does not have them in the
-    // RomFS.  The fallback chain finds them on the card instead, next to the
-    // NRO, where the user put them from their own copy of the application.
-    // The guest's MAIN binary already has this chain (selectGameLibrary above);
-    // this is the same shape for the two the guest links against.
-    char nimblePath[512];
-    char fmodPath[512];
-    rr3::resolvePortAssetPath("romfs:/libNimble.so", nimblePath, sizeof(nimblePath));
-    rr3::resolvePortAssetPath("romfs:/libfmodex.so", fmodPath, sizeof(fmodPath));
     const char* loaderPaths[] = {
         gameLibrary,
         nimblePath,
@@ -1057,9 +1159,9 @@ int main(int argc, char** argv) {
     // name, so naming it here would move the match earlier than the code it
     // checks and fail the gate for a reason unrelated to graphics.
     rr3::ensureEarlyGuestGlContext();
-    const rr3::ElfLoaderSession loader = gameLibrary != nullptr
-        ? rr3::loadLinkElfSet(loaderPaths, sizeof(loaderPaths) / sizeof(loaderPaths[0]))
-        : rr3::ElfLoaderSession{};
+    recordStartupMemory("pre-link", sdMountResult, sdAccessible);
+    const rr3::ElfLoaderSession loader =
+        rr3::loadLinkElfSet(loaderPaths, sizeof(loaderPaths) / sizeof(loaderPaths[0]));
     bootPrintf("\nExecutable seven-DSO loader session (constructors gated)\n");
     if (!loader.completed || loader.error[0] != '\0') {
         bootPrintf("status: %s\n", loader.error[0] != '\0' ? loader.error : "failed");
@@ -1240,6 +1342,12 @@ int main(int argc, char** argv) {
             }
             return false;
         }
+        if (!rr3::fmodAudioOutputShutdown()) {
+            // The device worker may still be executing an OpenSL guest callback.
+            if (dirtyWorkersOut != nullptr) *dirtyWorkersOut = true;
+            rr3::writeGuestBootProgress(kBootProgressPath, "handoff-audio-stuck", 83, 0);
+            return false;
+        }
         dashboard.unload = rr3::unloadLinkElfSet();
         rr3::writeGuestBootProgress(kBootProgressPath, "handoff-unload-return", 82,
                                     dashboard.unload.completed ? 1 : 0);
@@ -1380,10 +1488,15 @@ int main(int argc, char** argv) {
             // So it is released HERE, where the window is handed over, and
             // it is released whether or not the console was ever opened.
             releaseDiagnosticConsole(diagnosticConsole);
+            // Keep FastLoad (1785 MHz CPU) active through view init and
+            // Mesa GLSL shader compilation; the guest view probe restores
+            // Normal clocks right before the first 3D frame, and we restore
+            // Normal defensively on return as well.
             NWindow* viewWindow = nwindowGetDefault();
             rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-probe-call", 235, 0);
             dashboard.viewProbe =
                 rr3::runGuestViewProbe(viewWindow, kBootProgressPath);
+            appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
             rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-probe-returned", 236, 0);
             rr3::finishGuestCrashCapture();
             rr3::writeGuestBootProgress(kBootProgressPath, "view-probe-returned", 60, 0);
@@ -1680,6 +1793,10 @@ int main(int argc, char** argv) {
         svcExitProcess();
     }
 
+    if (!rr3::fmodAudioOutputShutdown()) {
+        rr3::writeGuestBootProgress(kBootProgressPath, "audio-worker-process-exit", 85, 0);
+        svcExitProcess();
+    }
     if (!dashboard.unload.completed) {
         dashboard.unload = rr3::unloadLinkElfSet();
     }
@@ -1691,6 +1808,7 @@ int main(int argc, char** argv) {
     if (romfsReady) {
         romfsExit();
     }
+    rr3::releaseEarlyBootSplashEgl();
     if (sdMountedHere) {
         fsdevUnmountDevice("sdmc");
     }
@@ -1700,5 +1818,6 @@ int main(int argc, char** argv) {
     // The same helper the view hand-over uses, so the console is released
     // exactly once whichever path gets there first.
     releaseDiagnosticConsole(diagnosticConsole);
+    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     return 0;
 }

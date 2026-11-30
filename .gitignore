@@ -216,7 +216,8 @@ guest-analysis/scratch/
 # tools/guest-analysis/. Checked before ignoring, not after.
 tools/_test_*.ps1
 
-# --- run-time scratch written by the port -----------------------------------
+# --- run-time scratch and agent worktrees -----------------------------------
+.worktrees/
 crash_reports/
 *.log
 sdmc:/

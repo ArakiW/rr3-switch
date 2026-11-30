@@ -13,8 +13,9 @@ from and under which terms. Everything in `native-switch/source` outside
 | `native-switch/source/eap_port/third_party/glad.h`, `glad_egl.h` | Khronos `glad` generator output / Khronos headers | **MIT** or **Apache-2.0**, at your option |
 | `native-switch/source/eap_port/third_party/stb_truetype.h` | [stb](https://github.com/nothings/stb) by **Sean Barrett** | **MIT** (upstream also offers public domain) |
 | `native-switch/romfs/licenses/Noto-CJK-OFL.txt` | Noto CJK fonts, shipped for text rendering | **SIL Open Font License 1.1** |
+| `native-switch/source/third_party/minimp3/minimp3.h` | [lieff/minimp3, commit `03b957e66532db2370e7a5a6ee113063528b1286`](https://github.com/lieff/minimp3/tree/03b957e66532db2370e7a5a6ee113063528b1286) (unmodified) | **CC0 1.0 Universal**; upstream `LICENSE` is included beside the header |
 
-All three are permissive and are compatible with distributing this port under
+All four are permissive and are compatible with distributing this port under
 MIT. `Noto-CJK-OFL.txt` is shipped verbatim in the RomFS and must be kept with
 any redistribution.
 
@@ -44,18 +45,19 @@ guest binary `libRealRacing3.so` and the game data volumes are taken from the
 user's own copy of the application. The port loads them at runtime and
 circumvents no protection, licence check, or DRM.
 
-**WHAT THE PUBLISHED PACKAGE ACTUALLY CARRIES, MEASURED FROM THE RELEASE
-THAT WAS DOWNLOADED BACK AND RE-VERIFIED** (v0.22.14).  The NSP is 50,535,128
-bytes; its RomFS holds 35 files over 44,948,780 bytes, and those files
-include the guest's own runtime:
+**WHAT THE PUBLISHED PACKAGE ACTUALLY CARRIES, MEASURED FROM THE `v0.23.1`
+RELEASE ARTIFACTS VERIFIED BEFORE UPLOAD** (`v0.23.1`).  The NSP is
+50,864,344 bytes; its RomFS holds 36 files over 45,115,260 bytes (verified
+with `tools/verify-nsp-romfs.py`), and those files include the guest's own
+runtime:
 
-    romfs/libRealRacing3.so   33,110,472   byte-identical to the APK's
-    romfs/libfmodex.so         1,274,928   byte-identical to the APK's
-    romfs/libc++_shared.so     1,014,704
-    romfs/libNimble.so              5,824
-    romfs/original/*             5,785,627   the .depot text
-    romfs/ui/*                  3,150,232   the interface faces
-    romfs/licenses/...              4,388   the OFL face's licence text
+    romfs/libRealRacing3.so      33,110,472   byte-identical to the APK's
+    romfs/libfmodex.so            1,274,928   byte-identical to the APK's
+    romfs/libc++_shared.so        1,014,704
+    romfs/libNimble.so                5,824
+    romfs/original/*              6,388,232   the .depot text (13 files)
+    romfs/ui/*                    3,316,712   interface faces + splash_arakiw.png (166,480)
+    romfs/licenses/Noto-CJK-OFL.txt   4,388   the OFL face's licence text
 
 **THE PACKAGING SCRIPT REQUIRES THE GUEST BINARY TO BE THERE**
 (`tools/Pack-NativeSwitchNsp.ps1` refuses to pack without

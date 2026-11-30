@@ -1,0 +1,26 @@
+# Real Racing 3 Switch Platform Configuration
+# Copy to: sdmc:/switch/rr3-native-rehost/rr3-switch.conf
+# You can also edit all of these live in-game via the Switch Menu (L + R + Minus -> ZR tab).
+
+# Display resolution mode:
+#   auto  = 1920x1080 native when Docked on TV, 1280x720 native in Handheld (default)
+#   720p  = Always 1280x720
+#   1080p = Always 1920x1080 (hardware supersampled in Handheld)
+resolution=auto
+
+# Switch HD Rumble feedback (collision, curbs/off-track, braking, road texture):
+#   off | low | medium | high
+rumble=medium
+
+# Joy-Con / Pro Controller SixAxis Gyro Tilt Steering (zero-drift):
+#   off | on
+gyro=off
+
+# Gyro steering sensitivity percentage (40..200, default 100)
+gyro_sensitivity=100
+
+# Gyro center deadzone percentage (0..20, default 4)
+gyro_deadzone=4
+
+# Invert gyro steering direction (0 or 1)
+gyro_invert=0

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -44,6 +45,12 @@ int bionicPipe(int descriptors[2]);
 long bionicPtrace(int request, ...);
 int bionicSigaction(int signalNumber, const void* action, void* oldAction);
 int bionicStatfs(const char* path, void* output);
+int bionicUsleep(unsigned int usec);
+int bionicNanosleep(const struct timespec* req, struct timespec* rem);
+void bionicResetThreadSleepStats();
+void bionicReadThreadSleepStats(uint64_t* usleepUs, uint32_t* usleepCalls,
+                                uint64_t* nanosleepUs, uint32_t* nanosleepCalls,
+                                uintptr_t* lastCallerOffset);
 uint64_t bionicMiscSelfTest();
 
 // Associates a host descriptor with the guest path it was opened from, so a

@@ -81,15 +81,28 @@ if ($CleanLoader) {
         Copy-Item -LiteralPath $cleanKeptFont -Destination $cleanHeldFont -Force
         $cleanKeptBytes = (Get-Item -LiteralPath $cleanHeldFont).Length
     }
+    $cleanKeptSplash = Join-Path $romfsRoot 'ui\splash_arakiw.png'
+    $cleanHeldSplash = Join-Path $env:TEMP 'rr3-clean-splash-arakiw.png'
+    $cleanSplashBytes = 0
+    if (Test-Path $cleanKeptSplash -PathType Leaf) {
+        Copy-Item -LiteralPath $cleanKeptSplash -Destination $cleanHeldSplash -Force
+        $cleanSplashBytes = (Get-Item -LiteralPath $cleanHeldSplash).Length
+    }
     $staleUi = Join-Path $romfsRoot 'ui'
     if (Test-Path $staleUi -PathType Container) {
         Remove-Item -LiteralPath $staleUi -Recurse -Force
     }
-    if ($cleanKeptBytes -gt 0) {
+    if ($cleanKeptBytes -gt 0 -or $cleanSplashBytes -gt 0) {
         New-Item -ItemType Directory -Force -Path $staleUi | Out-Null
+    }
+    if ($cleanKeptBytes -gt 0) {
         Copy-Item -LiteralPath $cleanHeldFont -Destination $cleanKeptFont -Force
         Remove-Item -LiteralPath $cleanHeldFont -Force
         Write-Host ("font     : the OFL bootstrap face is kept ({0} bytes); the game's own faces are not staged" -f $cleanKeptBytes)
+    }
+    if ($cleanSplashBytes -gt 0) {
+        Copy-Item -LiteralPath $cleanHeldSplash -Destination $cleanKeptSplash -Force
+        Remove-Item -LiteralPath $cleanHeldSplash -Force
     }
     $staleOriginal = Join-Path $romfsRoot 'original'
     if (Test-Path $staleOriginal -PathType Container) {

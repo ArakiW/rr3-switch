@@ -45,11 +45,13 @@
 // glVertexAttribPointer, and the pixels are reported from the framebuffer
 // AFTER the draw. If the two agree, the answer is measured, not inferred.
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <GLES2/gl2.h>
+#include <switch.h>
 
 #include "rr3/gfx_text_probe.hpp"
 #include "rr3/guest_view_trace.hpp"
@@ -105,6 +107,7 @@ struct ProbeConfig {
     unsigned long long pngTo = 0;
     unsigned long long pngEvery = 1;
     unsigned long long pngMax = 60;
+    bool pngWindow = false;
     bool loaded = false;
     const char* source = "absent";
 };
@@ -175,8 +178,10 @@ const ProbeConfig& probeConfig() {
             }
         } else if (strcmp(key, "pngfrom") == 0) {
             config.pngFrom = parseU64(value);
+            config.pngWindow = true;
         } else if (strcmp(key, "pngto") == 0) {
             config.pngTo = parseU64(value);
+            config.pngWindow = true;
         } else if (strcmp(key, "pngevery") == 0) {
             config.pngEvery = parseU64(value);
             if (config.pngEvery == 0) {
@@ -551,10 +556,29 @@ struct VertexSource {
     bool clientSide = false;
 };
 
-// A user-space address that the probe is willing to read. Anything outside it
-// is reported as unreadable instead of being dereferenced.
-bool readableAddress(uintptr_t address) {
-    return address != 0 && address < 0x0000800000000000ull;
+// Limit CPU diagnostics to memory the kernel reports as readable.
+size_t clientReadableBytes(uintptr_t address) {
+    if (address == 0) return 0;
+    MemoryInfo info{};
+    u32 pageInfo = 0;
+    if (R_FAILED(svcQueryMemory(&info, &pageInfo, address)) ||
+        (info.perm & Perm_R) == 0 || address < info.addr) {
+        return 0;
+    }
+    const u64 offset = address - info.addr;
+    return offset < info.size ? static_cast<size_t>(info.size - offset) : 0;
+}
+
+bool clientSpanReadable(uintptr_t address, size_t bytes) {
+    if (bytes > UINTPTR_MAX - address) return false;
+    while (bytes != 0) {
+        const size_t readable = clientReadableBytes(address);
+        if (readable == 0) return false;
+        if (readable >= bytes) return true;
+        address += readable;
+        bytes -= readable;
+    }
+    return false;
 }
 
 // The rectangle of the framebuffer the quad covers, clipped to the viewport.
@@ -631,15 +655,14 @@ VertexSource sourceFor(const AttribSetup* setup) {
         source.address = setup->pointer;
         return source;
     }
-    // A client-side array. The pointer must look like a user-space address:
-    // the guest's own heap lives there, and reading outside it would fault.
-    if (!readableAddress(setup->pointer)) {
+    // Keep client attribute reads inside the mapped region and probe budget.
+    const size_t readable = clientReadableBytes(setup->pointer);
+    if (readable == 0) {
         return source;
     }
     source.base = reinterpret_cast<const uint8_t*>(setup->pointer);
-    // The largest possible span for this attribute: count vertices of the
-    // largest stride the guest could have set.
-    source.size = 64 * 1024;
+    constexpr size_t maxClientAttributeBytes = 64 * 1024;
+    source.size = readable < maxClientAttributeBytes ? readable : maxClientAttributeBytes;
     source.address = setup->pointer;
     source.clientSide = true;
     return source;
@@ -1086,21 +1109,21 @@ void appendText(char* buffer, size_t capacity, const char* text) {
 // window is narrow on purpose: each picture is 1.4 MB and the card is slow.
 unsigned long long g_pngCaptures = 0;
 
-void captureSameInstantPng() {
+bool pngCaptureRequested(const ProbeConfig& config, unsigned long long frame) {
+    return config.pngWindow && g_pngCaptures < config.pngMax &&
+           frame >= config.pngFrom && frame <= config.pngTo &&
+           (frame % config.pngEvery) == 0;
+}
+
+bool drawProbeEnabled() {
     const ProbeConfig& config = probeConfig();
-    if (config.pngMax == 0) {
-        return;
-    }
-    if (g_pngCaptures >= config.pngMax) {
-        return;
-    }
+    return config.detail || gfxPerCallLog() ||
+           pngCaptureRequested(config, gfxFrameCount());
+}
+
+void captureSameInstantPng() {
     const unsigned long long frame = gfxFrameCount();
-    if (frame < config.pngFrom || frame > config.pngTo) {
-        return;
-    }
-    if (config.pngEvery > 1 && (frame % config.pngEvery) != 0) {
-        return;
-    }
+    if (!pngCaptureRequested(probeConfig(), frame)) return;
     // Only the visible framebuffer: a draw into an FBO is not on the screen,
     // and the picture would not show it.
     GLint framebuffer = 0;
@@ -1166,6 +1189,9 @@ void gfxTextProbeUseProgram(GLuint program) {
 void gfxTextProbeVertexAttribPointer(GLuint index, GLint size, GLenum type,
                                      GLboolean normalized, GLsizei stride,
                                      const void* pointer) {
+    if (!drawProbeEnabled()) {
+        return;
+    }
     AttribSetup& setup = g_setups[g_setupNext];
     setup.seq = ++g_setupSeq;
     setup.index = index;
@@ -1181,13 +1207,16 @@ void gfxTextProbeVertexAttribPointer(GLuint index, GLint size, GLenum type,
 }
 
 void gfxTextProbeBindBuffer(GLenum target, GLuint buffer) {
+    if (!drawProbeEnabled()) {
+        return;
+    }
     if (target == GL_ARRAY_BUFFER) {
         g_boundArrayBuffer = buffer;
     }
 }
 
 void gfxTextProbeBufferData(GLenum target, GLsizeiptr size, const void* data) {
-    if (target != GL_ARRAY_BUFFER) {
+    if (target != GL_ARRAY_BUFFER || !drawProbeEnabled()) {
         return;
     }
     BufferShadow* shadow = shadowFor(g_boundArrayBuffer);
@@ -1211,7 +1240,7 @@ void gfxTextProbeBufferData(GLenum target, GLsizeiptr size, const void* data) {
 
 void gfxTextProbeBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
                                 const void* data) {
-    if (target != GL_ARRAY_BUFFER || data == nullptr || size <= 0) {
+    if (target != GL_ARRAY_BUFFER || data == nullptr || size <= 0 || !drawProbeEnabled()) {
         return;
     }
     BufferShadow* shadow = shadowFor(g_boundArrayBuffer);
@@ -1243,11 +1272,11 @@ void probeDrawImpl(GLenum mode, GLsizei count, const int* vertexIndices, bool in
 void gfxTextProbeDraw(GLenum mode, GLint first, GLsizei count) {
     // The census sees EVERY draw, including the ones this function skips.
     censusNoteDraw(g_currentProgram);
-    g_pending = PendingReport{};
     g_pending.active = false;
-    if (count <= 0 || count > kMaxVertices) {
+    if (count <= 0 || count > kMaxVertices || !drawProbeEnabled()) {
         return;
     }
+    g_pending = PendingReport{};
     int vertices[kMaxVertices];
     for (int index = 0; index < count; ++index) {
         vertices[index] = first + index;
@@ -1258,40 +1287,36 @@ void gfxTextProbeDraw(GLenum mode, GLint first, GLsizei count) {
 void gfxTextProbeDrawElements(GLenum mode, GLsizei count, GLenum type,
                               const void* indices) {
     censusNoteDraw(g_currentProgram);
-    g_pending = PendingReport{};
     g_pending.active = false;
-    if (count <= 0 || count > kMaxVertices) {
+    if (count <= 0 || count > kMaxVertices || !drawProbeEnabled()) {
         return;
     }
-    // The index buffer is the guest's own memory (or an offset into one).
+
+    // With an element buffer bound, indices is a byte offset. Only GL has
+    // these index bytes. The call still reaches glDrawElements unchanged.
+    GLint elementBuffer = 0;
+    ::glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementBuffer);
+    if (elementBuffer != 0) return;
+
+    size_t indexBytes = 0;
+    switch (type) {
+        case GL_UNSIGNED_BYTE:  indexBytes = 1; break;
+        case GL_UNSIGNED_SHORT: indexBytes = 2; break;
+        case GL_UNSIGNED_INT:   indexBytes = 4; break;
+        default: return;
+    }
     const uintptr_t address = reinterpret_cast<uintptr_t>(indices);
-    if (!readableAddress(address)) {
-        return;
-    }
+    if (!clientSpanReadable(address, static_cast<size_t>(count) * indexBytes)) return;
+
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(address);
     int vertices[kMaxVertices];
     for (int index = 0; index < count; ++index) {
-        switch (type) {
-            case GL_UNSIGNED_BYTE:
-                vertices[index] = bytes[index];
-                break;
-            case GL_UNSIGNED_SHORT: {
-                uint16_t value = 0;
-                memcpy(&value, bytes + index * 2, 2);
-                vertices[index] = value;
-                break;
-            }
-            case GL_UNSIGNED_INT: {
-                uint32_t value = 0;
-                memcpy(&value, bytes + index * 4, 4);
-                vertices[index] = static_cast<int>(value);
-                break;
-            }
-            default:
-                vertices[index] = index;
-                break;
-        }
+        uint32_t value = 0;
+        memcpy(&value, bytes + index * indexBytes, indexBytes);
+        if (value > INT_MAX) return;
+        vertices[index] = static_cast<int>(value);
     }
+    g_pending = PendingReport{};
     probeDrawImpl(mode, count, vertices, true);
 }
 

@@ -34,7 +34,6 @@ $build = Join-Path $projectRoot 'native-switch'
 $card = Join-Path $projectRoot 'native-switch\card'
 $tools = Join-Path $projectRoot 'tools'
 $cardApp = 'E:\Eden-rr3\user\sdmc\switch\rr3-native-rehost'
-$cardRoot = 'E:\Eden-rr3\user\sdmc\switch'
 $stage = Join-Path $projectRoot (".build\app-stage-{0}" -f $Stamp)
 $out = Join-Path $projectRoot ("dist\rr3-switch-app-{0}.zip" -f $Stamp)
 
@@ -63,12 +62,19 @@ Copy-Item -LiteralPath (Join-Path $build 'rr3.romfs') -Destination (Join-Path $a
 
 # The control scripts, the SHIPPING versions.
 foreach ($name in @('rr3-action.txt', 'rr3-drive.txt', 'rr3-gamepad.txt', 'rr3-open.txt',
-        'rr3-pad.txt', 'rr3-screen.txt', 'rr3-settings.txt', 'rr3-touch.txt', 'rr3-ui.txt')) {
+        'rr3-pad.txt', 'rr3-screen.txt', 'rr3-settings.txt', 'rr3-ui.txt',
+        'rr3-money.txt.example', 'rr3-switch.conf.example')) {
     Copy-Item -LiteralPath (Join-Path $card $name) -Destination (Join-Path $appOut $name) -Force
 }
+# Console shipping package keeps rr3-touch.txt clean (no automated Eden touch
+# script) so the Switch hardware touchscreen is immediately active.
+@(
+    '# Hardware touchscreen is active by default on Nintendo Switch.'
+    '# Leave this file comment-only for normal touch play.'
+) | Set-Content -LiteralPath (Join-Path $appOut 'rr3-touch.txt') -Encoding UTF8
 
-# The console configuration, from the measured card.
-Copy-Item -LiteralPath (Join-Path $cardRoot 'rr3-gfx.conf') -Destination (Join-Path $stage 'switch\rr3-gfx.conf') -Force
+# Use the checked-in console defaults so replay logging stays on the test card.
+Copy-Item -LiteralPath (Join-Path $tools 'rr3-gfx.conf') -Destination (Join-Path $stage 'switch\rr3-gfx.conf') -Force
 
 # The install scripts and the README.
 Copy-Item -LiteralPath (Join-Path $tools 'Copy-To-SwitchCard.ps1') -Destination $stage -Force

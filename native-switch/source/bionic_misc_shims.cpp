@@ -1,5 +1,7 @@
 #include "rr3/recovery_guard.hpp"
 #include "rr3/bionic_misc_shims.hpp"
+#include "rr3/elf_preflight.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/guest_filesystem.hpp"
 
 #include "rr3/bionic_shims.hpp"
@@ -18,6 +20,7 @@
 #include <net/if.h>
 #include <malloc.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace rr3 {
@@ -33,8 +36,9 @@ struct MappingEntry {
     bool used{};
 };
 
-constexpr size_t kMaximumMappings = 128;
+constexpr size_t kMaximumMappings = 512;
 MappingEntry gMappings[kMaximumMappings]{};
+size_t gOccupiedMappings = 0;
 Mutex gMappingMutex{};
 
 // ---------------------------------------------------------------------------
@@ -54,8 +58,8 @@ Mutex gMappingMutex{};
 // Successes are budgeted and then sampled, because the guest may map far more
 // files than a log should hold. Failures are never budgeted, never sampled and
 // never dropped, because the entire reason this probe exists is the failure.
-constexpr unsigned kFileMapSuccessBudget = 400;
-constexpr unsigned kFileMapSampleEvery = 100;
+constexpr unsigned kFileMapSuccessBudget = 16;
+constexpr unsigned kFileMapSampleEvery = 1000;
 constexpr const char* kMmapProbeLog = "sdmc:/switch/rr3-native-rehost.guest-view.log";
 
 struct FileMapTally {
@@ -295,7 +299,10 @@ int bionicFchown(int, uid_t, gid_t) { return 0; }
 
 unsigned long bionicGetauxval(unsigned long type) {
     if (type == AT_PAGESZ) return 0x1000;
-    if (type == AT_HWCAP || type == AT_HWCAP2) return 0;
+    // ARM64 Linux HWCAP bits (FP | ASIMD | EVTSTRM | AES | PMULL | SHA1 | SHA2 | CRC32)
+    // queried by Android NDK android_cpuInit (libRealRacing3.so+0x19024d8).
+    if (type == AT_HWCAP) return 0xFFUL;
+    if (type == AT_HWCAP2) return 0;
     errno = kGuestErrnoENOENT;
     return 0;
 }
@@ -316,6 +323,71 @@ unsigned int bionicIfNametoindex(const char* name) {
 off_t bionicLseek64(int fd, off_t offset, int origin) { return ::lseek(fd, offset, origin); }
 int bionicMadvise(void*, size_t, int) { return 0; }
 int bionicMlock(const void*, size_t) { return 0; }
+
+namespace {
+thread_local uint64_t tl_usleepUs = 0;
+thread_local uint32_t tl_usleepCalls = 0;
+thread_local uint64_t tl_nanosleepUs = 0;
+thread_local uint32_t tl_nanosleepCalls = 0;
+thread_local uintptr_t tl_lastSleepCallerOffset = 0;
+}  // namespace
+
+void bionicResetThreadSleepStats() {
+    tl_usleepUs = 0;
+    tl_usleepCalls = 0;
+    tl_nanosleepUs = 0;
+    tl_nanosleepCalls = 0;
+    tl_lastSleepCallerOffset = 0;
+}
+
+void bionicReadThreadSleepStats(uint64_t* usleepUs, uint32_t* usleepCalls,
+                                uint64_t* nanosleepUs, uint32_t* nanosleepCalls,
+                                uintptr_t* lastCallerOffset) {
+    if (usleepUs != nullptr) *usleepUs = tl_usleepUs;
+    if (usleepCalls != nullptr) *usleepCalls = tl_usleepCalls;
+    if (nanosleepUs != nullptr) *nanosleepUs = tl_nanosleepUs;
+    if (nanosleepCalls != nullptr) *nanosleepCalls = tl_nanosleepCalls;
+    if (lastCallerOffset != nullptr) *lastCallerOffset = tl_lastSleepCallerOffset;
+}
+
+int bionicUsleep(unsigned int usec) {
+    const uintptr_t bias = resolveMainImageLoadBias();
+    const uintptr_t caller =
+        reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    // Real Racing 3's menu render loop (libRealRacing3.so ELF 0x12af0e8..0x12af100)
+    // hardcodes a mobile battery-saver cap of 41 ms (~24 FPS) via:
+    //   cmp w8, #0x28; b.gt 0x12af104; mov w9, #0x29; sub w8, w9, w8;
+    //   mul w0, w8, #1000; bl usleep@plt (return address = bias + 0x12af104).
+    // The Switch host frame loop in guest_view_probe.cpp already paces cleanly
+    // to 60 Hz (16.67 ms), so skip ONLY that exact battery-saver call site to
+    // unlock smooth 60 FPS menus without altering any worker/sync usleep.
+    if (usec > 0 && usec <= 41000u && bias != 0 &&
+        caller >= bias + 0x12af100ULL &&
+        caller <= bias + 0x12af108ULL) {
+        return 0;
+    }
+    ++tl_usleepCalls;
+    tl_usleepUs += usec;
+    if (bias != 0 && caller >= bias) {
+        tl_lastSleepCallerOffset = caller - bias;
+    }
+    return ::usleep(static_cast<useconds_t>(usec));
+}
+
+int bionicNanosleep(const struct timespec* req, struct timespec* rem) {
+    if (req != nullptr && (req->tv_sec > 0 || req->tv_nsec > 0)) {
+        const uintptr_t bias = resolveMainImageLoadBias();
+        const uintptr_t caller =
+            reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        ++tl_nanosleepCalls;
+        tl_nanosleepUs += static_cast<uint64_t>(req->tv_sec) * 1000000ULL +
+                          static_cast<uint64_t>(req->tv_nsec) / 1000ULL;
+        if (bias != 0 && caller >= bias) {
+            tl_lastSleepCallerOffset = caller - bias;
+        }
+    }
+    return ::nanosleep(req, rem);
+}
 
 void* bionicMmap(void*, size_t length, int protection, int flags, int fd, off_t offset) {
     const bool fileBacked = fd >= 0;
@@ -348,13 +420,13 @@ void* bionicMmap(void*, size_t length, int protection, int flags, int fd, off_t 
         }
         return reinterpret_cast<void*>(-1);
     }
-    std::memset(allocation, 0, allocationSize);
     ssize_t readBytes = -1;
     if (fileBacked) {
         const off_t original = ::lseek(fd, 0, SEEK_CUR);
-        const bool positioned = original >= 0 && ::lseek(fd, offset, SEEK_SET) >= 0;
+        const bool positioned =
+            original >= 0 && (original == offset || ::lseek(fd, offset, SEEK_SET) >= 0);
         readBytes = positioned ? ::read(fd, allocation, length) : -1;
-        if (original >= 0) {
+        if (original >= 0 && (readBytes < 0 || offset + readBytes != original)) {
             ::lseek(fd, original, SEEK_SET);
         }
         if (readBytes < 0) {
@@ -369,23 +441,30 @@ void* bionicMmap(void*, size_t length, int protection, int flags, int fd, off_t 
             std::free(allocation);
             return reinterpret_cast<void*>(-1);
         }
+        const size_t filled = static_cast<size_t>(readBytes);
+        if (filled < allocationSize) {
+            std::memset(static_cast<unsigned char*>(allocation) + filled, 0,
+                        allocationSize - filled);
+        }
+    } else {
+        std::memset(allocation, 0, allocationSize);
     }
     mutexLock(&gMappingMutex);
     for (MappingEntry& entry : gMappings) {
         if (!entry.used) {
             entry = {allocation, allocationSize, true};
+            ++gOccupiedMappings;
+            const size_t currentUsed = gOccupiedMappings;
             mutexUnlock(&gMappingMutex);
             ++gFileMap.successes;
-            if (gFileMap.highWater < occupiedMappingSlots()) {
-                gFileMap.highWater = occupiedMappingSlots();
+            if (gFileMap.highWater < currentUsed) {
+                gFileMap.highWater = currentUsed;
             }
             // A short read is not a failure here: mmap of a region past EOF
-            // legitimately zero-fills the tail, and the allocation was already
-            // memset. It is still recorded, because "read returned fewer bytes
-            // than we asked for" is the other thing worth seeing.
+            // legitimately zero-fills the tail, and the tail was zeroed above.
             if (fileBacked &&
                 (gFileMap.successes <= kFileMapSuccessBudget ||
-                 gFileMap.successes % kFileMapSampleEvery == 0)) {
+                 (rr3::gfxPerCallLog() && gFileMap.successes % kFileMapSampleEvery == 0))) {
                 logFileMapping("mmap-file-ok", "ok", length, protection, flags, fd,
                                offset, static_cast<long long>(readBytes), allocation);
             }
@@ -447,6 +526,9 @@ int bionicMunmap(void* address, size_t) {
     }
     std::free(entry->address);
     *entry = {};
+    if (gOccupiedMappings > 0) {
+        --gOccupiedMappings;
+    }
     mutexUnlock(&gMappingMutex);
     return 0;
 }

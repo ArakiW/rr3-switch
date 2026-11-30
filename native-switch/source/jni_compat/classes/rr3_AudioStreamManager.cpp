@@ -31,7 +31,7 @@
  * the audio device is there, it just is not Android's.
  */
 #include "../jni.h"
-#include "../jni_internals.h"`n#include "../../eap_port/trace_adapter.h"
+#include "../jni_internals.h"
 
 static Class clazz = {
     .classpath = "com/firemint/realracing/AudioStreamManager",
@@ -50,6 +50,10 @@ static void lifecycle(JNIEnv *, jobject, jclass) {}
 static void static_lifecycle(JNIEnv *, jclass) {}
 static void set_audio_manager(JNIEnv *, jobject, jclass, jobject) {}
 static jboolean available(JNIEnv *, jobject, jclass) { return JNI_TRUE; }
+// The Switch runtime owns its output session and has no Android media player
+// whose playback should suppress the guest's music.
+static jboolean is_user_music_playing(JNIEnv *, jclass) { return JNI_FALSE; }
+static void request_music_focus(JNIEnv *, jclass) {}
 
 static const ManagedMethod methods[] = {
     ManagedMethod::RegisterNonVirtual<&ctor>(clazz, "<init>", "()V"),
@@ -62,6 +66,8 @@ static const ManagedMethod methods[] = {
         clazz, "setAudioManager", "(Landroid/media/AudioManager;)V"),
     ManagedMethod::RegisterStatic<&static_lifecycle>(clazz, "staticOnPause", "()V"),
     ManagedMethod::RegisterStatic<&static_lifecycle>(clazz, "staticOnResume", "()V"),
+    ManagedMethod::RegisterStatic<&is_user_music_playing>(clazz, "staticIsUserMusicPlaying", "()Z"),
+    ManagedMethod::RegisterStatic<&request_music_focus>(clazz, "staticRequestMusicFocus", "()V"),
     {NULL},
 };
 

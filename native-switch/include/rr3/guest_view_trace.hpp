@@ -93,11 +93,18 @@ GLuint guestViewTracedGlCreateShader(GLenum type);
 void guestViewTracedGlShaderSource(GLuint shader, GLsizei count,
                                    const GLchar* const* strings, const GLint* lengths);
 void guestViewTracedGlCompileShader(GLuint shader);
-void guestViewTracedGlLinkProgram(GLuint program);
+GLuint guestViewTracedGlCreateProgram();
+void guestViewTracedGlDeleteProgram(GLuint program);
 void guestViewTracedGlAttachShader(GLuint program, GLuint shader);
+void guestViewTracedGlDetachShader(GLuint program, GLuint shader);
+void guestViewTracedGlBindAttribLocation(GLuint program, GLuint index,
+                                         const GLchar* name);
+void guestViewTracedGlLinkProgram(GLuint program);
 void guestViewTracedGlShaderBinary(GLsizei count, const GLuint* shaders,
                                    GLenum binaryformat, const void* binary,
                                    GLsizei length);
+// Persists any newly linked GLES program binaries to disk and logs cache stats.
+void flushGuestProgramBinaryCache();
 
 void guestViewTraceStackCheckFailure(uintptr_t caller);
 

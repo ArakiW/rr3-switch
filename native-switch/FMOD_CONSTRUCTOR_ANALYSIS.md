@@ -97,7 +97,7 @@ OpenSL/AAudio callbacks would deadlock. The rehost therefore provides:
    a durable report.
 
 Self-test bits: `fmodAudioStubSelfTest` expected `0x3f`.
-Report line: `fmod_audio silent=yes ... audible=0 ...`.
+Historical stub report: `fmod_audio silent=yes ... audible=0 ...`. The current report labels hardware audibility as unmeasured; a successful device submission is not a listening test.
 
 This does not change the dependency-constructor path: the two FMOD
 constructors only initialize global state and still pass 3/3 on device.

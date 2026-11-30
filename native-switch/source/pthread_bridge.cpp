@@ -1,4 +1,6 @@
 #include "rr3/pthread_bridge.hpp"
+#include "rr3/diagnostic_census.hpp"
+#include "rr3/gfx_backend.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/root_pc_sampler.hpp"
 #include "rr3/tls_probe.hpp"
@@ -136,6 +138,87 @@ struct ThreadAttrSlot {
 
 Mutex gRegistryLock{};
 ObjectSlot<pthread_mutex_t> gMutexes[kMutexCapacity]{};
+constexpr size_t kMutexHashSlots = 1024;  // power of two, 4x kMutexCapacity
+int16_t gMutexHash[kMutexHashSlots]{};    // 0=empty, -1=tombstone, slotIndex+1=occupied
+size_t gMutexHashTombstones = 0;
+
+inline size_t mutexHashBucket(const void* guest) {
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(guest));
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h & (kMutexHashSlots - 1));
+}
+
+ObjectSlot<pthread_mutex_t>* findMutexSlotLocked(const void* guest) {
+    if (guest == nullptr) {
+        return nullptr;
+    }
+    size_t bucket = mutexHashBucket(guest);
+    for (size_t probe = 0; probe < kMutexHashSlots; ++probe) {
+        const int16_t entry = gMutexHash[bucket];
+        if (entry == 0) {
+            return nullptr;
+        }
+        if (entry > 0) {
+            ObjectSlot<pthread_mutex_t>& slot = gMutexes[static_cast<size_t>(entry - 1)];
+            if (slot.used && slot.guest == guest) {
+                return &slot;
+            }
+        }
+        bucket = (bucket + 1) & (kMutexHashSlots - 1);
+    }
+    return nullptr;
+}
+
+void mutexHashInsertLocked(const void* guest, size_t slotIndex) {
+    size_t bucket = mutexHashBucket(guest);
+    for (size_t probe = 0; probe < kMutexHashSlots; ++probe) {
+        const int16_t entry = gMutexHash[bucket];
+        if (entry <= 0) {
+            if (entry < 0 && gMutexHashTombstones > 0) {
+                --gMutexHashTombstones;
+            }
+            gMutexHash[bucket] = static_cast<int16_t>(slotIndex + 1);
+            return;
+        }
+        if (gMutexes[static_cast<size_t>(entry - 1)].guest == guest) {
+            gMutexHash[bucket] = static_cast<int16_t>(slotIndex + 1);
+            return;
+        }
+        bucket = (bucket + 1) & (kMutexHashSlots - 1);
+    }
+}
+
+void mutexHashRebuildLocked() {
+    std::memset(gMutexHash, 0, sizeof(gMutexHash));
+    gMutexHashTombstones = 0;
+    for (size_t i = 0; i < kMutexCapacity; ++i) {
+        if (gMutexes[i].used && gMutexes[i].guest != nullptr) {
+            mutexHashInsertLocked(gMutexes[i].guest, i);
+        }
+    }
+}
+
+void mutexHashRemoveLocked(const void* guest, size_t slotIndex) {
+    const int16_t target = static_cast<int16_t>(slotIndex + 1);
+    size_t bucket = mutexHashBucket(guest);
+    for (size_t probe = 0; probe < kMutexHashSlots; ++probe) {
+        const int16_t entry = gMutexHash[bucket];
+        if (entry == 0) {
+            return;
+        }
+        if (entry == target) {
+            gMutexHash[bucket] = -1;
+            ++gMutexHashTombstones;
+            if (gMutexHashTombstones >= kMutexHashSlots / 4) {
+                mutexHashRebuildLocked();
+            }
+            return;
+        }
+        bucket = (bucket + 1) & (kMutexHashSlots - 1);
+    }
+}
 ObjectSlot<pthread_cond_t> gConditions[kCondCapacity]{};
 ObjectSlot<pthread_rwlock_t> gRwlocks[kRwlockCapacity]{};
 ObjectSlot<pthread_once_t> gOnceControls[kOnceCapacity]{};
@@ -148,12 +231,6 @@ GuestThread gReaperGuest{};
 // Sticky once set: the process is shutting down guest images, so new guest
 // threads must not be created and the reaper must not be restarted.
 bool gQuiesceRequested{};
-
-// Guest synchronization can block indefinitely inside Render. Bounded waits
-// keep the real blocking semantics but emit a durable breadcrumb when a
-// primitive stays blocked, so the next device run pins the hang instead of
-// stalling silently on a black screen.
-constexpr long kSyncBlockedReportNanos = 500000000LL;
 
 // ---------------------------------------------------------------------------
 // Per-guest-thread activity census.
@@ -960,56 +1037,13 @@ bool censusConfRingFull() {
     return found;
 }
 
-// Kill switch for the whole census, for the one experiment that matters most:
-// does the guest's second onViewRenderJNI return once nothing of ours is
-// touching the emulated SD card? The census writes ~250 lines per 4 s sweep
-// (open + append + close each) and the guest is doing its own file I/O in the
-// render path on the same card, so a starved card read looks exactly like a
-// guest that hangs by itself. Enable with `census=off` in the census conf, or
-// RR3_CENSUS=0. Everything downstream already early-returns on !gCensusArmed,
-// so gating censusArm() is enough to go quiet.
-bool censusConfDisabled() {
-    std::FILE* file = std::fopen(kCensusConf, "r");
-    if (file == nullptr) {
-        return false;
-    }
-    char line[128];
-    bool found = false;
-    while (std::fgets(line, sizeof(line), file) != nullptr) {
-        char* cursor = line;
-        while (*cursor == ' ' || *cursor == '\t') {
-            ++cursor;
-        }
-        if (*cursor == '#' || *cursor == '\n' || *cursor == '\r'
-            || *cursor == '\0') {
-            continue;
-        }
-        if (std::strncmp(cursor, "census=", 7) == 0
-            && (cursor[7] == '0'
-                || (cursor[7] == 'o' && cursor[8] == 'f'
-                    && cursor[9] == 'f' && (cursor[10] == '\n'
-                                            || cursor[10] == '\r'
-                                            || cursor[10] == '\0')))) {
-            found = true;
-            break;
-        }
-    }
-    std::fclose(file);
-    return found;
-}
-
+// Shared opt-in with the main/render thread PC sampler. Frame counters are independent.
 int gCensusDisabledResolved;
 bool gCensusDisabled;
-
 bool censusDisabled() {
-    if (gCensusDisabledResolved == 0) {
+    if (!gCensusDisabledResolved) {
+        gCensusDisabled = !diagnosticCensusRequested(std::getenv("RR3_CENSUS"), kCensusConf);
         gCensusDisabledResolved = 1;
-        const char* env = std::getenv("RR3_CENSUS");
-        if (env != nullptr && env[0] == '0' && env[1] == '\0') {
-            gCensusDisabled = true;
-        } else {
-            gCensusDisabled = censusConfDisabled();
-        }
     }
     return gCensusDisabled;
 }
@@ -4363,7 +4397,7 @@ const GuestStartupPlan& guestFrameCensusPlan() {
 //
 // void rr3RootPcSamplerStart(void);   // declare this at the call site.
 extern "C" void rr3RootPcSamplerStart(void) {
-    if (gRootPcSamplerStarted) {
+    if (censusDisabled() || gRootPcSamplerStarted) {
         return;
     }
     gRootPcSamplerStarted = true;
@@ -4661,7 +4695,7 @@ int createMutexLocked(void* guest, int type, pthread_mutex_t** output) {
     if (guest == nullptr) {
         return EINVAL;
     }
-    ObjectSlot<pthread_mutex_t>* existing = findSlot(gMutexes, guest);
+    ObjectSlot<pthread_mutex_t>* existing = findMutexSlotLocked(guest);
     if (existing != nullptr) {
         *output = &existing->host;
         return 0;
@@ -4687,6 +4721,7 @@ int createMutexLocked(void* guest, int type, pthread_mutex_t** output) {
     }
     slot->guest = guest;
     slot->used = true;
+    mutexHashInsertLocked(guest, static_cast<size_t>(slot - gMutexes));
     *output = &slot->host;
     return 0;
 }
@@ -4913,8 +4948,11 @@ void condWaitLedgerBudgetSpent(uint64_t suppressed) {
 }
 
 void noteMutexWait(void* mutex, const void* caller) {
+    if (!gCensusArmed) {
+        return;
+    }
     mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_mutex_t>* slot = findSlot(gMutexes, mutex);
+    ObjectSlot<pthread_mutex_t>* slot = findMutexSlotLocked(mutex);
     if (slot != nullptr) {
         ++slot->waits;
         slot->lastWaitReturn = caller;
@@ -4975,12 +5013,15 @@ MutexOwnerTag currentMutexOwner() {
 }
 
 void mutexNoteAcquire(void* guest, const void* site) {
+    if (!gCensusArmed) {
+        return;
+    }
     const MutexOwnerTag tag = currentMutexOwner();
     if (!tag.valid) {
         return;
     }
     mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_mutex_t>* slot = findSlot(gMutexes, guest);
+    ObjectSlot<pthread_mutex_t>* slot = findMutexSlotLocked(guest);
     if (slot != nullptr) {
         slot->ownerKey = tag.key;
         slot->ownerOrdinal = tag.ordinal;
@@ -4992,11 +5033,14 @@ void mutexNoteAcquire(void* guest, const void* site) {
     mutexUnlock(&gRegistryLock);
 }
 
-// Real contention, counted in the EBUSY loop of guestPthreadMutexLock. Separate
-// from `waits`, which counts requests; see the note at the call site.
+// Count contended lock requests separately from all requests. Keep the
+// existing blockedSpins field for compatibility with census readers.
 void mutexNoteContended(void* guest, uint64_t spins) {
+    if (!gCensusArmed) {
+        return;
+    }
     mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_mutex_t>* slot = findSlot(gMutexes, guest);
+    ObjectSlot<pthread_mutex_t>* slot = findMutexSlotLocked(guest);
     if (slot != nullptr) {
         slot->blockedSpins += spins;
         if (spins > slot->worstSpins) {
@@ -5007,9 +5051,13 @@ void mutexNoteContended(void* guest, uint64_t spins) {
 }
 
 void mutexNoteRelease(void* guest) {
+    if (!gCensusArmed) {
+        return;
+    }
+    const uintptr_t ownerKey = censusKey();
     mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_mutex_t>* slot = findSlot(gMutexes, guest);
-    if (slot != nullptr) {
+    ObjectSlot<pthread_mutex_t>* slot = findMutexSlotLocked(guest);
+    if (slot != nullptr && slot->ownerKey == ownerKey) {
         slot->held = false;
         slot->ownerKey = 0;
         slot->acquireSite = nullptr;
@@ -5427,9 +5475,39 @@ struct GuestThreadStartContext {
     CensusEntry* census;
 };
 
+void assignGuestWorkerCore() {
+    // Horizon OS uses cooperative per-core scheduling at default priority 0x2C
+    // and defaults newly created pthreads onto Core 0 alongside the main render
+    // thread. Spreading guest worker threads across all available secondary
+    // cores (Cores 1, 2, and 3 when permitted by InfoType_CoreMask) and
+    // excluding Core 0 from their affinity mask keeps background I/O, physics,
+    // audio, and decompression running in true parallel without preempting or
+    // starving Core 0.
+    static uint32_t s_workerCoreCursor = 0;
+    u64 allowedMask = 0;
+    if (R_SUCCEEDED(svcGetInfo(&allowedMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+        const u64 workerMask64 = (allowedMask & ~1ULL) != 0 ? (allowedMask & ~1ULL) : allowedMask;
+        s32 availableCores[4]{};
+        uint32_t coreCount = 0;
+        for (s32 core = 0; core < 4; ++core) {
+            if ((workerMask64 & (1ULL << core)) != 0) {
+                availableCores[coreCount++] = core;
+            }
+        }
+        if (coreCount > 0) {
+            const uint32_t idx = __atomic_fetch_add(&s_workerCoreCursor, 1u, __ATOMIC_RELAXED);
+            const s32 targetCore = availableCores[idx % coreCount];
+            const Handle selfHandle = threadGetCurHandle();
+            svcSetThreadCoreMask(selfHandle != INVALID_HANDLE ? selfHandle : CUR_THREAD_HANDLE,
+                                 targetCore, static_cast<u32>(workerMask64));
+        }
+    }
+}
+
 void* guestThreadStart(void* opaque) {
     const GuestThreadStartContext context = *static_cast<GuestThreadStartContext*>(opaque);
     std::free(opaque);
+    assignGuestWorkerCore();
     censusAttach(context.census);
     GuestTlsScope tlsScope;
     if (!tlsScope.active()) {
@@ -6029,8 +6107,12 @@ void* reapDetachedThreadWorker(void*) {
                                        rawWords);
                 }
             }
-            guestViewWideLog("reaper-asset-singleton", waitedNanos,
-                             kReaperWaitSliceNanos, details);
+            static unsigned s_reaperDiagLogs = 0;
+            if (rr3::gfxPerCallLog() || s_reaperDiagLogs < 3u) {
+                ++s_reaperDiagLogs;
+                guestViewWideLog("reaper-asset-singleton", waitedNanos,
+                                 kReaperWaitSliceNanos, details);
+            }
         }
         reapDetachedThreadsLocked();
         mutexUnlock(&gRegistryLock);
@@ -6290,13 +6372,17 @@ int guestPthreadMutexInit(void* mutex, const void* attribute) {
 
 int guestPthreadMutexDestroy(void* mutex) {
     mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_mutex_t>* slot = findSlot(gMutexes, mutex);
+    ObjectSlot<pthread_mutex_t>* slot = findMutexSlotLocked(mutex);
     if (slot == nullptr) {
         mutexUnlock(&gRegistryLock);
         return EINVAL;
     }
+    const size_t slotIndex = static_cast<size_t>(slot - gMutexes);
     const int result = ::pthread_mutex_destroy(&slot->host);
-    if (result == 0) *slot = {};
+    if (result == 0) {
+        mutexHashRemoveLocked(mutex, slotIndex);
+        *slot = {};
+    }
     mutexUnlock(&gRegistryLock);
     return result;
 }
@@ -6308,30 +6394,12 @@ int guestPthreadMutexLock(void* mutex) {
     const int result = getMutex(mutex, &host);
     if (result != 0) return result;
     int lockResult = ::pthread_mutex_trylock(host);
-    uint64_t spins = 0;
-    while (lockResult == EBUSY) {
-        ++spins;
+    if (lockResult == EBUSY) {
+        // Let the owner wake the waiter as soon as it unlocks. Polling every
+        // 500 ms delayed even short handoffs during serialized loading.
+        mutexNoteContended(mutex, 1);
         guestViewTraceSyncBlocked("mutex", 52);
-        svcSleepThread(kSyncBlockedReportNanos);
-        lockResult = ::pthread_mutex_trylock(host);
-    }
-    // REAL contention, counted where it actually happens.
-    //
-    // `noteMutexWait` is called unconditionally on entry to this function, once
-    // per REQUEST, whether or not the lock is contended -- so `waits` in the
-    // ledger means "asked for", not "waited for". A first pass of the
-    // census-mutex-waited rows read `waits == acquires` as "510 threads queueing
-    // on a lock nobody holds" (20261005-084007-waitsite). It is a tautology: both
-    // counters are incremented by the same call, in sequence.
-    //
-    // The number that means contention is how many times this loop went round,
-    // and the 2026-10-05 run measured it as ZERO everywhere:
-    // `census-wait-sum condvars_waited_on=0 total_waits=0`, and no sync-blocked
-    // record of any kind. The main thread's PC inside `mutexLock+80` is a thread
-    // that happened to be executing a lock when the census paused it, not a
-    // thread waiting for one.
-    if (spins != 0) {
-        mutexNoteContended(mutex, spins);
+        lockResult = ::pthread_mutex_lock(host);
     }
     if (lockResult == 0) {
         mutexNoteAcquire(mutex, __builtin_return_address(0));
@@ -6537,7 +6605,7 @@ int guestPthreadCondWait(void* condition, void* mutex) {
         if (due) {
             // ONE acquisition for the read and the write together.
             ledger = condWaitLedgerOf(condition);
-            char details[256];
+            char details[384];
             // WHOSE CODE IS THE WAITER IN?  The ledger records the address
             // the wait returned to, and the port already knows how to say
             // which guest image an address belongs to (loaderLocateAddress,
@@ -6545,21 +6613,22 @@ int guestPthreadCondWait(void* condition, void* mutex) {
             // number cannot be acted on; "libfmodex.so+0x1d2a30" can.
             char waitWhere[96] = "(not in a guest image)";
             rr3::loaderLocateAddress(
-                reinterpret_cast<uint64_t>(ledger.lastWaitReturn),
+                reinterpret_cast<uint64_t>(caller),
                 waitWhere, sizeof(waitWhere));
             __builtin_snprintf(details, sizeof(details),
-                               "obj=%p known=%d waited_ms=%llu waits=%llu "
+                               "thread=0x%x tick=%llu obj=%p known=%d waited_ms=%llu waits=%llu "
                                "signals=%llu deficit_at_entry=%llu epoch=%llu "
                                "wait_caller=%p wait_caller_at=%s "
                                "budget_ms=%llu outcome=%s",
-                               condition,
+                               threadGetCurHandle(),
+                               (unsigned long long)armGetSystemTick(), condition,
                                ledger.known ? 1 : 0,
                                (unsigned long long)waitedMs,
                                (unsigned long long)ledger.waits,
                                (unsigned long long)ledger.signals,
                                (unsigned long long)deficitAtEntry,
                                (unsigned long long)ledger.signalEpoch,
-                               ledger.lastWaitReturn,
+                               caller,
                                waitWhere,
                                (unsigned long long)kCondWaitBudgetMs,
                                waitedMs >= kCondWaitBudgetMs ? "GIVING-UP"

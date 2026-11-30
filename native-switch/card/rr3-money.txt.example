@@ -1,0 +1,30 @@
+# =============================================================================
+# Real Racing 3 Switch Port - In-Game Money Editor
+# =============================================================================
+#
+# METHOD 1 (RECOMMENDED - Live In-Game Overlay):
+#   Once in the main menu, press  L + R + MINUS (-)  to open the Money Editor.
+#     - D-Pad / Left Stick Up/Down   : Select currency (R$, Gold, M$, Reset Cap, Preset, Apply)
+#     - D-Pad / Left Stick Left/Right: Decrease / increase value
+#     - ZL / ZR                      : Change step size (1K..10M R$, 10..100K Gold, 10K..5M M$)
+#     - X                            : Fill Max Preset (99,999,999 R$ / 99,999 Gold / 5,000,000 M$)
+#     - Y                            : Reset edits to current live balance
+#     - A                            : Apply immediately & save to profile (persists across restarts)
+#     - B  or  L + R + MINUS         : Close overlay
+#
+# METHOD 2 (One-Shot SD Card Config File):
+#   Rename this file to  rr3-money.txt  (inside sdmc:/switch/rr3-native-rehost/)
+#   and uncomment the lines below. Values apply automatically once when the main
+#   menu loads, save immediately to doc/character.2.dat & doc/player_profile.2.dat,
+#   and append `applied=1` so future launches do not overwrite your progress.
+#
+#   Absolute values (set exact balance) OR +/- deltas (add/subtract):
+# rs=99999999
+# gold=99999
+# ms=5000000
+# reset_ms_daily=1
+#
+#   Examples using delta syntax:
+# rs=+10000000
+# gold=+5000
+# ms=+1000000

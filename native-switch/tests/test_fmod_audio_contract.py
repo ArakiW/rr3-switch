@@ -25,7 +25,8 @@ def main() -> None:
     assert "audible" in header
     assert "copy.audible = 0" in stub
     assert "audible stays 0" in stub or "audible is ALWAYS zero" in header
-    assert "silent=yes" in ui
+    assert "hardware_audibility=unmeasured" in ui
+    assert "fmod_audio silent=yes" not in ui
     # Must not claim playback succeeded on hardware.
     assert "playing=yes" not in stub
     assert "audio_ok=yes" not in ui

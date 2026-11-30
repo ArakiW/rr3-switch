@@ -817,17 +817,9 @@ if ($guestLogArchived -eq 'archived') {
                      'phase=guest-thread ', 'phase=guest-thread-start ')) {
         $probes["guest:$p"] = ([regex]::Matches($guestText, [regex]::Escape($p))).Count
     }
-    # frames= appears many times in a run and only the LAST one is the total.
-    # CORRECTED 2026-10-19: this used [regex]::Match, which returns the FIRST hit,
-    # and the first hit in a real archive is "fpwalk-end ... frames=1" -- the
-    # stack walker's own frame count, not the render loop's. Every census since
-    # the field existed therefore reported frames=1 while the run was actually
-    # at ~16,000, which reads exactly like "the guest wedged on frame one" and
-    # has already been mistaken for that more than once.
-    #
-    # framesFirst is kept so the artifact that caused the confusion stays
-    # visible in the archive instead of being quietly corrected in place.
-    $allFrames = [regex]::Matches($guestText, 'frames=(\d+)')
+    # Use only render telemetry. Decoded clip lengths and released audio frames
+    # are also called frames, but neither measures game progress.
+    $allFrames = [regex]::Matches($guestText, 'phase=(?:guest-frame-census\b[^\r\n]*?\bframe|gfx-stats\b[^\r\n]*?\bframes)=(\d+)')
     if ($allFrames.Count -gt 0) {
         $summary.frames = [int]$allFrames[$allFrames.Count - 1].Groups[1].Value
         $summary.framesFirst = [int]$allFrames[0].Groups[1].Value

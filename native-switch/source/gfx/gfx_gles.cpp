@@ -1042,11 +1042,14 @@ void dxtRememberUploadedTexel(GLenum target, GLint level, GLenum internalformat,
     }
     const bool dxt5 = (internalformat == 0x83F3);
     const bool dxt1 = (internalformat == 0x83F0 || internalformat == 0x83F1);
-    if (!dxt1 && !dxt5) {
+    if ((!dxt1 && !dxt5) || !gfxPerCallLog()) {
         return;
     }
     // The previous texture is finished now, so measure it.
     dxtFlushReadback();
+    if (g_dxtReadbackLines >= kDxtReadbackBudget) {
+        return;
+    }
 
     GLint texture = 0;
     __real_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
@@ -1313,13 +1316,13 @@ extern "C" void __wrap_glGetIntegerv(GLenum pname, GLint* data) {
             break;
         case GL_VIEWPORT:
             fillInts(data, 4, 0);
-            data[2] = gfxViewWidthOverride() > 0 ? gfxViewWidthOverride() : 1280;
-            data[3] = gfxViewHeightOverride() > 0 ? gfxViewHeightOverride() : 720;
+            data[2] = gfxViewWidth();
+            data[3] = gfxViewHeight();
             break;
         case GL_SCISSOR_BOX:
             fillInts(data, 4, 0);
-            data[2] = gfxViewWidthOverride() > 0 ? gfxViewWidthOverride() : 1280;
-            data[3] = gfxViewHeightOverride() > 0 ? gfxViewHeightOverride() : 720;
+            data[2] = gfxViewWidth();
+            data[3] = gfxViewHeight();
             break;
         case GL_MAX_VIEWPORT_DIMS:
             fillInts(data, 2, 0);

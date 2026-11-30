@@ -560,7 +560,7 @@ bool writeDashboardReport(const DashboardData& data, const char* path) {
                  data.viewProbe.frameLoopEntered ? 1 : 0,
                  static_cast<unsigned long long>(data.viewProbe.framesRendered));
     std::fprintf(file, "guest_pthreads live=%u\n", rr3::guestPthreadLiveCount());
-    std::fprintf(file, "fmod_audio silent=yes opens=%u enqueues=%u callbacks=%u playReq=%u audible=%u aaudio_refuse=%u aaudio_try=%u open_fail=%u\n",
+    std::fprintf(file, "fmod_audio hardware_audibility=unmeasured opens=%u enqueues=%u callbacks=%u playReq=%u audible=%u aaudio_refuse=%u aaudio_try=%u open_fail=%u\n",
                  data.fmodAudio.engineCreates, data.fmodAudio.bufferEnqueues,
                  data.fmodAudio.bufferCallbacks, data.fmodAudio.playRequested,
                  data.fmodAudio.audible, data.fmodAudio.aaudioRefusals,

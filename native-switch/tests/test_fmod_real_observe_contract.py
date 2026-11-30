@@ -8,9 +8,8 @@ On 2026-11-16 the "fmod=real" Eden round ended in an endless walk over a
 NULL object.  The first fault was a read at 0x50 -- the real library's
 "ldr x0, [pool+0x50]" with pool == 0 -- then the whole FMOD System was
 CONSTRUCTED AT ADDRESS 0, then null+0x8 and null+0x1C0 alternated 516,305
-times each.  Read backwards from that log, the guest's FMOD_System_Create
-returned a NULL handle, because FMOD's own memory source could not be
-created.
+times each. The fault addresses do not identify whether the public entry
+was reached, returned, or wrote its output parameter. Log both edges.
 
 TWO THINGS HAVE TO HOLD FOR THAT TO BE FIXABLE AND VISIBLE:
 
@@ -194,6 +193,12 @@ def main():
         % returned.group(1))
     assert "appendGuestBootLine" in observer, (
         "the observer must write its finding to the round's log")
+
+    # A call that never returns must still leave independently flushed evidence.
+    before, after = observer.split("result = real(system);", 1)
+    assert 0 <= before.find("appendGuestBootLine(") < before.find("flushGuestBootLog(") < before.find("findLoaderExportBySoname(")
+    assert 0 <= after.find("appendGuestBootLine(") < after.find("flushGuestBootLog(")
+    assert re.search(r"result\s*==\s*0\s*&&\s*system\s*!=\s*nullptr\s*\?\s*\*system", after)
 
     # ---- 4. the wiring selects exactly the one observed entry point -----
     resolver = definition_body(masked_resolver, "uintptr_t resolveHostSymbol")

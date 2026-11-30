@@ -161,6 +161,12 @@ bool gfxSoftwareDxt();
 // fprintf plus fflush on the emulated SD card. Turning this off removes the
 // port's own logging overhead while preserving census and event lines.
 bool gfxPerCallLog();
+// Recheck published asset digests against served files at launch. Opt-in.
+bool gfxAssetAuditEnabled();
+// Scheduled and input-triggered diagnostic frame exports.
+bool gfxFrameCaptureEnabled();
+// Automatic taps based on screen colors and the tutorial glove.
+bool gfxUiAutoPressEnabled();
 
 // "ccloginok=1": the Cloudcell account manager answers LoginCompleteCallback
 // with success instead of an honest failure.
@@ -244,9 +250,14 @@ int gfxViewHeightOverride();
 // view to the surface.
 void gfxSetOffscreenTargetReady(bool ready);
 
-// The view size with the port's historical default applied.  1280x720 is what
-// this port has always told the guest, and an absent rr3-screen.txt must keep
-// meaning that.
+// Updates the live native NWindow surface dimensions (1280x720 in Handheld,
+// 1920x1080 in Docked). Defaults to 1280x720 until set by runGuestViewProbe.
+void gfxSetRealSurfaceSize(int width, int height);
+int gfxRealSurfaceWidth();
+int gfxRealSurfaceHeight();
+
+// The view size with the port's live surface default applied (1280x720 in
+// Handheld, 1920x1080 in Docked).
 int gfxViewWidth();
 int gfxViewHeight();
 

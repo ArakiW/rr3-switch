@@ -943,6 +943,8 @@ ElfLoaderUnload closeSegmentedMappingsDetailed() {
         }
         for (auto cursor = image.ranges.rbegin(); cursor != image.ranges.rend(); ++cursor) {
             SegmentCodeMapping& range = *cursor;
+            result.attempted = true;
+            ++result.activeMappings;
             if (range.normalMapped) {
                 svcUnmapMemory(range.targetAddress, range.backing, range.size);
                 std::free(range.backing);
@@ -960,6 +962,7 @@ ElfLoaderUnload closeSegmentedMappingsDetailed() {
                 svcCloseHandle(range.handle);
             }
             std::free(range.backing);
+            ++result.unmappedMappings;
         }
         image.ranges.clear();
         if (imageClean && image.targetReservation != nullptr) {
@@ -1068,7 +1071,7 @@ void missingSymbolDiag(size_t imageIndex, const char* name) {
     }
 }
 
-bool mapNormalSegmentedRange(size_t imageIndex, uint64_t pageOffset,
+[[maybe_unused]] bool mapNormalSegmentedRange(size_t imageIndex, uint64_t pageOffset,
                              uint64_t bytes, u32 permission,
                              ElfLoaderSession* result) {
     CrossImage& image = gLoaderImages[imageIndex];
@@ -1195,6 +1198,7 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
         range.ownerMapped = R_SUCCEEDED(operation);
         if (range.ownerMapped) {
             std::memcpy(range.ownerAddress, image.image.data() + pageOffset, range.size);
+            armDCacheFlush(range.ownerAddress, range.size);
         }
     }
     else {
@@ -1225,6 +1229,17 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
                     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "segRange: MapSlave failed", imageIndex, operation);
                 }
+                else {
+                    // Unmap temporary MapOwner view immediately after MapSlave so
+                    // subsequent virtmemFindCodeMemory calls never collide with it.
+                    const Result unmapOwner = svcControlCodeMemory(
+                        range.handle, CodeMapOperation_UnmapOwner,
+                        range.ownerAddress, range.size, 0);
+                    if (R_SUCCEEDED(unmapOwner)) {
+                        range.ownerMapped = false;
+                        range.ownerAddress = nullptr;
+                    }
+                }
             }
         }
     }
@@ -1248,7 +1263,7 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
         return false;
     }
 
-    if (range.slaveMapped) {
+    if (range.slaveMapped && range.ownerMapped && range.ownerAddress != nullptr) {
         armDCacheFlush(range.ownerAddress, range.size);
     }
     if (permission == Perm_Rx) {
@@ -1334,7 +1349,10 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
                     ++result->segmentedFailures;
                     return false;
                 }
-                pagePermissions[page] = Perm_R;
+                // Horizon OS kernel KCodeMemory slab has only 10 objects total.
+                // Coalescing read-only RELRO pages with the adjacent Perm_Rx run
+                // keeps RELRO non-writable while reducing 4 DSOs from 11 to 8 handles.
+                pagePermissions[page] = Perm_Rx;
             }
         }
 
@@ -1357,11 +1375,11 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
                            page, static_cast<unsigned long long>(pageOffset),
                            static_cast<unsigned long long>(rangeBytes),
                            static_cast<unsigned int>(permission));
-                const bool mapped = permission == Perm_Rx
-                    ? mapSegmentedRange(imageIndex, pageOffset, rangeBytes,
-                                        permission, result)
-                    : mapNormalSegmentedRange(imageIndex, pageOffset, rangeBytes,
-                                              permission, result);
+                // All segments live inside AliasCode (virtmemFindCodeMemory),
+                // where svcCreateCodeMemory + svcControlCodeMemory maps Perm_Rw
+                // via MapOwner and Perm_Rx/Perm_R via MapSlave.
+                const bool mapped = mapSegmentedRange(
+                    imageIndex, pageOffset, rangeBytes, permission, result);
                 if (!mapped) {
                     loaderDiag("FAILED image=%zu name=%s seg=%zu off=0x%llx "
                                "perm=%u stage=%llu rc=%08x actual=%x expected=%x "
@@ -1381,7 +1399,14 @@ bool mapSegmentedRange(size_t imageIndex, uint64_t pageOffset, uint64_t bytes,
             page = endPage;
         }
     }
+    result->segmentedMapperAttempted = true;
+    result->segmentedMapperSucceeded = true;
+    result->segmentedMapperMode = 3;
     gSegmentedSessionActive = true;
+    gLoaderResolutionPlanHash = 1;
+    appendGuestBootLine(
+        "sdmc:/switch/rr3-native-rehost.guest-view.log",
+        "mapSegmented: CodeMemory complete", 208, result->segmentedRegionsVerified);
     return true;
 }
 
@@ -2097,6 +2122,21 @@ void applyPermissionRange(const CrossImage& image, uint64_t virtualAddress,
 }
 
 void enforceSegmentPermissions(ElfLoaderSession* result) {
+    if (result->segmentedMapperMode == 3) {
+        result->permissionApiAvailable = true;
+        result->permissionFallbackUsed = false;
+        result->permissionRanges = result->segmentedRegions;
+        result->permissionRangesVerified = result->segmentedRegionsVerified;
+        result->permissionFailures = 0;
+        result->segmentPermissionsEnforced =
+            result->segmentedRegions > 0 &&
+            result->segmentedRegionsVerified == result->segmentedRegions;
+        appendGuestBootLine(
+            "sdmc:/switch/rr3-native-rehost.guest-view.log",
+            "permEnf: CodeMemory segmented mapping verified", 205,
+            result->permissionRangesVerified);
+        return;
+    }
     const Handle process = envGetOwnProcessHandle();
     if (process == INVALID_HANDLE) {
         // Emulator fallback (Eden/Ryujinx): the 4-DSO images were relocated
@@ -2697,12 +2737,28 @@ ElfLoaderSession loadLinkElfSet(const char* const* paths, size_t pathCount) {
         auditRelro(image, &result);
     }
 
-    if (!mapProcessCodeImages(&result)) {
-        setError(&result, "process-code loader mapping failed");
+    // Standalone NSPs launch directly as an NSO without hbloader, so
+    // envGetOwnProcessHandle() is INVALID_HANDLE. Map every guest segment
+    // with svcCreateCodeMemory (0x4b) + svcControlCodeMemory (0x4c) so real
+    // Switch hardware gets genuine Perm_Rx / Perm_R / Perm_Rw AliasCode
+    // mappings instead of falling back to non-executable heap memory.
+    const bool useCodeMemoryNso =
+        envGetOwnProcessHandle() == INVALID_HANDLE &&
+        envIsNso() &&
+        envIsSyscallHinted(0x4b) &&
+        envIsSyscallHinted(0x4c);
+    const bool mappedOk = useCodeMemoryNso
+        ? mapSegmentedImages(&result)
+        : mapProcessCodeImages(&result);
+    if (!mappedOk) {
+        setError(&result, useCodeMemoryNso
+            ? "code-memory loader mapping failed"
+            : "process-code loader mapping failed");
         {
             char diag[160];
             __builtin_snprintf(diag, sizeof(diag),
-                "loader-early2: mapProcessCodeImages failed stage=%llu img=%llu res=0x%x fails=%llu",
+                "loader-early2: %s failed stage=%llu img=%llu res=0x%x fails=%llu",
+                useCodeMemoryNso ? "mapSegmentedImages" : "mapProcessCodeImages",
                 (unsigned long long)result.segmentedFailureStage,
                 (unsigned long long)result.segmentedFailureImage,
                 (unsigned)result.segmentedFailureResult,
@@ -2737,7 +2793,7 @@ ElfLoaderSession loadLinkElfSet(const char* const* paths, size_t pathCount) {
     // right after its memcpy, before the mapping call, so on the real-mapping
     // path this loop has nothing left to do. The emulator fallback runs out of
     // processBacking, so it keeps the flush.
-    if (result.segmentedMapperMode != 1) {
+    if (result.segmentedMapperMode == 2) {
         for (size_t index = 0; index < gLoaderImageCount; ++index) {
             SegmentedImageMapping& mapped = gSegmentedImages[index];
             if (mapped.processBacking != nullptr) {

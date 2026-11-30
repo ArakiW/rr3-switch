@@ -150,4 +150,12 @@ bool guestTouchControlInjectedThisFrame();
 // stands down rather than guess.
 bool guestTouchControlHasPolled();
 
+// Yield scripted rr3-touch.txt ownership to a real human finger on the
+// hardware digitizer (mirrors the "script yields to human" rule in
+// guest_input.cpp). Drops any pending scripted touch events for the rest of
+// the session so the player's touchscreen works immediately even if an
+// automated rr3-touch.txt script is still on the SD card.
+void yieldGuestTouchControlToHuman();
+bool guestTouchControlYieldedToHuman();
+
 }  // namespace rr3

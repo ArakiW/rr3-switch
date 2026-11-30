@@ -52,6 +52,7 @@
 #include "rr3/gfx_backend.hpp"
 #include "rr3/guest_view_trace.hpp"
 #include "rr3/recovery_guard.hpp"
+#include "rr3/switch_platform.hpp"
 #include "rr3/tls_probe.hpp"
 #include "rr3/png_decode.hpp"
 
@@ -89,6 +90,22 @@ std::atomic<uint64_t> g_frameJniTexTicks{0};
 std::atomic<uint64_t> g_frameJniStrTicks{0};
 std::atomic<uint64_t> g_frameJniFileTicks{0};
 std::atomic<uint64_t> g_frameJniOtherTicks{0};
+
+static thread_local bool s_timeThreadJni = false;
+static thread_local uint64_t s_slowestThreadJniTicks = 0;
+static thread_local char s_slowestThreadJniSite[96]{};
+
+void jniBeginThreadCallTiming() {
+    s_slowestThreadJniTicks = 0;
+    s_slowestThreadJniSite[0] = '\0';
+    s_timeThreadJni = true;
+}
+
+const char* jniEndThreadCallTiming(uint64_t* outTicks) {
+    s_timeThreadJni = false;
+    *outTicks = s_slowestThreadJniTicks;
+    return s_slowestThreadJniSite[0] ? s_slowestThreadJniSite : "none";
+}
 
 // Tracking dominant call site across frames
 struct JniCallSiteRecord {
@@ -254,21 +271,31 @@ char g_fakeObjectObject{};
 // The pool is static, so the cost is BSS only: 512 slots x 4624 B = 2.26 MB,
 // next to the 4 MB byte-array pool this file already carries.
 struct FakeObjectHeader {
-    uint32_t magic;     // 'FOBJ'
-    uint32_t reserved;
+    uint32_t magic;      // 'FOBJ' (0 when released to the free queue)
+    uint16_t localRefs;  // local reference count (0xFFFF = pinned immortal)
+    uint16_t globalRefs; // global reference count (0xFFFF = pinned immortal)
     uintptr_t clazz;
 };
 constexpr uint32_t kFakeObjectMagic = 0x4A424F46;  // FOBJ
-constexpr size_t kFakeObjectSlots = 512;
+constexpr size_t kFakeObjectSlots = 8192;
 constexpr size_t kFakeObjectInstance = kFakeObjectInstanceBytes;
 constexpr size_t kFakeObjectStride = sizeof(FakeObjectHeader) + kFakeObjectInstance;
 static_assert(sizeof(FakeObjectHeader) == 16, "header must stay 16 bytes");
 static_assert(kFakeObjectStride % 8 == 0, "instances must stay 8-aligned");
 
 alignas(8) unsigned char g_fakeObjectPool[kFakeObjectSlots * kFakeObjectStride];
+Mutex g_fakeObjectMutex{};
+size_t g_fakeObjectFreeQueue[kFakeObjectSlots]{};
+size_t g_fakeObjectFreeHead = 0;
+size_t g_fakeObjectFreeTail = 0;
+size_t g_fakeObjectFreeCount = 0;
+size_t g_fakeObjectHighWater = 0;
+size_t g_fakeObjectWrapCursor = 0;
 std::atomic<size_t> g_fakeObjectUsed{0};
+std::atomic<size_t> g_fakeObjectLive{0};
 std::atomic<size_t> g_fakeObjectOverflow{0};
 std::atomic<size_t> g_fakeObjectReused{0};
+std::atomic<size_t> g_fakeObjectRecycled{0};
 
 // --- handle registry --------------------------------------------------------
 //
@@ -353,9 +380,23 @@ void registerHostHandle(uintptr_t address, const char* producer) {
 
 // Last registration wins, which is right: a shared sentinel produced by a
 // later path should report that later path.
+bool isJniStringTableAddress(uintptr_t address);
+bool isFakeClassTableAddress(uintptr_t address);
+
 const char* hostHandleProducer(uintptr_t address) {
     if (address == 0) {
         return nullptr;
+    }
+    const uintptr_t poolStart = reinterpret_cast<uintptr_t>(g_fakeObjectPool);
+    const uintptr_t poolEnd = poolStart + sizeof(g_fakeObjectPool);
+    if (address >= poolStart && address < poolEnd) {
+        return "jniNewObjectV/pool";
+    }
+    if (isJniStringTableAddress(address)) {
+        return "makeJniString/table";
+    }
+    if (isFakeClassTableAddress(address)) {
+        return "classHandleFor/new";
     }
     const size_t count = g_hostHandleCount.load(std::memory_order_relaxed);
     const size_t limit = count < kHostHandleSlots ? count : kHostHandleSlots;
@@ -388,11 +429,50 @@ FakeObjectHeader* fakeObjectHeaderFor(uintptr_t object) {
 }
 
 uintptr_t newFakeObject(uintptr_t clazz) {
-    size_t index = g_fakeObjectUsed.fetch_add(1);
-    bool recycled = false;
-    if (index >= kFakeObjectSlots) {
-        index %= kFakeObjectSlots;
-        recycled = true;
+    mutexLock(&g_fakeObjectMutex);
+    size_t index = 0;
+    bool emergencyEvict = false;
+    uintptr_t evictedInstance = 0;
+    if (g_fakeObjectFreeCount > 0) {
+        index = g_fakeObjectFreeQueue[g_fakeObjectFreeHead];
+        g_fakeObjectFreeHead = (g_fakeObjectFreeHead + 1) % kFakeObjectSlots;
+        --g_fakeObjectFreeCount;
+        g_fakeObjectRecycled.fetch_add(1, std::memory_order_relaxed);
+    } else if (g_fakeObjectHighWater < kFakeObjectSlots) {
+        index = g_fakeObjectHighWater++;
+    } else {
+        // Emergency fallback only if all kFakeObjectSlots handles remain pinned
+        // simultaneously. Prefer unpinned local-only slots over global-referenced
+        // cached handles (e.g., Font/GlyphVector globals) before wrapping.
+        size_t candidate = g_fakeObjectWrapCursor;
+        bool foundUnpinned = false;
+        for (size_t probe = 0; probe < kFakeObjectSlots; ++probe) {
+            const size_t tryIdx = (g_fakeObjectWrapCursor + probe) % kFakeObjectSlots;
+            const FakeObjectHeader* tryHdr = reinterpret_cast<const FakeObjectHeader*>(
+                g_fakeObjectPool + tryIdx * kFakeObjectStride);
+            if (tryHdr->magic != kFakeObjectMagic ||
+                (tryHdr->globalRefs == 0 && tryHdr->localRefs != 0xFFFFu)) {
+                candidate = tryIdx;
+                foundUnpinned = true;
+                break;
+            }
+        }
+        if (!foundUnpinned) {
+            for (size_t probe = 0; probe < kFakeObjectSlots; ++probe) {
+                const size_t tryIdx = (g_fakeObjectWrapCursor + probe) % kFakeObjectSlots;
+                const FakeObjectHeader* tryHdr = reinterpret_cast<const FakeObjectHeader*>(
+                    g_fakeObjectPool + tryIdx * kFakeObjectStride);
+                if (tryHdr->globalRefs != 0xFFFFu) {
+                    candidate = tryIdx;
+                    break;
+                }
+            }
+        }
+        index = candidate;
+        g_fakeObjectWrapCursor = (index + 1) % kFakeObjectSlots;
+        emergencyEvict = true;
+        evictedInstance = reinterpret_cast<uintptr_t>(
+            g_fakeObjectPool + index * kFakeObjectStride + sizeof(FakeObjectHeader));
         const size_t over = ++g_fakeObjectOverflow;
         if (over <= 4) {
             char details[192];
@@ -405,18 +485,101 @@ uintptr_t newFakeObject(uintptr_t clazz) {
             guestViewWideLog("jni-object-pool", (unsigned long long)over,
                              (unsigned long long)index, details);
         }
+        g_fakeObjectReused.fetch_add(1, std::memory_order_relaxed);
     }
-    if (recycled) {
-        g_fakeObjectReused.fetch_add(1);
+    g_fakeObjectUsed.fetch_add(1, std::memory_order_relaxed);
+    if (!emergencyEvict) {
+        g_fakeObjectLive.fetch_add(1, std::memory_order_relaxed);
     }
     FakeObjectHeader* header =
         reinterpret_cast<FakeObjectHeader*>(g_fakeObjectPool + index * kFakeObjectStride);
     __builtin_memset(g_fakeObjectPool + index * kFakeObjectStride, 0, kFakeObjectStride);
     header->magic = kFakeObjectMagic;
+    header->localRefs = 1;
+    header->globalRefs = 0;
     header->clazz = clazz;
     const uintptr_t instance = reinterpret_cast<uintptr_t>(header + 1);
-    registerHostHandle(instance, "jniNewObjectV/pool");
+    if (evictedInstance != 0) {
+        glyphvector::onDeleteObject(evictedInstance);
+    }
+    mutexUnlock(&g_fakeObjectMutex);
     return instance;
+}
+
+void pinFakeObject(uintptr_t object) {
+    if (object == 0) {
+        return;
+    }
+    mutexLock(&g_fakeObjectMutex);
+    FakeObjectHeader* header = fakeObjectHeaderFor(object);
+    if (header != nullptr) {
+        header->localRefs = 0xFFFFu;
+        header->globalRefs = 0xFFFFu;
+    }
+    mutexUnlock(&g_fakeObjectMutex);
+}
+
+void retainFakeObject(uintptr_t object, bool global) {
+    if (object == 0) {
+        return;
+    }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(g_fakeObjectPool);
+    const uintptr_t end = start + sizeof(g_fakeObjectPool);
+    if (object < start + sizeof(FakeObjectHeader) || object >= end) {
+        return;
+    }
+    mutexLock(&g_fakeObjectMutex);
+    FakeObjectHeader* header = fakeObjectHeaderFor(object);
+    if (header != nullptr) {
+        if (global) {
+            if (header->globalRefs < 0xFFFEu) {
+                ++header->globalRefs;
+            }
+        } else {
+            if (header->localRefs < 0xFFFEu) {
+                ++header->localRefs;
+            }
+        }
+    }
+    mutexUnlock(&g_fakeObjectMutex);
+}
+
+void releaseFakeObject(uintptr_t object, bool global) {
+    if (object == 0) {
+        return;
+    }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(g_fakeObjectPool);
+    const uintptr_t end = start + sizeof(g_fakeObjectPool);
+    if (object < start + sizeof(FakeObjectHeader) || object >= end) {
+        return;
+    }
+    mutexLock(&g_fakeObjectMutex);
+    FakeObjectHeader* header = fakeObjectHeaderFor(object);
+    if (header != nullptr) {
+        if (global) {
+            if (header->globalRefs != 0xFFFFu && header->globalRefs > 0) {
+                --header->globalRefs;
+            }
+        } else {
+            if (header->localRefs != 0xFFFFu && header->localRefs > 0) {
+                --header->localRefs;
+            }
+        }
+        if (header->localRefs == 0 && header->globalRefs == 0) {
+            const size_t index =
+                (object - start - sizeof(FakeObjectHeader)) / kFakeObjectStride;
+            glyphvector::onDeleteObject(object);
+            header->magic = 0;
+            header->clazz = 0;
+            if (g_fakeObjectFreeCount < kFakeObjectSlots) {
+                g_fakeObjectFreeQueue[g_fakeObjectFreeTail] = index;
+                g_fakeObjectFreeTail = (g_fakeObjectFreeTail + 1) % kFakeObjectSlots;
+                ++g_fakeObjectFreeCount;
+            }
+            g_fakeObjectLive.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    mutexUnlock(&g_fakeObjectMutex);
 }
 
 // Mirrors com.firemint.realracing.TextureInfo (defined after raw* helpers).
@@ -623,6 +786,12 @@ public:
             const uint64_t end = armGetSystemTick();
             if (end > m_start) {
                 const uint64_t elapsed = end - m_start;
+                if (s_timeThreadJni && elapsed > s_slowestThreadJniTicks) {
+                    s_slowestThreadJniTicks = elapsed;
+                    __builtin_snprintf(s_slowestThreadJniSite, sizeof(s_slowestThreadJniSite),
+                                       "%.95s", s_currentJniSite != nullptr
+                                                    ? s_currentJniSite : "unlabelled");
+                }
                 g_frameJniTicks.fetch_add(elapsed, std::memory_order_relaxed);
                 switch (s_currentJniBucket) {
                     case JniBucket::Texture:
@@ -665,7 +834,7 @@ struct FakeByteArray {
 };
 
 constexpr uint32_t kByteArrayMagic = 0x42525241;  // ARRB
-constexpr size_t kMaxByteArrays = 32;
+constexpr size_t kMaxByteArrays = 128;
 constexpr size_t kByteArrayPoolSize = 4u * 1024u * 1024u;
 FakeByteArray g_byteArrays[kMaxByteArrays]{};
 size_t g_byteArrayCount = 0;
@@ -676,17 +845,14 @@ FakeByteArray* asByteArray(uintptr_t handle) {
     if (handle == 0) {
         return nullptr;
     }
-    FakeByteArray* array = reinterpret_cast<FakeByteArray*>(handle);
-    // Reject handles that are not one of our records (guest may pass a raw
-    // pointer or a stale reference).
-    bool known = false;
-    for (size_t index = 0; index < kMaxByteArrays; ++index) {
-        if (handle == reinterpret_cast<uintptr_t>(&g_byteArrays[index])) {
-            known = true;
-            break;
-        }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_byteArrays[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_byteArrays[kMaxByteArrays]);
+    if (handle < start || handle >= end ||
+        (handle - start) % sizeof(FakeByteArray) != 0) {
+        return nullptr;
     }
-    if (!known || array->magic != kByteArrayMagic) {
+    FakeByteArray* array = reinterpret_cast<FakeByteArray*>(handle);
+    if (array->magic != kByteArrayMagic) {
         return nullptr;
     }
     return array;
@@ -814,32 +980,38 @@ struct JniFieldRecord {
     char name[40];
 };
 constexpr uint32_t kJniFieldMagic = 0x52523346; // RR3F
-constexpr size_t kMaxJniFields = 64;
+constexpr size_t kMaxJniFields = 128;
+constexpr size_t kJniFieldHashSlots = 256;  // power of two
 JniFieldRecord g_jniFields[kMaxJniFields]{};
+uint16_t g_jniFieldHash[kJniFieldHashSlots]{};  // 0=empty, idx+1=occupied
 size_t g_jniFieldCount = 0;
 
 struct JniStringHandle {
     uint32_t magic;
-    char value[512];
+    char value[2048];
 };
 
 constexpr uint32_t kJniStringMagic = 0x52523353; // RR3S
-// The guest builds one Java String per text it renders -- 23,411 of them in
-// the run of archive 20261024-010947-eden-shot2 -- and it hands each one to
-// GlyphVector and then deletes it again straight away. The table used to hold
-// 64 strings of 128 bytes each, so the 65th distinct string onwards came back
-// as the shared sentinel with an EMPTY value, and every paragraph arrived
-// with no text at all.
-//
-// The value is 512 bytes because the game's own strings are longer than 128
-// (the longest NewStringUTF payload in the run was 190 characters), and the
-// table is a RING because the port's DeleteLocalRef is a no-op: nothing ever
-// frees a slot, so the oldest one has to be recycled. The guest deletes the
-// string it just used, so a slot that is 1024 creations old is long dead.
-constexpr size_t kMaxJniStrings = 1024;
+// The value is 2048 bytes (~680 CJK characters) so long Chinese paragraphs
+// and descriptions are never truncated. The ring holds 1024 entries indexed
+// by a 4096-slot open-addressing hash table for O(1) interning.
+constexpr size_t kMaxJniStrings = 4096;
+constexpr size_t kJniStringHashSlots = 8192;  // power of two
 JniStringHandle g_fakeStringObject{kJniStringMagic, {0}};
 JniStringHandle g_jniStrings[kMaxJniStrings]{};
+uint64_t g_jniStringHashes[kMaxJniStrings]{};
+uint16_t g_jniStringLens[kMaxJniStrings]{};
+int16_t g_jniStringHash[kJniStringHashSlots]{};  // 0=empty, -1=tombstone, idx+1=occupied
+size_t g_jniStringCount = 0;
 size_t g_jniStringCursor = 0;
+size_t g_jniStringTombstones = 0;
+Mutex g_jniStringMutex{};
+
+bool isJniStringTableAddress(uintptr_t address) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_jniStrings[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_jniStrings[kMaxJniStrings]);
+    return address >= start && address < end;
+}
 
 struct JniMethodRecord {
     uint32_t magic;
@@ -876,8 +1048,11 @@ constexpr uint32_t kJniMethodMagic = 0x5252334d; // RR3M
 // an id whose identity changes breaks the call it was issued for. The table
 // only grows.
 constexpr size_t kMaxJniMethods = 1024;
+constexpr size_t kJniMethodHashSlots = 2048;  // power of two
 JniMethodRecord g_jniMethods[kMaxJniMethods]{};
+uint16_t g_jniMethodHash[kJniMethodHashSlots]{};  // 0=empty, idx+1=occupied
 size_t g_jniMethodCount = 0;
+Mutex g_jniMetaMutex{};
 
 // className() is defined further down, next to the class table. Forward
 // declared here because rememberJniMethod() needs it to name the class it is
@@ -990,32 +1165,74 @@ void rawCopy(char* destination, size_t capacity, const char* source) {
     destination[index] = '\0';
 }
 
-uintptr_t rememberJniField(uintptr_t clazz, const char* name) {
-    for (size_t index = 0; index < g_jniFieldCount; ++index) {
+uint64_t rawHashString(const char* text, uint64_t seed = 14695981039346656037ULL) {
+    uint64_t h = seed;
+    if (text != nullptr) {
+        size_t i = 0;
+        while (i < 192 && text[i] != '\0') {
+            h ^= static_cast<uint8_t>(text[i]);
+            h *= 1099511628211ULL;
+            ++i;
+        }
+    }
+    return h;
+}
+
+uint64_t mixHashU64(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    h ^= (h >> 33);
+    return h;
+}
+
+uintptr_t rememberJniField(uintptr_t clazz, const char* name, bool* createdOut = nullptr) {
+    if (createdOut != nullptr) {
+        *createdOut = false;
+    }
+    const uint64_t h = rawHashString(name, mixHashU64(14695981039346656037ULL, clazz));
+    const size_t mask = kJniFieldHashSlots - 1;
+    mutexLock(&g_jniMetaMutex);
+    size_t slot = static_cast<size_t>(h) & mask;
+    for (size_t probe = 0; probe < kJniFieldHashSlots; ++probe) {
+        const uint16_t entry = g_jniFieldHash[slot];
+        if (entry == 0) {
+            break;
+        }
+        const size_t index = static_cast<size_t>(entry - 1);
         if (g_jniFields[index].magic == kJniFieldMagic &&
             g_jniFields[index].clazz == clazz &&
             rawEquals(g_jniFields[index].name, name)) {
+            mutexUnlock(&g_jniMetaMutex);
             return reinterpret_cast<uintptr_t>(&g_jniFields[index]);
         }
+        slot = (slot + 1) & mask;
     }
     if (g_jniFieldCount >= kMaxJniFields) {
+        mutexUnlock(&g_jniMetaMutex);
         return reinterpret_cast<uintptr_t>(&g_fakeFieldId);
     }
-    JniFieldRecord& field = g_jniFields[g_jniFieldCount++];
+    const size_t idx = g_jniFieldCount++;
+    JniFieldRecord& field = g_jniFields[idx];
     field.magic = kJniFieldMagic;
     field.clazz = clazz;
     rawCopy(field.name, sizeof(field.name), name);
+    g_jniFieldHash[slot] = static_cast<uint16_t>(idx + 1);
+    mutexUnlock(&g_jniMetaMutex);
+    if (createdOut != nullptr) {
+        *createdOut = true;
+    }
     return reinterpret_cast<uintptr_t>(&field);
 }
 
 const char* jniFieldName(uintptr_t fieldId) {
-    for (size_t index = 0; index < g_jniFieldCount; ++index) {
-        if (fieldId == reinterpret_cast<uintptr_t>(&g_jniFields[index]) &&
-            g_jniFields[index].magic == kJniFieldMagic) {
-            return g_jniFields[index].name;
-        }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_jniFields[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_jniFields[g_jniFieldCount]);
+    if (fieldId < start || fieldId >= end ||
+        (fieldId - start) % sizeof(JniFieldRecord) != 0) {
+        return nullptr;
     }
-    return nullptr;
+    const JniFieldRecord* field = reinterpret_cast<const JniFieldRecord*>(fieldId);
+    return field->magic == kJniFieldMagic ? field->name : nullptr;
 }
 
 void uploadPlaceholderTexture(GLuint texture) {
@@ -1160,24 +1377,45 @@ uintptr_t loadTextureFromMemoryArgs(void* args) {
 }
 
 JniMethodRecord* findJniMethod(uintptr_t methodId) {
-    for (size_t index = 0; index < g_jniMethodCount; ++index) {
-        if (methodId == reinterpret_cast<uintptr_t>(&g_jniMethods[index])) {
-            return &g_jniMethods[index];
-        }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_jniMethods[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_jniMethods[g_jniMethodCount]);
+    if (methodId < start || methodId >= end ||
+        (methodId - start) % sizeof(JniMethodRecord) != 0) {
+        return nullptr;
     }
-    return nullptr;
+    JniMethodRecord* method = reinterpret_cast<JniMethodRecord*>(methodId);
+    return method->magic == kJniMethodMagic ? method : nullptr;
 }
 
 uintptr_t rememberJniMethod(uintptr_t clazz, const char* name,
-                            const char* signature, bool isStatic) {
-    for (size_t index = 0; index < g_jniMethodCount; ++index) {
+                            const char* signature, bool isStatic,
+                            bool* createdOut = nullptr) {
+    if (createdOut != nullptr) {
+        *createdOut = false;
+    }
+    uint64_t h = mixHashU64(14695981039346656037ULL, clazz ^ (isStatic ? 1ULL : 0ULL));
+    h = rawHashString(name, h);
+    h = rawHashString(signature, h ^ 0xFFULL);
+    const size_t mask = kJniMethodHashSlots - 1;
+    mutexLock(&g_jniMetaMutex);
+    size_t slot = static_cast<size_t>(h) & mask;
+    for (size_t probe = 0; probe < kJniMethodHashSlots; ++probe) {
+        const uint16_t entry = g_jniMethodHash[slot];
+        if (entry == 0) {
+            break;
+        }
+        const size_t index = static_cast<size_t>(entry - 1);
         const JniMethodRecord& method = g_jniMethods[index];
         if (method.clazz == clazz && method.isStatic == isStatic &&
             rawEquals(method.name, name) && rawEquals(method.signature, signature)) {
+            mutexUnlock(&g_jniMetaMutex);
             return reinterpret_cast<uintptr_t>(&g_jniMethods[index]);
         }
+        slot = (slot + 1) & mask;
     }
     if (g_jniMethodCount >= kMaxJniMethods) {
+        const size_t countNow = g_jniMethodCount;
+        mutexUnlock(&g_jniMetaMutex);
         // Loud, because the sentinel below is indistinguishable from a real id
         // at the call site: findJniMethod() cannot resolve it, the caller
         // returns before it can dispatch, and the guest's call simply never
@@ -1193,20 +1431,26 @@ uintptr_t rememberJniMethod(uintptr_t clazz, const char* name,
                                cls != nullptr ? cls : "(sentinel)",
                                name != nullptr ? name : "(null)",
                                signature != nullptr ? signature : "(null)",
-                               (unsigned)g_jniMethodCount,
+                               (unsigned)countNow,
                                (unsigned)kMaxJniMethods);
             guestViewWideLog("jni-method-overflow",
-                             static_cast<unsigned long long>(g_jniMethodCount),
+                             static_cast<unsigned long long>(countNow),
                              static_cast<unsigned long long>(clazz), details);
         }
         return reinterpret_cast<uintptr_t>(&g_fakeMethodId);
     }
-    JniMethodRecord& method = g_jniMethods[g_jniMethodCount++];
+    const size_t idx = g_jniMethodCount++;
+    JniMethodRecord& method = g_jniMethods[idx];
     method.magic = kJniMethodMagic;
     method.clazz = clazz;
     method.isStatic = isStatic;
     rawCopy(method.name, sizeof(method.name), name);
     rawCopy(method.signature, sizeof(method.signature), signature);
+    g_jniMethodHash[slot] = static_cast<uint16_t>(idx + 1);
+    mutexUnlock(&g_jniMetaMutex);
+    if (createdOut != nullptr) {
+        *createdOut = true;
+    }
     return reinterpret_cast<uintptr_t>(&method);
 }
 
@@ -1276,8 +1520,10 @@ constexpr uint32_t kFakeClassMagic = 0x53534C43;  // CLSS
 // the counter below is what catches the next overflow, because a silent alias
 // reads exactly like a class the guest never asked for.
 constexpr size_t kMaxFakeClasses = 256;
+constexpr size_t kFakeClassHashSlots = 512;  // power of two
 std::atomic<size_t> g_fakeClassOverflow{0};
 FakeClass g_fakeClasses[kMaxFakeClasses]{};
+uint16_t g_fakeClassHash[kFakeClassHashSlots]{};  // 0=empty, idx+1=occupied
 size_t g_fakeClassCount = 0;
 
 // The one class this file answers by name. Matched against the tail of the
@@ -1310,33 +1556,35 @@ bool nameIsFontClass(const char* name) {
 // name is absent or the table is full: aliasing every overflow class onto one
 // record is the old behaviour, so a full table degrades to the bug instead of
 // inventing an identity that never existed.
-uintptr_t classHandleFor(const char* name) {
+uintptr_t classHandleFor(const char* name, bool* createdOut = nullptr) {
+    if (createdOut != nullptr) {
+        *createdOut = false;
+    }
     if (name == nullptr || name[0] == '\0') {
         registerHostHandle(reinterpret_cast<uintptr_t>(&g_fakeClassObject),
                            "classHandleFor/empty-sentinel");
         return reinterpret_cast<uintptr_t>(&g_fakeClassObject);
     }
-    for (size_t index = 0; index < g_fakeClassCount; ++index) {
+    const uint64_t h = rawHashString(name);
+    const size_t mask = kFakeClassHashSlots - 1;
+    mutexLock(&g_jniMetaMutex);
+    size_t slot = static_cast<size_t>(h) & mask;
+    for (size_t probe = 0; probe < kFakeClassHashSlots; ++probe) {
+        const uint16_t entry = g_fakeClassHash[slot];
+        if (entry == 0) {
+            break;
+        }
+        const size_t index = static_cast<size_t>(entry - 1);
         if (g_fakeClasses[index].magic == kFakeClassMagic &&
             rawEquals(g_fakeClasses[index].name, name)) {
-            // Deliberately NOT registered again. The guest issues 16,230
-            // FindClass calls for 34 distinct names, so registering on reuse
-            // filled all 8192 slots early and every later handle came back
-            // "unattributed" -- the registry became useless in the first
-            // second of the run (archive 20261019-122844-hreg1). A handle is
-            // registered once, where it is created.
+            mutexUnlock(&g_jniMetaMutex);
             return reinterpret_cast<uintptr_t>(&g_fakeClasses[index]);
         }
+        slot = (slot + 1) & mask;
     }
     if (g_fakeClassCount >= kMaxFakeClasses) {
-        // Say so. The old form aliased to g_fakeClassObject with no trace, and
-        // the only way it was noticed was class=(none) appearing on unrelated
-        // call sites six rounds later. A silent alias is indistinguishable from
-        // "the guest never asked", which is the whole problem.
-        //
-        // Rate-limited to the first 4 because this sits on a path the guest
-        // takes 16,230 times per run; g_fakeClassOverflow carries the real
-        // total and is reported at census time.
+        const size_t countNow = g_fakeClassCount;
+        mutexUnlock(&g_jniMetaMutex);
         const size_t overflow = ++g_fakeClassOverflow;
         if (overflow <= 4) {
             char details[192];
@@ -1346,25 +1594,38 @@ uintptr_t classHandleFor(const char* name) {
                                (unsigned)kMaxFakeClasses, name,
                                (unsigned)overflow);
             guestViewWideLog("jni-fakeclass-overflow", (unsigned long long)overflow,
-                             (unsigned long long)g_fakeClassCount, details);
+                             (unsigned long long)countNow, details);
         }
         return reinterpret_cast<uintptr_t>(&g_fakeClassObject);
     }
-    FakeClass& record = g_fakeClasses[g_fakeClassCount++];
+    const size_t idx = g_fakeClassCount++;
+    FakeClass& record = g_fakeClasses[idx];
     record.magic = kFakeClassMagic;
     rawCopy(record.name, sizeof(record.name), name);
+    g_fakeClassHash[slot] = static_cast<uint16_t>(idx + 1);
+    mutexUnlock(&g_jniMetaMutex);
+    if (createdOut != nullptr) {
+        *createdOut = true;
+    }
     registerHostHandle(reinterpret_cast<uintptr_t>(&record), "classHandleFor/new");
     return reinterpret_cast<uintptr_t>(&record);
 }
 
+bool isFakeClassTableAddress(uintptr_t address) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_fakeClasses[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_fakeClasses[kMaxFakeClasses]);
+    return address >= start && address < end;
+}
+
 const char* className(uintptr_t handle) {
-    for (size_t index = 0; index < g_fakeClassCount; ++index) {
-        if (handle == reinterpret_cast<uintptr_t>(&g_fakeClasses[index]) &&
-            g_fakeClasses[index].magic == kFakeClassMagic) {
-            return g_fakeClasses[index].name;
-        }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_fakeClasses[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_fakeClasses[g_fakeClassCount]);
+    if (handle < start || handle >= end ||
+        (handle - start) % sizeof(FakeClass) != 0) {
+        return nullptr;
     }
-    return nullptr;
+    const FakeClass* record = reinterpret_cast<const FakeClass*>(handle);
+    return record->magic == kFakeClassMagic ? record->name : nullptr;
 }
 
 bool isClassHandle(uintptr_t handle) {
@@ -1486,12 +1747,21 @@ void jniNativeJavaSideTick() {
     }
     g_jniJavaSideStarted = true;
     static Thread g_jniJavaSideThread;
+    s32 targetCore = -2;
+    u64 allowedMask = 0;
+    if (R_SUCCEEDED(svcGetInfo(&allowedMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+        if ((allowedMask & (1ULL << 1)) != 0) targetCore = 1;
+        else if ((allowedMask & (1ULL << 2)) != 0) targetCore = 2;
+    }
     if (R_FAILED(threadCreate(&g_jniJavaSideThread, jniJavaSideWorker, nullptr,
                               nullptr, kJavaSideThreadStackSize,
                               kJavaSideThreadPriority,
-                              -2 /* default core */))) {
+                              targetCore))) {
         rawLog("[jni] eventbus: java-side threadCreate failed\n");
         return;
+    }
+    if (targetCore >= 0 && (allowedMask & ~1ULL) != 0) {
+        svcSetThreadCoreMask(g_jniJavaSideThread.handle, targetCore, static_cast<u32>(allowedMask & ~1ULL));
     }
     threadStart(&g_jniJavaSideThread);
     rawLog("[jni] eventbus: java-side thread started\n");
@@ -1693,6 +1963,20 @@ struct FakeFont {
     float bottom;
     float leading;
     uint32_t measured;
+    // Per-glyph metrics captured by Font.loadGlyph(int codePoint)
+    float glyphOffX;
+    float glyphOffY;
+    float glyphWidth;
+    float glyphHeight;
+    float glyphAdvance;
+    uint32_t hasGlyphMetrics;
+    // Per-glyph bitmap geometry captured by Font.loadBitmap / loadBitmapDynamic
+    int32_t bmpLeft;
+    int32_t bmpTop;
+    int32_t bmpWidth;
+    int32_t bmpHeight;
+    int32_t bmpPitch;
+    uint32_t hasBmpMetrics;
 };
 
 constexpr uint32_t kFakeFontMagic = 0x4F544E46;  // FNTO
@@ -1735,6 +2019,18 @@ FakeFont* allocateFakeFont() {
     font.bottom = kFontBottom;
     font.leading = kFontLeading;
     font.measured = 0;
+    font.glyphOffX = kFontGlyphOffX;
+    font.glyphOffY = kFontGlyphOffY;
+    font.glyphWidth = kFontGlyphWidth;
+    font.glyphHeight = kFontGlyphHeight;
+    font.glyphAdvance = kFontGlyphAdvance;
+    font.hasGlyphMetrics = 0;
+    font.bmpLeft = kFontBmpLeft;
+    font.bmpTop = kFontBmpTop;
+    font.bmpWidth = kFontBmpWidth;
+    font.bmpHeight = kFontBmpHeight;
+    font.bmpPitch = kFontBmpPitch;
+    font.hasBmpMetrics = 0;
     font.path[0] = '\0';
     return &font;
 }
@@ -1745,14 +2041,14 @@ FakeFont* asFontObject(uintptr_t handle) {
     }
     const size_t limit = g_fakeFontCount < kMaxFakeFonts ? g_fakeFontCount
                                                           : kMaxFakeFonts;
-    for (size_t index = 0; index < limit; ++index) {
-        FakeFont* font = &g_fakeFonts[index];
-        if (reinterpret_cast<uintptr_t>(font) == handle &&
-            font->magic == kFakeFontMagic) {
-            return font;
-        }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_fakeFonts[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_fakeFonts[limit]);
+    if (handle < start || handle >= end ||
+        (handle - start) % sizeof(FakeFont) != 0) {
+        return nullptr;
     }
-    return nullptr;
+    FakeFont* font = reinterpret_cast<FakeFont*>(handle);
+    return font->magic == kFakeFontMagic ? font : nullptr;
 }
 
 // The Font parameters GlyphVector needs. See glyph_vector.cpp.
@@ -1782,15 +2078,40 @@ void fontRequestFor(uintptr_t fontHandle, float* sizePx, float* widthScale,
 // asByteArray revalidates the record, so a pool recycle by the PNG staging path
 // is detected and the array re-made rather than handed back as a dangling
 // handle.
+uintptr_t fontBmpDataForSize(FakeFont* font, int32_t neededBytes) {
+    if (font == nullptr) {
+        return 0;
+    }
+    if (neededBytes <= 0) {
+        neededBytes = kFontBmpBytes;
+    }
+    if (font->bmpData != 0) {
+        FakeByteArray* existing = asByteArray(font->bmpData);
+        if (existing != nullptr && existing->capacity >= neededBytes) {
+            existing->length = neededBytes;
+            return font->bmpData;
+        }
+    }
+    // Allocate with generous initial capacity so subsequent glyphs of varying
+    // sizes reuse the same FakeByteArray slot without churning the pool.
+    const int32_t allocSize = neededBytes < 8192 ? 8192 : neededBytes;
+    font->bmpData = jniNewByteArray(0, allocSize);
+    FakeByteArray* created = asByteArray(font->bmpData);
+    if (created != nullptr) {
+        created->length = neededBytes;
+    }
+    return font->bmpData;
+}
+
 uintptr_t fontBmpData(FakeFont* font) {
     if (font == nullptr) {
         return 0;
     }
-    if (font->bmpData != 0 && asByteArray(font->bmpData) != nullptr) {
-        return font->bmpData;
-    }
-    font->bmpData = jniNewByteArray(0, kFontBmpBytes);
-    return font->bmpData;
+    const int32_t needed =
+        font->hasBmpMetrics != 0 && font->bmpWidth > 0 && font->bmpHeight > 0
+            ? font->bmpWidth * font->bmpHeight
+            : kFontBmpBytes;
+    return fontBmpDataForSize(font, needed);
 }
 
 // Which of the Font's fields the guest actually reads.
@@ -1835,11 +2156,12 @@ float fontFloatField(const FakeFont* font, const char* name) {
     if (rawEquals(name, "top")) return real ? font->top : kFontTop;
     if (rawEquals(name, "bottom")) return real ? font->bottom : kFontBottom;
     if (rawEquals(name, "leading")) return real ? font->leading : kFontLeading;
-    if (rawEquals(name, "glyphOffX")) return kFontGlyphOffX;
-    if (rawEquals(name, "glyphOffY")) return kFontGlyphOffY;
-    if (rawEquals(name, "glyphWidth")) return kFontGlyphWidth;
-    if (rawEquals(name, "glyphHeight")) return kFontGlyphHeight;
-    if (rawEquals(name, "glyphAdvance")) return kFontGlyphAdvance;
+    const bool realGlyph = font->hasGlyphMetrics != 0;
+    if (rawEquals(name, "glyphOffX")) return realGlyph ? font->glyphOffX : kFontGlyphOffX;
+    if (rawEquals(name, "glyphOffY")) return realGlyph ? font->glyphOffY : kFontGlyphOffY;
+    if (rawEquals(name, "glyphWidth")) return realGlyph ? font->glyphWidth : kFontGlyphWidth;
+    if (rawEquals(name, "glyphHeight")) return realGlyph ? font->glyphHeight : kFontGlyphHeight;
+    if (rawEquals(name, "glyphAdvance")) return realGlyph ? font->glyphAdvance : kFontGlyphAdvance;
     return 0.f;
 }
 
@@ -1848,11 +2170,12 @@ int32_t fontIntField(const FakeFont* font, const char* name) {
         return 0;
     }
     fontNoteFieldRead(name);
-    if (rawEquals(name, "bmpLeft")) return kFontBmpLeft;
-    if (rawEquals(name, "bmpTop")) return kFontBmpTop;
-    if (rawEquals(name, "bmpWidth")) return kFontBmpWidth;
-    if (rawEquals(name, "bmpHeight")) return kFontBmpHeight;
-    if (rawEquals(name, "bmpPitch")) return kFontBmpPitch;
+    const bool realBmp = font->hasBmpMetrics != 0;
+    if (rawEquals(name, "bmpLeft")) return realBmp ? font->bmpLeft : kFontBmpLeft;
+    if (rawEquals(name, "bmpTop")) return realBmp ? font->bmpTop : kFontBmpTop;
+    if (rawEquals(name, "bmpWidth")) return realBmp ? font->bmpWidth : kFontBmpWidth;
+    if (rawEquals(name, "bmpHeight")) return realBmp ? font->bmpHeight : kFontBmpHeight;
+    if (rawEquals(name, "bmpPitch")) return realBmp ? font->bmpPitch : kFontBmpPitch;
     return 0;
 }
 
@@ -1894,17 +2217,22 @@ void fontNoteInit(const FakeFont* font) {
     rawLog("\n");
 }
 
-void fontNoteGlyph() {
+void fontNoteGlyph(const FakeFont* font) {
     if (g_fontLoggedGlyph) {
         return;
     }
     g_fontLoggedGlyph = true;
+    const bool realGlyph = font != nullptr && font->hasGlyphMetrics != 0;
     char details[192];
     __builtin_snprintf(details, sizeof(details),
-                       "loadGlyph -> true offX=%.0f offY=%.0f width=%.0f "
-                       "height=%.0f advance=%.0f",
-                       kFontGlyphOffX, kFontGlyphOffY, kFontGlyphWidth,
-                       kFontGlyphHeight, kFontGlyphAdvance);
+                       "loadGlyph -> true offX=%.1f offY=%.1f width=%.1f "
+                       "height=%.1f advance=%.1f real=%d",
+                       realGlyph ? font->glyphOffX : kFontGlyphOffX,
+                       realGlyph ? font->glyphOffY : kFontGlyphOffY,
+                       realGlyph ? font->glyphWidth : kFontGlyphWidth,
+                       realGlyph ? font->glyphHeight : kFontGlyphHeight,
+                       realGlyph ? font->glyphAdvance : kFontGlyphAdvance,
+                       realGlyph ? 1 : 0);
     rawLog("[jni] Font ");
     rawLog(details);
     rawLog("\n");
@@ -1925,6 +2253,8 @@ void fontNoteSummary(const FakeFont* font, uintptr_t bmpData) {
     int32_t bytes = 0;
     const uint8_t* probe = byteArrayBytes(bmpData, &bytes);
     const bool real = font != nullptr && font->measured != 0;
+    const bool realGlyph = font != nullptr && font->hasGlyphMetrics != 0;
+    const bool realBmp = font != nullptr && font->hasBmpMetrics != 0;
     const float size = font != nullptr ? font->size : kFontSizeX100 / 100.0f;
     const float ascent = real ? font->ascent : kFontAscent;
     const float descent = real ? font->descent : kFontDescent;
@@ -1941,20 +2271,22 @@ void fontNoteSummary(const FakeFont* font, uintptr_t bmpData) {
         "bmpTop=%d bmpWidth=%d bmpHeight=%d bmpPitch=%d bmpDataBytes=%d "
         "bmpDataReadable=%d",
         real ? 1 : 0, size, ascent, descent, height, top, bottom, leading,
-        kFontGlyphOffX, kFontGlyphOffY, kFontGlyphWidth, kFontGlyphHeight,
-        kFontGlyphAdvance, kFontBmpLeft, kFontBmpTop, kFontBmpWidth,
-        kFontBmpHeight, kFontBmpPitch, bytes,
+        realGlyph ? font->glyphOffX : kFontGlyphOffX,
+        realGlyph ? font->glyphOffY : kFontGlyphOffY,
+        realGlyph ? font->glyphWidth : kFontGlyphWidth,
+        realGlyph ? font->glyphHeight : kFontGlyphHeight,
+        realGlyph ? font->glyphAdvance : kFontGlyphAdvance,
+        realBmp ? font->bmpLeft : kFontBmpLeft,
+        realBmp ? font->bmpTop : kFontBmpTop,
+        realBmp ? font->bmpWidth : kFontBmpWidth,
+        realBmp ? font->bmpHeight : kFontBmpHeight,
+        realBmp ? font->bmpPitch : kFontBmpPitch, bytes,
         probe != nullptr ? 1 : 0);
-    guestViewWideLog("jni-font-metrics", static_cast<unsigned long long>(kFontBmpBytes),
+    guestViewWideLog("jni-font-metrics", static_cast<unsigned long long>(bytes),
                      0, details);
 }
 
 // A value whose length is known.
-//
-// makeJniString's helpers stop at 192 bytes, which was the size of the table's
-// value back when the value was 128 bytes long. The value is 512 bytes now,
-// and a paragraph that arrives as UTF-16 becomes up to THREE UTF-8 bytes per
-// code unit, so the 192-byte stop would cut a Chinese paragraph in half.
 bool rawEqualsN(const char* left, const char* right, size_t length) {
     if (left == nullptr || right == nullptr) {
         return false;
@@ -1984,6 +2316,68 @@ void rawCopyN(char* destination, size_t capacity, const char* source, size_t len
     destination[index] = '\0';
 }
 
+size_t rawStrlenBounded(const char* text, size_t maxLen) {
+    if (text == nullptr) {
+        return 0;
+    }
+    size_t len = 0;
+    while (len < maxLen && text[len] != '\0') {
+        ++len;
+    }
+    return len;
+}
+
+uint64_t hashBytesFnv1a(const char* data, size_t len) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint8_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+void jniStringHashInsertLocked(size_t slotIndex, uint64_t hash) {
+    size_t bucket = static_cast<size_t>(hash & (kJniStringHashSlots - 1));
+    for (size_t probe = 0; probe < kJniStringHashSlots; ++probe) {
+        const int16_t e = g_jniStringHash[bucket];
+        if (e <= 0) {
+            if (e < 0 && g_jniStringTombstones > 0) {
+                --g_jniStringTombstones;
+            }
+            g_jniStringHash[bucket] = static_cast<int16_t>(slotIndex + 1);
+            return;
+        }
+        bucket = (bucket + 1) & (kJniStringHashSlots - 1);
+    }
+}
+
+void jniStringHashRemoveLocked(size_t slotIndex, uint64_t hash) {
+    const int16_t target = static_cast<int16_t>(slotIndex + 1);
+    size_t bucket = static_cast<size_t>(hash & (kJniStringHashSlots - 1));
+    for (size_t probe = 0; probe < kJniStringHashSlots; ++probe) {
+        const int16_t e = g_jniStringHash[bucket];
+        if (e == 0) {
+            return;
+        }
+        if (e == target) {
+            g_jniStringHash[bucket] = -1;
+            ++g_jniStringTombstones;
+            return;
+        }
+        bucket = (bucket + 1) & (kJniStringHashSlots - 1);
+    }
+}
+
+void jniStringHashRebuildLocked() {
+    __builtin_memset(g_jniStringHash, 0, sizeof(g_jniStringHash));
+    g_jniStringTombstones = 0;
+    for (size_t i = 0; i < g_jniStringCount; ++i) {
+        if (g_jniStrings[i].magic == kJniStringMagic) {
+            jniStringHashInsertLocked(i, g_jniStringHashes[i]);
+        }
+    }
+}
+
 uintptr_t makeJniStringN(const char* value, size_t length) {
     if (value == nullptr) {
         value = "";
@@ -1992,30 +2386,51 @@ uintptr_t makeJniStringN(const char* value, size_t length) {
     if (length >= sizeof(g_jniStrings[0].value)) {
         length = sizeof(g_jniStrings[0].value) - 1;
     }
-    for (size_t index = 0; index < kMaxJniStrings; ++index) {
-        if (g_jniStrings[index].magic == kJniStringMagic &&
-            rawEqualsN(g_jniStrings[index].value, value, length)) {
-            return reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
+    if (length == 0) {
+        return reinterpret_cast<uintptr_t>(&g_fakeStringObject);
+    }
+    const uint64_t hash = hashBytesFnv1a(value, length);
+
+    mutexLock(&g_jniStringMutex);
+    size_t bucket = static_cast<size_t>(hash & (kJniStringHashSlots - 1));
+    for (size_t probe = 0; probe < kJniStringHashSlots; ++probe) {
+        const int16_t e = g_jniStringHash[bucket];
+        if (e == 0) {
+            break;
+        }
+        if (e > 0) {
+            const size_t idx = static_cast<size_t>(e - 1);
+            if (g_jniStringHashes[idx] == hash &&
+                g_jniStringLens[idx] == length &&
+                g_jniStrings[idx].magic == kJniStringMagic &&
+                rawEqualsN(g_jniStrings[idx].value, value, length)) {
+                const uintptr_t handle = reinterpret_cast<uintptr_t>(&g_jniStrings[idx]);
+                mutexUnlock(&g_jniStringMutex);
+                return handle;
+            }
+        }
+        bucket = (bucket + 1) & (kJniStringHashSlots - 1);
+    }
+
+    size_t index = 0;
+    if (g_jniStringCount < kMaxJniStrings) {
+        index = g_jniStringCount++;
+    } else {
+        index = g_jniStringCursor;
+        g_jniStringCursor = (g_jniStringCursor + 1) % kMaxJniStrings;
+        jniStringHashRemoveLocked(index, g_jniStringHashes[index]);
+        if (g_jniStringTombstones >= 1024) {
+            jniStringHashRebuildLocked();
         }
     }
-    for (size_t index = 0; index < kMaxJniStrings; ++index) {
-        if (g_jniStrings[index].magic != kJniStringMagic) {
-            g_jniStrings[index].magic = kJniStringMagic;
-            rawCopyN(g_jniStrings[index].value, sizeof(g_jniStrings[index].value), value,
-                     length);
-            const uintptr_t handle = reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
-            registerHostHandle(handle, "makeJniStringN/table");
-            return handle;
-        }
-    }
-    // Every slot is taken, so the oldest one is recycled. The guest deletes the
-    // string it has just used, so a slot that is kMaxJniStrings creations old
-    // is long dead.
-    const size_t index = g_jniStringCursor;
-    g_jniStringCursor = (g_jniStringCursor + 1) % kMaxJniStrings;
-    rawCopyN(g_jniStrings[index].value, sizeof(g_jniStrings[index].value), value, length);
+    g_jniStrings[index].magic = kJniStringMagic;
+    rawCopyN(g_jniStrings[index].value, sizeof(g_jniStrings[index].value), value,
+             length);
+    g_jniStringHashes[index] = hash;
+    g_jniStringLens[index] = static_cast<uint16_t>(length);
+    jniStringHashInsertLocked(index, hash);
     const uintptr_t handle = reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
-    registerHostHandle(handle, "makeJniStringN/ring");
+    mutexUnlock(&g_jniStringMutex);
     return handle;
 }
 
@@ -2023,53 +2438,24 @@ uintptr_t makeJniString(const char* value) {
     if (value == nullptr) {
         value = "";
     }
-    if (rawEquals(g_fakeStringObject.value, value)) {
+    if (value[0] == '\0') {
         return reinterpret_cast<uintptr_t>(&g_fakeStringObject);
     }
-    for (size_t index = 0; index < kMaxJniStrings; ++index) {
-        if (g_jniStrings[index].magic == kJniStringMagic &&
-            rawEquals(g_jniStrings[index].value, value)) {
-            return reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
-        }
-    }
-    for (size_t index = 0; index < kMaxJniStrings; ++index) {
-        if (g_jniStrings[index].magic != kJniStringMagic) {
-            g_jniStrings[index].magic = kJniStringMagic;
-            rawCopy(g_jniStrings[index].value,
-                    sizeof(g_jniStrings[index].value), value);
-            const uintptr_t handle = reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
-            registerHostHandle(handle, "makeJniString/table");
-            return handle;
-        }
-    }
-    // Every slot is taken. Nothing frees a slot -- the port's DeleteLocalRef
-    // is a no-op -- so the oldest one is recycled. The guest deletes the
-    // string it has just used, so a slot that is kMaxJniStrings creations old
-    // is long dead.
-    const size_t index = g_jniStringCursor;
-    g_jniStringCursor = (g_jniStringCursor + 1) % kMaxJniStrings;
-    rawCopy(g_jniStrings[index].value, sizeof(g_jniStrings[index].value), value);
-    const uintptr_t handle = reinterpret_cast<uintptr_t>(&g_jniStrings[index]);
-    registerHostHandle(handle, "makeJniString/ring");
-    if (perCallLogAllow("jni-string-ring")) {
-        char details[96];
-        __builtin_snprintf(details, sizeof(details),
-                           "string table recycled slot=%u len=%u",
-                           (unsigned)index, (unsigned)rawStrlen(value));
-        guestViewWideLog("jni-string-ring", static_cast<unsigned long long>(index),
-                         0, details);
-    }
-    return handle;
+    const size_t length = rawStrlenBounded(value, sizeof(g_jniStrings[0].value) - 1);
+    return makeJniStringN(value, length);
 }
 
 const char* jniStringValue(uintptr_t string) {
     if (string == reinterpret_cast<uintptr_t>(&g_fakeStringObject)) {
         return g_fakeStringObject.value;
     }
-    for (size_t index = 0; index < kMaxJniStrings; ++index) {
-        if (string == reinterpret_cast<uintptr_t>(&g_jniStrings[index]) &&
-            g_jniStrings[index].magic == kJniStringMagic) {
-            return g_jniStrings[index].value;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_jniStrings[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_jniStrings[kMaxJniStrings]);
+    if (string >= start && string < end &&
+        (string - start) % sizeof(JniStringHandle) == 0) {
+        const JniStringHandle* handle = reinterpret_cast<const JniStringHandle*>(string);
+        if (handle->magic == kJniStringMagic) {
+            return handle->value;
         }
     }
     return g_emptyUtfString;
@@ -2103,22 +2489,18 @@ FakeNamedObject g_namedObjects[kMaxNamedObjects]{};
 size_t g_namedObjectCount = 0;
 
 bool isNamedObject(uintptr_t handle) {
-    for (size_t index = 0; index < g_namedObjectCount; ++index) {
-        if (handle == reinterpret_cast<uintptr_t>(&g_namedObjects[index])) {
-            return true;
-        }
-    }
-    return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_namedObjects[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_namedObjects[g_namedObjectCount]);
+    return handle >= start && handle < end &&
+           ((handle - start) % sizeof(FakeNamedObject)) == 0;
 }
 
 const char* namedObjectKey(uintptr_t handle) {
-    for (size_t index = 0; index < g_namedObjectCount; ++index) {
-        if (handle == reinterpret_cast<uintptr_t>(&g_namedObjects[index]) &&
-            g_namedObjects[index].magic == kNamedObjectMagic) {
-            return g_namedObjects[index].key;
-        }
+    if (!isNamedObject(handle)) {
+        return nullptr;
     }
-    return nullptr;
+    const FakeNamedObject* obj = reinterpret_cast<const FakeNamedObject*>(handle);
+    return obj->magic == kNamedObjectMagic ? obj->key : nullptr;
 }
 
 uintptr_t namedObjectFor(const char* key) {
@@ -2288,6 +2670,7 @@ uintptr_t fakeObjectHandle(const char* name) {
     if (::rr3::gfxObjectIdentity()) {
         if (shared == 0) {
             shared = newFakeObject(0);
+            pinFakeObject(shared);
         }
         return shared;
     }
@@ -2754,9 +3137,6 @@ bool ccHeaderTrace(const char* what, const char* a, const char* b) {
 
 uintptr_t jniFindClass(uintptr_t /*env*/, const char* name) {
     ScopedJniTimer jniTimer;
-    rawLog("[jni] FindClass ");
-    rawLog(name);
-    rawLog("\n");
     // The Java side of a native-bound class runs once, a couple of seconds
     // after the guest registers its natives. Driven from a JNI call because
     // that is where the guest's own thread and the guest TLS are available.
@@ -2764,7 +3144,14 @@ uintptr_t jniFindClass(uintptr_t /*env*/, const char* name) {
     if (name != nullptr && name[0] == 'j' && name[5] == '/') {
         ccHeaderTrace("FindClass", name, nullptr);
     }
-    return classHandleFor(name);
+    bool created = false;
+    const uintptr_t handle = classHandleFor(name, &created);
+    if (created || rr3::gfxPerCallLog()) {
+        rawLog("[jni] FindClass ");
+        rawLog(name);
+        rawLog("\n");
+    }
+    return handle;
 }
 
 uintptr_t jniGetObjectClass(uintptr_t /*env*/, uintptr_t object) {
@@ -2792,9 +3179,6 @@ uintptr_t jniGetObjectClass(uintptr_t /*env*/, uintptr_t object) {
 uintptr_t jniGetMethodID(uintptr_t /*env*/, uintptr_t clazz,
                          const char* name, const char* signature) {
     ScopedJniTimer jniTimer;
-    rawLog("[jni] GetMethodID ");
-    rawLog(name);
-    rawLog("\n");
     ++g_jniMethodBindings;
     if (name != nullptr &&
         (rawEquals(name, "keySet") || rawEquals(name, "iterator") ||
@@ -2802,26 +3186,41 @@ uintptr_t jniGetMethodID(uintptr_t /*env*/, uintptr_t clazz,
          rawEquals(name, "get") || rawEquals(name, "size"))) {
         ccHeaderTrace("GetMethodID", name, signature);
     }
-    return rememberJniMethod(clazz, name, signature, false);
+    bool created = false;
+    const uintptr_t id = rememberJniMethod(clazz, name, signature, false, &created);
+    if (created || rr3::gfxPerCallLog()) {
+        rawLog("[jni] GetMethodID ");
+        rawLog(name);
+        rawLog("\n");
+    }
+    return id;
 }
 
 uintptr_t jniGetStaticMethodID(uintptr_t /*env*/, uintptr_t clazz,
                                const char* name, const char* signature) {
     ScopedJniTimer jniTimer;
-    rawLog("[jni] GetStaticMethodID ");
-    rawLog(name);
-    rawLog("\n");
     ++g_jniMethodBindings;
-    return rememberJniMethod(clazz, name, signature, true);
+    bool created = false;
+    const uintptr_t id = rememberJniMethod(clazz, name, signature, true, &created);
+    if (created || rr3::gfxPerCallLog()) {
+        rawLog("[jni] GetStaticMethodID ");
+        rawLog(name);
+        rawLog("\n");
+    }
+    return id;
 }
 
 uintptr_t jniGetFieldID(uintptr_t /*env*/, uintptr_t clazz,
                         const char* name, const char* /*signature*/) {
     ScopedJniTimer jniTimer;
-    rawLog("[jni] GetFieldID ");
-    rawLog(name);
-    rawLog("\n");
-    return rememberJniField(clazz, name);
+    bool created = false;
+    const uintptr_t id = rememberJniField(clazz, name, &created);
+    if (created || rr3::gfxPerCallLog()) {
+        rawLog("[jni] GetFieldID ");
+        rawLog(name);
+        rawLog("\n");
+    }
+    return id;
 }
 
 int32_t jniGetIntField(uintptr_t /*env*/, uintptr_t object, uintptr_t fieldId) {
@@ -2878,12 +3277,22 @@ float jniGetFloatField(uintptr_t /*env*/, uintptr_t object, uintptr_t fieldId) {
 }
 
 uintptr_t jniNewGlobalRef(uintptr_t /*env*/, uintptr_t object) {
-    return object;  // sentinels are immortal; passing them through is safe
+    retainFakeObject(object, true);
+    return object;
+}
+
+void jniDeleteGlobalRef(uintptr_t /*env*/, uintptr_t object) {
+    releaseFakeObject(object, true);
 }
 
 uintptr_t jniNewLocalRef(uintptr_t /*env*/, uintptr_t object) {
     ScopedJniTimer jniTimer;
+    retainFakeObject(object, false);
     return object;
+}
+
+void jniDeleteLocalRef(uintptr_t /*env*/, uintptr_t object) {
+    releaseFakeObject(object, false);
 }
 
 uintptr_t jniIsSameObject(uintptr_t /*env*/, uintptr_t a, uintptr_t b) {
@@ -2893,9 +3302,11 @@ uintptr_t jniIsSameObject(uintptr_t /*env*/, uintptr_t a, uintptr_t b) {
 
 uintptr_t jniNewStringUTF(uintptr_t /*env*/, const char* bytes) {
     ScopedJniTimer jniTimer(JniBucket::String, "NewStringUTF");
-    rawLog("[jni] NewStringUTF ");
-    rawLog(bytes);
-    rawLog("\n");
+    if (rr3::gfxPerCallLog()) {
+        rawLog("[jni] NewStringUTF ");
+        rawLog(bytes);
+        rawLog("\n");
+    }
     return makeJniString(bytes);
 }
 
@@ -3015,16 +3426,12 @@ uintptr_t jniNewStringSlot163(uintptr_t env, const uint16_t* chars, int32_t coun
     if (count < 0) {
         count = 0;
     }
-    // The count comes from the guest. The port's own string value is 512
-    // bytes, so a string longer than that cannot be stored anyway, and the
-    // cap keeps a wild count from turning into an out-of-bounds read.
-    constexpr int32_t kMaxCodeUnits = 1024;
+    // Cap code units to the table's UTF-8 buffer capacity so a wild count
+    // cannot turn into an out-of-bounds read.
+    constexpr int32_t kMaxCodeUnits = 2048;
     if (count > kMaxCodeUnits) {
         count = kMaxCodeUnits;
     }
-    // The table's value is 512 bytes, so the UTF-8 form of a long paragraph
-    // does not fit; the longest code unit count the buffer can hold is
-    // therefore bounded by the room the UTF-8 form needs.
     char utf8[sizeof(g_jniStrings[0].value)];
     const size_t length = decodeUtf16ToUtf8(chars, count, utf8, sizeof(utf8) - 1);
     const uintptr_t handle = makeJniStringN(utf8, length);
@@ -3049,9 +3456,101 @@ uintptr_t jniNewStringSlot163(uintptr_t env, const uint16_t* chars, int32_t coun
     return handle;
 }
 
+// UTF-8 -> UTF-16LE encoder for JNI GetStringLength (slot 164) and
+// GetStringChars (slot 165). Without these slots, native callers such as
+// controller connection notifications read 0/NULL and drop dynamic strings
+// like "Nintendo Switch Pro Controller".
+size_t encodeUtf8ToUtf16(const char* utf8, uint16_t* out, size_t maxUnits) {
+    if (utf8 == nullptr) {
+        return 0;
+    }
+    size_t units = 0;
+    size_t i = 0;
+    constexpr size_t kMaxScanBytes = sizeof(g_jniStrings[0].value);
+    while (i < kMaxScanBytes && utf8[i] != '\0') {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0;
+        size_t extra = 0;
+        if (c < 0x80u) {
+            cp = c;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            cp = c & 0x1Fu;
+            extra = 1;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            cp = c & 0x0Fu;
+            extra = 2;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            cp = c & 0x07u;
+            extra = 3;
+        } else {
+            cp = 0xFFFDu;
+        }
+        bool valid = true;
+        for (size_t k = 1; k <= extra; ++k) {
+            if (i + k >= kMaxScanBytes ||
+                (static_cast<unsigned char>(utf8[i + k]) & 0xC0u) != 0x80u) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3Fu);
+        }
+        if (!valid) {
+            cp = 0xFFFDu;
+            i += 1;
+        } else {
+            i += extra + 1;
+        }
+        if (cp <= 0xFFFFu) {
+            if (out != nullptr) {
+                if (units + 1 >= maxUnits) break;
+                out[units] = static_cast<uint16_t>(cp);
+            }
+            ++units;
+        } else if (cp <= 0x10FFFFu) {
+            if (out != nullptr) {
+                if (units + 2 >= maxUnits) break;
+                const uint32_t v = cp - 0x10000u;
+                out[units] = static_cast<uint16_t>(0xD800u + (v >> 10));
+                out[units + 1] = static_cast<uint16_t>(0xDC00u + (v & 0x3FFu));
+            }
+            units += 2;
+        }
+    }
+    if (out != nullptr && maxUnits > 0) {
+        out[units < maxUnits ? units : maxUnits - 1] = 0;
+    }
+    return units;
+}
+
+constexpr size_t kUtf16RingSlots = 64;
+constexpr size_t kUtf16RingUnits = 2048;
+uint16_t g_jniUtf16Ring[kUtf16RingSlots][kUtf16RingUnits]{};
+std::atomic<size_t> g_jniUtf16Cursor{0};
+
+int32_t jniGetStringLength(uintptr_t /*env*/, uintptr_t string) {
+    ScopedJniTimer jniTimer(JniBucket::String, "GetStringLength");
+    const char* utf8 = jniStringValue(string);
+    return static_cast<int32_t>(encodeUtf8ToUtf16(utf8, nullptr, kUtf16RingUnits));
+}
+
+uintptr_t jniGetStringChars(uintptr_t /*env*/, uintptr_t string,
+                            uintptr_t isCopy) {
+    ScopedJniTimer jniTimer(JniBucket::String, "GetStringChars");
+    const char* utf8 = jniStringValue(string);
+    const size_t slot =
+        g_jniUtf16Cursor.fetch_add(1, std::memory_order_relaxed) % kUtf16RingSlots;
+    uint16_t* dst = g_jniUtf16Ring[slot];
+    encodeUtf8ToUtf16(utf8, dst, kUtf16RingUnits);
+    if (isCopy != 0) {
+        *reinterpret_cast<uint8_t*>(isCopy) = 1;  // JNI_TRUE
+    }
+    return reinterpret_cast<uintptr_t>(dst);
+}
+
 uintptr_t jniGetStringUTFLength(uintptr_t /*env*/, uintptr_t string) {
     ScopedJniTimer jniTimer(JniBucket::String, "GetStringUTFLength");
-    return static_cast<uintptr_t>(rawStrlen(jniStringValue(string)));
+    return static_cast<uintptr_t>(
+        rawStrlenBounded(jniStringValue(string), sizeof(g_jniStrings[0].value)));
 }
 
 uintptr_t jniGetStringUTFChars(uintptr_t /*env*/, uintptr_t string,
@@ -3417,7 +3916,7 @@ int64_t jniCallLongMethod(uintptr_t /*env*/, uintptr_t /*object*/,
 
 // Non-V CallFloatMethod (slot 55).  getSize() on a Font reports the size the
 // guest asked for in Font.init(), and getWidthScale() the horizontal scale it
-// asked for; every other float method still answers 0.f.
+// asked for. The UI manager uses the port's unscaled display coordinates.
 //
 // getSize() USED TO ANSWER A CONSTANT 48 px.  The guest's own layout reads
 // getSize() back, so it sized every label against a 48 px font while the port
@@ -3430,9 +3929,10 @@ int64_t jniCallLongMethod(uintptr_t /*env*/, uintptr_t /*object*/,
 float jniCallFloatMethod(uintptr_t /*env*/, uintptr_t object,
                          uintptr_t methodId, ...) {
     ScopedJniTimer jniTimer;
+    const JniMethodRecord* method = findJniMethod(methodId);
+    const char* name = method != nullptr ? method->name : nullptr;
     FakeFont* font = asFontObject(object);
     if (font != nullptr) {
-        const char* name = jniMethodName(methodId);
         if (rawEquals(name, "getSize")) {
             return font->size;
         }
@@ -3440,7 +3940,22 @@ float jniCallFloatMethod(uintptr_t /*env*/, uintptr_t object,
             return font->widthScale;
         }
     }
+    if (method != nullptr && !method->isStatic && rawEquals(name, "GetScreenScale") &&
+        rawEquals(method->signature, "()F") &&
+        rawEquals(className(method->clazz), "com/firemonkeys/cloudcellapi/UserInterfaceManager")) {
+        static std::atomic_flag logged{};
+        if (!logged.test_and_set()) {
+            guestViewWideLog("jni-ui-scale", 0, methodId, "GetScreenScale=1.0");
+        }
+        return 1.0f;
+    }
     return 0.f;
+}
+
+float jniCallFloatMethodV(uintptr_t env, uintptr_t object,
+                          uintptr_t methodId, void* /*args*/) {
+    // The float getters supported here take no arguments.
+    return jniCallFloatMethod(env, object, methodId);
 }
 
 // Defined further down, next to the static-void gate tracer; declared here so
@@ -3640,31 +4155,126 @@ int32_t jniCallBooleanMethodV(uintptr_t env, uintptr_t object,
             captureFontInit(font, argv, argc, args, guestBlock);
             font->initialised = 1;
             fontNoteInit(font);
+            return 1;
         }
         else if (rawEquals(name, "loadGlyph")) {
-            fontNoteGlyph();
+            int32_t codePoint = 0;
+            bool haveCodePoint = false;
+            if (argv != nullptr && argc >= 1) {
+                codePoint = argv[0].i;
+                haveCodePoint = true;
+            } else if (!guestBlock && args != nullptr) {
+                va_list ap;
+                va_copy(ap, *static_cast<va_list*>(args));
+                codePoint = va_arg(ap, jint);
+                va_end(ap);
+                haveCodePoint = true;
+            }
+            if (haveCodePoint && codePoint >= 0) {
+                glyphvector::SingleGlyphMetrics gm{};
+                if (glyphvector::measureSingleGlyph(
+                        font->path, font->bold != 0, font->size,
+                        font->widthScale, static_cast<uint32_t>(codePoint), &gm)) {
+                    font->glyphOffX = gm.offX;
+                    font->glyphOffY = gm.offY;
+                    font->glyphWidth = gm.width;
+                    font->glyphHeight = gm.height;
+                    font->glyphAdvance = gm.advance;
+                    font->hasGlyphMetrics = 1;
+                }
+            }
+            fontNoteGlyph(font);
+            return 1;
         }
         else {
-            // loadBitmap / loadBitmapDynamic: the byte[] is made here rather
-            // than in GetObjectField so the first bitmap call is the one that
-            // logs, and so the summary can report a real length. loadBitmap is
-            // called once per glyph, so the line is one-shot like the others.
+            // loadBitmap / loadBitmapDynamic(int codePoint, float offsetX,
+            // float offsetY, float stroke, int outline) -> boolean.
+            const bool isDynamic = rawEquals(name, "loadBitmapDynamic");
+            int32_t codePoint = 0;
+            float offsetX = 0.f;
+            float offsetY = 0.f;
+            float stroke = 0.f;
+            int32_t outline = 0;
+            bool haveArgs = false;
+            if (argv != nullptr && argc >= 5) {
+                codePoint = argv[0].i;
+                offsetX = argv[1].f;
+                offsetY = argv[2].f;
+                stroke = argv[3].f;
+                outline = argv[4].i;
+                haveArgs = true;
+            } else if (!guestBlock && args != nullptr) {
+                va_list ap;
+                va_copy(ap, *static_cast<va_list*>(args));
+                codePoint = va_arg(ap, jint);
+                offsetX = static_cast<float>(va_arg(ap, double));
+                offsetY = static_cast<float>(va_arg(ap, double));
+                stroke = static_cast<float>(va_arg(ap, double));
+                outline = va_arg(ap, jint);
+                va_end(ap);
+                haveArgs = true;
+            }
+            bool rasterized = false;
+            if (haveArgs && codePoint >= 0) {
+                auto allocCallback = [](void* ctx, int32_t neededBytes) -> uint8_t* {
+                    FakeFont* f = static_cast<FakeFont*>(ctx);
+                    const uintptr_t handle = fontBmpDataForSize(f, neededBytes);
+                    FakeByteArray* arr = asByteArray(handle);
+                    return (arr != nullptr && arr->length >= neededBytes)
+                               ? arr->data
+                               : nullptr;
+                };
+                glyphvector::SingleGlyphBitmap bmp{};
+                if (glyphvector::rasterizeSingleGlyph(
+                        font->path, font->bold != 0, font->size,
+                        font->widthScale, static_cast<uint32_t>(codePoint),
+                        offsetX, offsetY, stroke, outline, isDynamic,
+                        allocCallback, font, &bmp)) {
+                    font->bmpLeft = bmp.left;
+                    font->bmpTop = bmp.top;
+                    font->bmpWidth = bmp.width;
+                    font->bmpHeight = bmp.height;
+                    font->bmpPitch = bmp.pitch;
+                    font->hasBmpMetrics = 1;
+                    rasterized = true;
+                }
+            }
             const uintptr_t bmpData = fontBmpData(font);
+            if (!rasterized) {
+                FakeByteArray* arr = asByteArray(bmpData);
+                if (arr != nullptr && arr->length > 0) {
+                    __builtin_memset(arr->data, 0, static_cast<size_t>(arr->length));
+                }
+                font->bmpLeft = 0;
+                font->bmpTop = 0;
+                font->bmpWidth = 0;
+                font->bmpHeight = 0;
+                font->bmpPitch = 0;
+                font->hasBmpMetrics = 0;
+            }
             if (!g_fontLoggedBitmap) {
                 g_fontLoggedBitmap = true;
-                char details[160];
-                __builtin_snprintf(details, sizeof(details),
-                                   "loadBitmap -> true left=%d top=%d w=%d h=%d "
-                                   "pitch=%d bytes=%d",
-                                   kFontBmpLeft, kFontBmpTop, kFontBmpWidth,
-                                   kFontBmpHeight, kFontBmpPitch, kFontBmpBytes);
+                const bool realBmp = font->hasBmpMetrics != 0;
+                char details[192];
+                __builtin_snprintf(
+                    details, sizeof(details),
+                    "%s -> true cp=U+%04X left=%d top=%d w=%d h=%d "
+                    "pitch=%d real=%d",
+                    isDynamic ? "loadBitmapDynamic" : "loadBitmap",
+                    static_cast<unsigned>(codePoint),
+                    realBmp ? font->bmpLeft : kFontBmpLeft,
+                    realBmp ? font->bmpTop : kFontBmpTop,
+                    realBmp ? font->bmpWidth : kFontBmpWidth,
+                    realBmp ? font->bmpHeight : kFontBmpHeight,
+                    realBmp ? font->bmpPitch : kFontBmpPitch,
+                    rasterized ? 1 : 0);
                 rawLog("[jni] Font ");
                 rawLog(details);
                 rawLog("\n");
             }
             fontNoteSummary(font, bmpData);
+            return 1;
         }
-        return 1;
     }
     if (name != nullptr && gateScalarNameInteresting(name)) {
         gateTraceScalar("gate-obj-bool", name, platformBoolForMethod(name), methodId);
@@ -3744,6 +4354,14 @@ int32_t jniCallBooleanMethodV(uintptr_t env, uintptr_t object,
                 }
                 return result ? 1 : 0;
             }
+        }
+    }
+    if (name != nullptr) {
+        if (rawEquals(name, "isAccelerometerAvailable")) {
+            return 1u;
+        }
+        if (rawEquals(name, "isKeyboardInputShown")) {
+            return switchKeyboardActive() ? 1u : 0u;
         }
     }
     return platformBoolForMethod(name) ? 1u : 0u;
@@ -4108,7 +4726,7 @@ void cloudcellNativesResolveSelfTest() {
 // 80 ms: fast enough that the guest's next AssetDownloadService poll sees the
 // answer, slow enough that a permanently empty queue costs ~12 wakeups a
 // second and nothing else.
-constexpr int64_t kAlertPumpIntervalNanos = 80000000;
+constexpr int64_t kAlertPumpIntervalNanos = 8000000;
 
 // 0xEA01: the value libnx's condvarWaitTimeout documents for a wait that expired
 // on its own (switch/kernel/condvar.h: "@return Result code (0xEA01 on
@@ -4254,6 +4872,13 @@ void alertPumpWorker(void* opaque) {
     // (libnx include/switch/arm/counter.h), scaled by armGetSystemTickFreq below.
     const uint64_t firstTick = armGetSystemTick();
     unsigned long long ticks = 0;
+    bool tlsReturnReported = false;
+    bool tlsFailureReported = false;
+    const auto readThreadPointer = []() {
+        uintptr_t pointer{};
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(pointer));
+        return pointer;
+    };
     while (g_alertPumpRunning.load(std::memory_order_relaxed)) {
         ++ticks;
         // One-shot, first iteration, immediately before the first mutexLock.
@@ -4421,7 +5046,27 @@ void alertPumpWorker(void* opaque) {
         // reason cloudcell_defer.h gives for the per-frame site). With false
         // the pump line appears only when there was something to drain, and
         // that line is what makes the answer attributable.
-        cloudcell_pump("alert-pump", false);
+        // This worker is a raw libnx thread. Deferred guest callbacks can read
+        // the Android stack canary at TPIDR_EL0 + 0x28 on entry.
+        const uintptr_t hostTls = tlsReturnReported ? 0 : readThreadPointer();
+        bool pumpReturned = false;
+        {
+            GuestTlsScope guestTls;
+            if (guestTls.active()) {
+                cloudcell_pump("alert-pump", false);
+                pumpReturned = true;
+            }
+        }
+        if (pumpReturned && !tlsReturnReported) {
+            const bool restored = readThreadPointer() == hostTls;
+            guestViewWideLog("alert-pump-tls", ticks, 0, restored
+                ? "active=1 pump_returned=1 restored=1"
+                : "active=1 pump_returned=1 restored=0");
+            tlsReturnReported = true;
+        } else if (!pumpReturned && !tlsFailureReported) {
+            guestViewWideLog("alert-pump-tls", ticks, 0, "active=0 pump_skipped=1");
+            tlsFailureReported = true;
+        }
     }
 }
 
@@ -4453,14 +5098,23 @@ void startAlertPump() {
         return;
     }
     g_alertPumpRunning.store(true, std::memory_order_relaxed);
+    s32 alertCore = -2;
+    u64 allowedMask = 0;
+    if (R_SUCCEEDED(svcGetInfo(&allowedMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
+        if ((allowedMask & (1ULL << 2)) != 0) alertCore = 2;
+        else if ((allowedMask & (1ULL << 1)) != 0) alertCore = 1;
+    }
     if (R_FAILED(threadCreate(&g_alertPumpThread, alertPumpWorker, nullptr,
                               nullptr, kAlertPumpStackSize,
                               kDiagnosticThreadPriority,
-                              -2 /* default core */))) {
+                              alertCore))) {
         g_alertPumpRunning.store(false, std::memory_order_relaxed);
         g_alertPumpStarted.store(false, std::memory_order_relaxed);
         rawLog("alert-pump: threadCreate failed; queued alerts have no drain\n");
         return;
+    }
+    if (alertCore >= 0 && (allowedMask & ~1ULL) != 0) {
+        svcSetThreadCoreMask(g_alertPumpThread.handle, alertCore, static_cast<u32>(allowedMask & ~1ULL));
     }
     // Never joined, on the census reporter's reasoning (pthread_bridge.cpp:2361):
     // the handoff must not block on a diagnostic thread. The process exit
@@ -5046,14 +5700,16 @@ void jniCallVoidMethodV(uintptr_t env, uintptr_t object,
         const bool isInit = rawEquals(name, "init");
         const bool isPost = rawEquals(name, "post");
         const bool isClose = rawEquals(name, "close");
-        char detail[256];
-        __builtin_snprintf(detail, sizeof(detail),
-                           "entry=%s class=%s method=%s static=%d obj=%p args=%p",
-                           t_jniVoidEntry, ccClass, name,
-                           findJniMethod(methodId)->isStatic ? 1 : 0,
-                           (void *)object, args);
-        guestViewWideLog("cc-http-void", static_cast<unsigned long long>(methodId),
-                         static_cast<unsigned long long>(object), detail);
+        if (rr3::gfxPerCallLog()) {
+            char detail[256];
+            __builtin_snprintf(detail, sizeof(detail),
+                               "entry=%s class=%s method=%s static=%d obj=%p args=%p",
+                               t_jniVoidEntry, ccClass, name,
+                               findJniMethod(methodId)->isStatic ? 1 : 0,
+                               (void *)object, args);
+            guestViewWideLog("cc-http-void", static_cast<unsigned long long>(methodId),
+                             static_cast<unsigned long long>(object), detail);
+        }
 
         if (isHttpRequest && isInit) {
             // Only slot 62 is unpacked here. Slot 61's fourth argument is a
@@ -5374,6 +6030,76 @@ void jniCallVoidMethodV(uintptr_t env, uintptr_t object,
         }
     }
 
+    if (rawEquals(name, "enableAccelerometer")) {
+        bool enabled = false;
+        if (args != nullptr) {
+            if (rawEquals(t_jniVoidEntry, "62")) {
+                jvalue argv[2];
+                __builtin_memset(argv, 0, sizeof(argv));
+                if (decodeGuestVarArgs(args, "(Z)V", argv, 2) >= 1) {
+                    enabled = (argv[0].z != 0);
+                }
+            } else {
+                va_list ap;
+                va_copy(ap, *static_cast<va_list*>(args));
+                enabled = (va_arg(ap, int) != 0);
+                va_end(ap);
+            }
+        }
+        setGuestAccelEnabled(enabled);
+    } else if (rawEquals(name, "showKeyboardInput")) {
+        uint64_t cbPtr = 0;
+        int32_t maxLen = 64;
+        bool upperOnly = false;
+        bool alphaNum = false;
+        bool isPass = false;
+        const char* initial = "";
+        if (args != nullptr) {
+            if (rawEquals(t_jniVoidEntry, "62")) {
+                jvalue argv[8];
+                __builtin_memset(argv, 0, sizeof(argv));
+                const JniMethodRecord* rec = findJniMethod(methodId);
+                const char* sig =
+                    (rec != nullptr && rec->signature[0] != '\0')
+                        ? rec->signature
+                        : "(JIZZZLjava/lang/String;)V";
+                const size_t argc = decodeGuestVarArgs(args, sig, argv, 8);
+                if (argc >= 1) cbPtr = static_cast<uint64_t>(argv[0].j);
+                if (argc >= 2) maxLen = argv[1].i;
+                if (argc >= 3) upperOnly = (argv[2].z != 0);
+                if (argc >= 4) alphaNum = (argv[3].z != 0);
+                if (argc >= 5) isPass = (argv[4].z != 0);
+                if (argc >= 6 && argv[5].l != nullptr) {
+                    const uintptr_t sPtr = jniGetStringUTFChars(
+                        0, reinterpret_cast<uintptr_t>(argv[5].l), 0);
+                    if (sPtr != 0) {
+                        initial = reinterpret_cast<const char*>(sPtr);
+                    }
+                }
+            } else {
+                va_list ap;
+                va_copy(ap, *static_cast<va_list*>(args));
+                cbPtr = static_cast<uint64_t>(va_arg(ap, jlong));
+                maxLen = va_arg(ap, jint);
+                upperOnly = (va_arg(ap, int) != 0);
+                alphaNum = (va_arg(ap, int) != 0);
+                isPass = (va_arg(ap, int) != 0);
+                const uintptr_t jstr = va_arg(ap, uintptr_t);
+                va_end(ap);
+                if (jstr != 0) {
+                    const uintptr_t sPtr = jniGetStringUTFChars(0, jstr, 0);
+                    if (sPtr != 0) {
+                        initial = reinterpret_cast<const char*>(sPtr);
+                    }
+                }
+            }
+        }
+        queueSwitchKeyboardRequest(cbPtr, maxLen, upperOnly, alphaNum, isPass,
+                                   initial);
+    } else if (rawEquals(name, "hideKeyboardInput")) {
+        cancelSwitchKeyboardRequest();
+    }
+
     if (rawEquals(name, "showMessage") || rawEquals(name, "displayDialog") ||
         rawEquals(name, "ShowDialogBox")) {
         // Guest VA = load bias + ELF virtual address, so the difference is the
@@ -5654,7 +6380,7 @@ void ensureInitialized() {
     // Slots verified against the onCreateJNI decompilation.
     g_jniTable[4] = reinterpret_cast<void*>(&jniGetVersion);          // GetVersion
     g_jniTable[21] = reinterpret_cast<void*>(&jniNewGlobalRef);       // NewGlobalRef
-    g_jniTable[23] = reinterpret_cast<void*>(&jniNoop);               // DeleteLocalRef
+    g_jniTable[23] = reinterpret_cast<void*>(&jniDeleteLocalRef);     // DeleteLocalRef
     g_jniTable[31] = reinterpret_cast<void*>(&jniGetObjectClass);     // GetObjectClass
     g_jniTable[33] = reinterpret_cast<void*>(&jniGetMethodID);        // GetMethodID
     g_jniTable[219] = reinterpret_cast<void*>(&jniGetJavaVM);         // GetJavaVM
@@ -5674,6 +6400,7 @@ void ensureInitialized() {
     g_jniTable[50] = reinterpret_cast<void*>(&jniCallIntMethodV);           // CallIntMethodV
     g_jniTable[52] = reinterpret_cast<void*>(&jniCallLongMethod);           // CallLongMethod
     g_jniTable[55] = reinterpret_cast<void*>(&jniCallFloatMethod);          // CallFloatMethod
+    g_jniTable[56] = reinterpret_cast<void*>(&jniCallFloatMethodV);         // CallFloatMethodV
     g_jniTable[61] = reinterpret_cast<void*>(&jniCallVoidMethod);           // CallVoidMethod
     g_jniTable[62] = reinterpret_cast<void*>(&jniCallVoidMethodV);          // CallVoidMethodV
     g_jniTable[95] = reinterpret_cast<void*>(&jniGetObjectField);           // GetObjectField
@@ -5692,7 +6419,7 @@ void ensureInitialized() {
     g_jniTable[6] = reinterpret_cast<void*>(&jniFindClass);           // FindClass
     g_jniTable[15] = reinterpret_cast<void*>(&jniReturnZero);         // ExceptionOccurred
     g_jniTable[17] = reinterpret_cast<void*>(&jniNoop);               // ExceptionClear
-    g_jniTable[22] = reinterpret_cast<void*>(&jniNoop);               // DeleteGlobalRef
+    g_jniTable[22] = reinterpret_cast<void*>(&jniDeleteGlobalRef);    // DeleteGlobalRef
     g_jniTable[24] = reinterpret_cast<void*>(&jniIsSameObject);       // IsSameObject
     g_jniTable[25] = reinterpret_cast<void*>(&jniNewLocalRef);        // NewLocalRef
     g_jniTable[26] = reinterpret_cast<void*>(&jniReturnZero);         // EnsureLocalCapacity
@@ -5700,8 +6427,11 @@ void ensureInitialized() {
     g_jniTable[100] = reinterpret_cast<void*>(&jniGetIntField);       // GetIntField
     g_jniTable[102] = reinterpret_cast<void*>(&jniGetFloatField);     // GetFloatField
     g_jniTable[144] = reinterpret_cast<void*>(&jniGetFieldID);        // GetStaticFieldID
-    g_jniTable[167] = reinterpret_cast<void*>(&jniNewStringUTF);      // NewStringUTF
-g_jniTable[163] = reinterpret_cast<void*>(&jniNewStringSlot163); // NewString (UTF-16 + length)
+    g_jniTable[163] = reinterpret_cast<void*>(&jniNewStringSlot163); // NewString (UTF-16 + length)
+    g_jniTable[164] = reinterpret_cast<void*>(&jniGetStringLength);  // GetStringLength
+    g_jniTable[165] = reinterpret_cast<void*>(&jniGetStringChars);   // GetStringChars
+    g_jniTable[166] = reinterpret_cast<void*>(&jniNoop);             // ReleaseStringChars
+    g_jniTable[167] = reinterpret_cast<void*>(&jniNewStringUTF);     // NewStringUTF
     g_jniTable[168] = reinterpret_cast<void*>(&jniGetStringUTFLength); // GetStringUTFLength
     g_jniTable[169] = reinterpret_cast<void*>(&jniGetStringUTFChars); // GetStringUTFChars
     g_jniTable[170] = reinterpret_cast<void*>(&jniNoop);              // ReleaseStringUTFChars
@@ -6139,6 +6869,10 @@ void* guestActivityObject() {
 JniSlotHistogram diffJniHistograms(const JniSlotHistogram& after,
                                    const JniSlotHistogram& before) {
     return diffJniHistogram(after, before);
+}
+
+void* guestNewJniStringUtf(const char* text) {
+    return reinterpret_cast<void*>(makeJniString(text != nullptr ? text : ""));
 }
 
 } // namespace rr3

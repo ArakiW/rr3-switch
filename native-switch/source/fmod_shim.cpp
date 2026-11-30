@@ -20,9 +20,25 @@
 
 #include "rr3/recovery_guard.hpp"
 
+#include "rr3/fmod_audio_stub.hpp"
+#include "rr3/mp3_decoder.hpp"
+#include <mutex>
+#ifndef __SWITCH__
+#include <thread>
+#endif
+#ifdef __SWITCH__
+#include <switch.h>
+#include "rr3/guest_filesystem.hpp"
+#endif
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+
+// The VFS contract (guest_filesystem.hpp also pulls in libnx-only types).
+#ifndef __SWITCH__
+namespace rr3 { std::FILE* guestFopen(const char*, const char*); }
+#endif
 
 // FMOD's own version constant is not recoverable from the guest without
 // running the real library, so the shim reports FMOD Ex 5.00 and logs the
@@ -38,6 +54,33 @@ constexpr unsigned int kMaxChannelGroups = 128;
 constexpr unsigned int kMaxChannels = 512;
 constexpr unsigned int kMaxConnections = 1024;
 constexpr unsigned int kMaxQueue = 256;
+
+// Serialize the shim's object pools, not guest code. libnx's native lock
+// avoids the guest pthread bridge. Recursion is used for public API wrappers.
+#ifdef __SWITCH__
+struct NativeMutex {
+    RMutex m{};
+    void lock() { rmutexLock(&m); }
+    void unlock() { rmutexUnlock(&m); }
+    bool try_lock() { return rmutexTryLock(&m); }
+};
+#else
+using NativeMutex=std::recursive_mutex;
+#endif
+struct StateMutex {
+    NativeMutex native;
+    unsigned depth{};
+    void lock() { native.lock(); ++depth; }
+    bool try_lock() { if (!native.try_lock()) return false; ++depth; return true; }
+    void unlock() { --depth; native.unlock(); }
+};
+StateMutex stateMutex;
+using StateGuard=std::lock_guard<StateMutex>;
+struct OutsideStateLock {
+    unsigned depth=stateMutex.depth;
+    OutsideStateLock() { for(unsigned i=0;i<depth;++i) stateMutex.unlock(); }
+    ~OutsideStateLock() { for(unsigned i=0;i<depth;++i) stateMutex.lock(); }
+};
 
 rr3::FmodShimStats gStats{};
 // THE PORT'S OWN SELF-TEST IS NOT A GUEST READ.  The self-test asks
@@ -104,6 +147,7 @@ void markPoolsFree() {
 struct PendingCallback {
     FMOD::Channel* channel;
     FMOD_CHANNEL_CALLBACKTYPE type;
+    uint64_t serial;
 };
 PendingCallback gQueue[kMaxQueue];
 unsigned int gQueueHead = 0;
@@ -150,6 +194,7 @@ void enqueueCallback(FMOD::Channel* channel, FMOD_CHANNEL_CALLBACKTYPE type) {
     }
     gQueue[gQueueTail].channel = channel;
     gQueue[gQueueTail].type = type;
+    gQueue[gQueueTail].serial = channel->serial;
     gQueueTail = next;
     ++gStats.callbacksQueued;
 }
@@ -167,11 +212,365 @@ void drainCallbackQueue() {
         if (channel == nullptr || channel->callback == nullptr) {
             continue;
         }
-        FMOD_CHANNEL handle{channel};
-        channel->callback(&handle, entry.type, channel->userData, nullptr);
+        if (channel->serial != entry.serial) continue;
+        // The guest calls Channel::getUserData on x0 at 0xc081a4.
+        channel->delivering = true;
+        auto callback=channel->callback;
+        { OutsideStateLock unlock; callback(reinterpret_cast<FMOD_CHANNEL*>(channel), entry.type, nullptr, nullptr); }
+        channel->delivering = false;
         ++gStats.callbacksDelivered;
     }
     gDraining = false;
+}
+
+// 0xc075ec: mode 0x490, x1=NULL, exinfo+0x38 is the read callback.
+// 0xc075fc installs userdata afterwards. 0xc001f0 takes Sound* directly;
+// 0xc00204 passes (userdata, destination, byte count) to the PCM producer.
+constexpr uint32_t kOpenUser=0x400, kMemory=0x800, kMemoryPoint=0x10000000;
+constexpr uint32_t kClipLimit=16*1024*1024, kClipPool=64*1024*1024;
+uint32_t gClipBytes=0;
+uint64_t gSerial=0;
+
+inline bool hasSampleSource(const FMOD::Sound& s) {
+    return s.clip.data != nullptr || s.mp3Stream != nullptr;
+}
+uintptr_t readerThread() {
+#ifdef __SWITCH__
+    return threadGetCurHandle();
+#else
+    static thread_local int identity;
+    return reinterpret_cast<uintptr_t>(&identity);
+#endif
+}
+// Prevent a second read while a control thread retires the guest-owned
+// userdata. The callback itself may clear/release its sound without waiting
+// for itself. Pool reuse is forbidden until all readers AND retirees leave.
+struct RetireRead {
+    FMOD::Sound& s;
+    explicit RetireRead(FMOD::Sound& sound):s(sound) {
+        ++s.retirePins;
+        while (s.readPins && s.readOwner!=readerThread()) {
+            OutsideStateLock unlock;
+#ifdef __SWITCH__
+            svcSleepThread(1000000);
+#else
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+        }
+    }
+    ~RetireRead() { --s.retirePins; }
+};
+bool gMixing=false;
+int64_t gLastUs=0;
+uint32_t gFraction=0;
+
+enum class Source { user, wav, mp3, openFail, bounds, invalidUser, invalidWav, invalidMp3, unknown, count };
+const char* const sourceNames[]={"openuser","wav","mp3","open-failed","invalid-range","unsupported-openuser","invalid-wav-or-budget","invalid-mp3-or-budget","unknown-format"};
+void traceSource(Source kind, const char* path, const FMOD::Sound& s, uint32_t offset, uint32_t length) {
+    // Keep distinct failure classes visible even when many files fail alike.
+    static unsigned perClass[unsigned(Source::count)]{}, lines=0;
+    static uint32_t seen[31]{};
+    if (lines>=32) return;
+    uint32_t key=(2166136261u^unsigned(kind))*16777619u^s.mode;
+    for(const char* p=path; *p; ++p) key=(key^uint8_t(*p))*16777619u;
+    for(unsigned i=0;i<lines;++i) if(seen[i]==key) return;
+    if(lines==31) { logLine("phase=fmod-source","budget exhausted"); ++lines; return; }
+    if(perClass[unsigned(kind)]>=5) return;
+    seen[lines++]=key; ++perClass[unsigned(kind)];
+    char msg[480];
+    std::snprintf(msg,sizeof(msg),"result=%s filename=%.280s mode=0x%x fileoffset=%u length=%u frames=%u rate=%u ch=%u",
+        sourceNames[unsigned(kind)],path,s.mode,offset,length,s.sourceFrames,s.defaultFrequency,s.numChannels);
+    for (char* p=msg;*p;++p) if (uint8_t(*p)<32) *p='?';
+    logLine("phase=fmod-source",msg);
+}
+
+Source decodeSource(rr3::wave::Reader r, uint32_t budget, rr3::wave::Clip& clip,
+                    Rr3Mp3Stream** outStream, uint32_t* outFrames,
+                    uint32_t* outRate, uint32_t* outChannels) {
+    uint8_t h[4]; if (!r.read(0,h,4)) return Source::bounds;
+    if (!std::memcmp(h,"RIFF",4)) return rr3::wave::load(r,budget,clip)?Source::wav:Source::invalidWav;
+    if (std::memcmp(h,"ID3",3) && !(h[0]==255 && (h[1]&0xe0)==0xe0)) return Source::unknown;
+    if (r.size>RR3_MP3_MAX_STREAM_INPUT_BYTES || !budget || r.size>budget) return Source::bounds;
+    auto* buf=r.memory?nullptr:static_cast<uint8_t*>(std::malloc(r.size));
+    Rr3Mp3Stream* stream=nullptr;
+    if (r.memory || (buf && r.read(0,buf,r.size))) {
+        stream=rr3_mp3_stream_open(r.memory?r.memory:buf,r.size,outFrames,outRate,outChannels);
+    }
+    std::free(buf);
+    if (!stream) return Source::invalidMp3;
+    *outStream=stream;
+    return Source::mp3;
+}
+
+void loadSource(FMOD::Sound& s, const char* data, const FMOD_CREATESOUNDEXINFO* info) {
+    const uint32_t bytes=info && info->cbsize>=8?info->length:0;
+    const uint32_t offset=info && info->cbsize>=12?info->fileoffset:0;
+    const uint32_t availPool=kClipPool>gClipBytes?kClipPool-gClipBytes:0u;
+    const uint32_t budget=std::min(kClipLimit,availPool);
+    const char* path="<openuser>";
+    Source result=Source::bounds;
+    s.mp3=false;
+    s.mp3Stream=nullptr;
+    uint32_t streamFrames=0, streamRate=0, streamChannels=0;
+    if (s.mode & kOpenUser) {
+        if (s.pcmReadCallback && s.format==FMOD_SOUND_FORMAT_PCM16 &&
+            s.numChannels>=1 && s.numChannels<=2 && s.defaultFrequency>=8000 &&
+            s.defaultFrequency<=96000 && bytes%(2*s.numChannels)==0)
+            s.sourceFrames=bytes/(2*s.numChannels);
+        result=s.sourceFrames?Source::user:Source::invalidUser;
+    } else if (s.mode & (kMemory|kMemoryPoint)) {
+        path="<memory>";
+        if (data && !offset && bytes>=4 && bytes<=kClipLimit+65536)
+            result=decodeSource({reinterpret_cast<const uint8_t*>(data),nullptr,bytes},budget,s.clip,
+                                &s.mp3Stream,&streamFrames,&streamRate,&streamChannels);
+    } else if (data) {
+        path=data;
+        const char* leaf=std::strrchr(data,'/');
+        std::snprintf(s.name,sizeof(s.name),"%.63s",leaf?leaf+1:data);
+        if (auto* fp=rr3::guestFopen(data,"rb")) {
+            if (!std::fseek(fp,0,SEEK_END)) {
+                const long n=std::ftell(fp);
+                if (n>=0 && offset<=uint64_t(n)) {
+                    const auto avail=uint64_t(n)-offset;
+                    const uint64_t size=bytes?bytes:avail;
+                    if(size<=avail && size<=kClipLimit+65536)
+                        result=decodeSource({nullptr,fp,uint32_t(size),offset},budget,s.clip,
+                                            &s.mp3Stream,&streamFrames,&streamRate,&streamChannels);
+                }
+            }
+            std::fclose(fp);
+        } else result=Source::openFail;
+    } else path="<null>";
+    if (s.clip.data) {
+        gClipBytes+=s.clip.bytes;
+        if(result==Source::wav) ++gStats.wavLoads; else { s.mp3=true; ++gStats.mp3Loads; }
+        s.sourceFrames=s.clip.frames; s.defaultFrequency=s.clip.rate; s.numChannels=s.clip.channels;
+    } else if (s.mp3Stream) {
+        gClipBytes+=static_cast<uint32_t>(rr3_mp3_stream_bytes(s.mp3Stream));
+        s.mp3=true; ++gStats.mp3Loads;
+        s.sourceFrames=streamFrames; s.defaultFrequency=streamRate; s.numChannels=streamChannels;
+    }
+    if (s.sourceFrames) s.lengthMs=uint32_t(uint64_t(s.sourceFrames)*1000/s.defaultFrequency);
+    else ++gStats.sourceUnsupported;
+    traceSource(result,path,s,offset,bytes);
+}
+
+// Read-only anomaly investigation. The per-(event,source) quotas reserve slots
+// for late menu taps and music even if hundreds of procedural voices start first.
+// Touch sdmc:/switch/rr3-native-rehost/fmod-voice-trace.off BEFORE launch to disable.
+bool voiceTraceOn() {
+    static const bool enabled=[] {
+#ifdef __SWITCH__
+        if (auto* f=std::fopen("sdmc:/switch/rr3-native-rehost/fmod-voice-trace.off","rb")) {
+            std::fclose(f); return false;
+        }
+#endif
+        return true;
+    }();
+    return enabled;
+}
+float groupGain(const FMOD::ChannelGroup* group) {
+    float gain=1.f;
+    for (unsigned depth=0;group && depth<kMaxChannelGroups;++depth,group=group->parent)
+        gain*=group->volume;
+    return gain;
+}
+float effectiveGain(const FMOD::Channel& c) {
+    const float v=c.volume*groupGain(c.group);
+    return std::isfinite(v)?std::clamp(v,-4.f,4.f):0.f;
+}
+enum class VoiceEvent { play, pause, resume, route, volumeZero, volumeOn, read, preNZ, postNZ, stop, end, release, count };
+// Each accepted event owns one immutable slot for the session. This uses the
+// existing quota, so a stalled log cannot allocate, overwrite, or block producers.
+constexpr unsigned kVoiceKinds=6, kVoiceQuota=2;
+char gVoiceLog[kVoiceKinds*unsigned(VoiceEvent::count)*kVoiceQuota][520];
+unsigned gVoiceProduced=0, gVoiceClaimed=0; // protected by stateMutex
+// Setters run on guest threads. Record under the pool lock; never call the log sink here.
+constexpr unsigned kGroupLogLimit=kMaxChannelGroups*2;
+char gGroupLog[kGroupLogLimit][320];
+unsigned gGroupProduced=0, gGroupClaimed=0;
+void groupChain(const FMOD::ChannelGroup* g,char* dst,size_t cap) {
+    size_t pos=0; dst[0]=0;
+    for(unsigned depth=0;g && depth<kMaxChannelGroups;g=g->parent,++depth) {
+        const int n=std::snprintf(dst+pos,cap-pos,"%s%.31s:%.6g",depth?">":"",g->name,double(g->volume));
+        if(n<0 || size_t(n)>=cap-pos) { std::memcpy(dst+cap-4,"...",4); return; }
+        pos+=size_t(n);
+    }
+}
+void traceGroupEdge(FMOD::ChannelGroup& g,float before,uintptr_t caller) {
+    if ((before==0.f)==(g.volume==0.f) || g.owner!=&gSystem || !voiceTraceOn()) return;
+    const unsigned bit=g.volume==0.f?1:2;
+    if(bit==1) g.traceZeroCaller=caller;
+    if((g.traceVolumeEdges&bit) || gGroupProduced>=kGroupLogLimit) return;
+    g.traceVolumeEdges|=bit;
+    char chain[168]; groupChain(&g,chain,sizeof(chain));
+    auto& msg=gGroupLog[gGroupProduced++];
+    std::snprintf(msg,sizeof(msg),"op=setVolume caller=0x%llx from=%.6g to=%.6g chain=%s",
+        (unsigned long long)caller,double(before),double(g.volume),chain);
+}
+void traceVoice(FMOD::Channel& c,VoiceEvent event) {
+    if (!voiceTraceOn() || !c.sound || c.sound->owner!=&gSystem) return;
+    const unsigned e=unsigned(event), bit=1u<<e;
+    if(c.traceEvents&bit) return;
+    c.traceEvents|=bit;
+    const auto& s=*c.sound;
+    const unsigned kind=s.mode&kOpenUser?0:!hasSampleSource(s)?5:s.mp3?1:(s.mode&(kMemory|kMemoryPoint))?2:
+                        std::strstr(s.name,"interface_tap")?3:4;
+    static uint8_t counts[kVoiceKinds][unsigned(VoiceEvent::count)]{};
+    if(counts[kind][e]>=kVoiceQuota) return;
+    ++counts[kind][e]; // at most 144 lines for the entire session; no per-frame spam
+    const char* const kinds[]={"openuser","mp3","memwav","tap","wav","unsupported"};
+    const char* const events[]={"play","pause","resume","route","vol-zero","vol-on","read","pre-nz","post-nz","stop","end","release"};
+    auto& msg=gVoiceLog[gVoiceProduced++];
+    std::snprintf(msg,sizeof(msg),"id=%llu type=%s event=%s file=%.62s index=%d paused=%d channel=%.6g group=%.31s groupGain=%.6g gain=%.6g pre=%u post=%u readBytes=%u rendered=%llu posMs=%u srcFrames=%u rate=%u freq=%.0f",
+        (unsigned long long)c.serial,kinds[kind],events[e],s.name,c.requestedIndex,int(c.paused),double(c.volume),
+        c.group?c.group->name:"<none>",double(groupGain(c.group)),double(effectiveGain(c)),c.tracePre,c.tracePost,
+        c.traceReadBytes,(unsigned long long)c.traceRendered,c.positionMs,s.sourceFrames,s.defaultFrequency,double(c.frequency));
+    if(c.group && (event==VoiceEvent::route || event==VoiceEvent::preNZ)) {
+        char chain[168]; groupChain(c.group,chain,sizeof(chain));
+        const auto* zero=c.group;
+        for(unsigned d=0;zero && zero->volume!=0.f && d<kMaxChannelGroups;++d) zero=zero->parent;
+        const size_t at=std::strlen(msg);
+        std::snprintf(msg+at,sizeof(msg)-at," zero=%.31s zeroCaller=0x%llx chain=%s",
+            zero?zero->name:"<none>",(unsigned long long)(zero?zero->traceZeroCaller:0),chain);
+    }
+    // The frame owner writes the snapshot after releasing the state lock.
+}
+
+void finishVoice(FMOD::Channel& c) {
+    traceVoice(c,VoiceEvent::end);
+    c.active=false; c.finished=true; c.callbackPhase=2;
+    enqueueCallback(&c,FMOD_CHANNEL_CALLBACK_END);
+    enqueueCallback(&c,FMOD_CHANNEL_CALLBACK_DONE);
+    ++gStats.callbackDoneDelivered;
+}
+
+// All scratch belongs to the caller thread. No callback is ever invoked from
+// the audio device. Stop/release/reuse during a read invalidates its result.
+uint32_t render(FMOD::System* sys, uint32_t frames, int16_t* out) {
+    constexpr uint32_t block=256;
+    static int64_t mix[block*2];
+    std::fill_n(mix,block*2,0);
+    uint32_t used=0;
+    const uint64_t newest=gSerial;
+    for (auto& c:gChannels) {
+        auto* s=c.sound;
+        if (!c.active || c.paused || c.serial>newest || !s || s->released || s->owner!=sys || !s->sourceFrames) continue;
+        if (!hasSampleSource(*s) && (!s->userData || s->retirePins)) continue;
+        const auto serial=c.serial;
+        const bool observe=voiceTraceOn();
+        float gain=effectiveGain(c);
+        const unsigned rate=uint32_t(std::clamp(c.frequency,8000.f,96000.f));
+        const uint64_t limit=uint64_t(s->sourceFrames)*48000;
+        auto advance=[&]() {
+            if ((c.mode&2) && c.loopCount!=0) {
+                const uint64_t first=uint64_t(c.loopFirst)*48000;
+                const uint64_t end=(uint64_t(c.loopLast)+1)*48000;
+                if(c.phase>=end) {
+                    const uint64_t span=end-first;
+                    uint64_t wraps=1+(c.phase-end)/span;
+                    if(c.loopCount>0) { wraps=std::min(wraps,uint64_t(c.loopCount)); c.loopCount-=int(wraps); }
+                    c.phase-=wraps*span; c.cacheAt=uint32_t(c.phase/48000); c.cacheCount=0;
+                }
+            }
+            if(c.phase>=limit) { c.phase=limit; c.positionMs=c.lengthMs; finishVoice(c); }
+        };
+        for (uint32_t j=0;j<frames && c.active;++j) {
+            const auto idx=uint32_t(c.phase/48000);
+            int l=0,r=0;
+            if (s->clip.data) {
+                l=rr3::wave::sample(s->clip,idx,0); r=rr3::wave::sample(s->clip,idx,1);
+            } else if (s->mp3Stream) {
+                int16_t sl=0, sr=0;
+                rr3_mp3_stream_sample(s->mp3Stream,idx,&sl,&sr);
+                l=sl; r=sr;
+            } else {
+                while (idx>=c.cacheAt+c.cacheCount) {
+                    const uint32_t at=c.cacheAt+c.cacheCount;
+                    const unsigned last=uint32_t((c.phase+uint64_t(frames-j-1)*rate)/48000);
+                    const unsigned count=std::min({block,s->sourceFrames-at,last-at+1,
+                        s->decodeBufferLength?s->decodeBufferLength:block});
+                    // Use separate aligned scratch: the guest can stop this
+                    // voice and recycle its pool slot from inside the read.
+                    alignas(16) int16_t pcm[block*2]{};
+                    const unsigned bytes=count*s->numChannels*2;
+                    using Read=FMOD_RESULT(*)(FMOD::Sound*,void*,unsigned);
+                    ++gStats.pcmReadCalls;
+                    const auto cb=reinterpret_cast<Read>(s->pcmReadCallback);
+                    const auto userdata=s->userData;
+                    ++s->readPins; s->readOwner=readerThread();
+                    FMOD_RESULT result;
+                    { OutsideStateLock unlock; result=cb(s,pcm,bytes); }
+                    --s->readPins; s->readOwner=0;
+                    if (userdata!=s->userData || s->retirePins) break;
+                    if (c.serial!=serial || !c.active || c.paused || s->released || !s->userData) break;
+                    if (result!=FMOD_OK) { ++gStats.pcmReadErrors; finishVoice(c); break; }
+                    c.traceReadBytes=bytes; gain=effectiveGain(c);
+                    std::memcpy(c.cache,pcm,bytes); c.cacheAt=at; c.cacheCount=count;
+                }
+                if (c.serial!=serial || !c.active || c.paused || s->released || !s->userData ||
+                    s->retirePins || idx<c.cacheAt || idx-c.cacheAt>=c.cacheCount) break;
+                const auto k=(idx-c.cacheAt)*s->numChannels;
+                l=c.cache[k]; r=c.cache[k+(s->numChannels==2)];
+            }
+            const int pl=int32_t(l*gain), pr=int32_t(r*gain);
+            mix[j*2]+=pl; mix[j*2+1]+=pr;
+            if (observe) {
+                ++c.traceRendered;
+                c.tracePre=std::max(c.tracePre,unsigned(std::max(std::abs(l),std::abs(r))));
+                c.tracePost=std::max(c.tracePost,unsigned(std::max(std::abs(pl),std::abs(pr))));
+            }
+            used=std::max(used,j+1);
+            c.phase+=rate; advance();
+            if(c.active) c.positionMs=uint32_t(c.phase/(48ull*s->defaultFrequency));
+        }
+        if (observe && c.serial==serial && c.traceRendered) {
+            traceVoice(c,VoiceEvent::read);
+            if(c.tracePre) traceVoice(c,VoiceEvent::preNZ);
+            if(c.tracePost) traceVoice(c,VoiceEvent::postNZ);
+        }
+    }
+    if (used) {
+        // Append this block to one device buffer for the entire frame.
+        for (unsigned j=0;j<used;++j) {
+            for (unsigned k=2*j;k<2*j+2;++k) out[k]=int16_t(std::clamp<int64_t>(mix[k],-32768,32767));
+            if (out[2*j] || out[2*j+1]) ++gStats.mixNonzeroFrames;
+        }
+        gStats.mixedFrames+=used;
+    }
+    return used;
+}
+
+void pumpAt(FMOD::System* sys,int64_t now) {
+    if (sys!=&gSystem || !sys->initialised || sys->released || gMixing || gDraining) return;
+
+    if (!gLastUs) { gLastUs=now; return; }
+    const int64_t elapsed=now-gLastUs;
+    if (elapsed<2000) return;
+    gLastUs=now;
+    const uint32_t ticks=uint32_t(elapsed%1000)*48+gFraction;
+    gFraction=ticks%1000;
+    const uint64_t owed=uint64_t(elapsed/1000)*48+ticks/1000;
+    // Device time is authoritative when the guest frame clock runs ahead.
+    // Do not advance a source through frames that cannot enter the queue.
+    uint32_t due=uint32_t(std::min<uint64_t>(std::min(8192u,rr3::fmodAudioOutputHeadroom()),owed));
+    gStats.clockDroppedFrames+=owed-due;
+    gMixing=true;
+    static int16_t batch[4096*2]; // one frame-owner; the sink copies before returning
+    while (due && sys->initialised) {
+        uint32_t chunk=std::min(due,4096u); due-=chunk;
+        uint32_t written=0;
+        while (chunk && sys->initialised) {
+            const unsigned n=std::min(chunk,256u); chunk-=n;
+            written+=render(sys,n,batch+2*written);
+        }
+        if (written && sys->initialised) {
+            uint64_t bytes;
+            { OutsideStateLock unlock; bytes=rr3::fmodAudioStubEnqueuePcmInterleaved(batch,written,2); }
+            gStats.mixAcceptedBytes+=bytes;
+        }
+    }
+    drainCallbackQueue(); gMixing=false;
 }
 
 // ---- list helpers ----------------------------------------------------------
@@ -280,7 +679,7 @@ FMOD::DSP* allocDsp(FMOD_DSP_TYPE type, FMOD::System* owner) {
 }
 
 FMOD::Channel* allocChannel(unsigned int index) {
-    if (index < kMaxChannels && !gChannels[index].active) {
+    if (index < kMaxChannels && !gChannels[index].active && !gChannels[index].delivering) {
         FMOD::Channel* channel = &gChannels[index];
         std::memset(static_cast<void*>(channel), 0, sizeof(*channel));
         channel->dopplerLevel = 1.0F;
@@ -292,7 +691,7 @@ FMOD::Channel* allocChannel(unsigned int index) {
     }
     for (unsigned int attempt = 0; attempt < kMaxChannels; ++attempt) {
         const unsigned int slot = (gChannelCursor + attempt) % kMaxChannels;
-        if (!gChannels[slot].active) {
+        if (!gChannels[slot].active && !gChannels[slot].delivering) {
             gChannelCursor = (slot + 1U) % kMaxChannels;
             FMOD::Channel* channel = &gChannels[slot];
             std::memset(static_cast<void*>(channel), 0, sizeof(*channel));
@@ -316,6 +715,7 @@ FMOD::Channel* allocChannel(unsigned int index) {
 namespace FMOD {
 
 FMOD_RESULT fmodSystemInit(FMOD::System* self, int maxchannels, unsigned int flags, void* extradriverdata) {
+    StateGuard lock(stateMutex);
     (void)extradriverdata;
     resetSystemState(self);
     if (maxchannels > 0) {
@@ -347,8 +747,7 @@ FMOD_RESULT fmodSystemInit(FMOD::System* self, int maxchannels, unsigned int fla
 }
 
 FMOD_RESULT fmodSystemCreateSound(FMOD::System* self, const char* name, unsigned int mode, FMOD_CREATESOUNDEXINFO* exinfo, FMOD::Sound** sound) {
-    (void)self;
-    (void)mode;
+    StateGuard lock(stateMutex);
     if (sound == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -357,7 +756,7 @@ FMOD_RESULT fmodSystemCreateSound(FMOD::System* self, const char* name, unsigned
     FMOD::Sound* created = nullptr;
     for (unsigned int attempt = 0; attempt < kMaxSounds; ++attempt) {
         FMOD::Sound* candidate = &gSounds[(gSoundCursor + attempt) % kMaxSounds];
-        if (candidate->released) {
+        if (candidate->released && !candidate->readPins && !candidate->retirePins) {
             gSoundCursor = (gSoundCursor + attempt + 1U) % kMaxSounds;
             created = candidate;
             break;
@@ -385,6 +784,11 @@ FMOD_RESULT fmodSystemCreateSound(FMOD::System* self, const char* name, unsigned
     // was harmless while getLength answered 0 for every type the guest
     // uses; now that getLength answers the guest's real types, a byte count
     // would be PUBLISHED AS A MILLISECOND COUNT.  It is kept apart.
+    created->owner = self;
+    created->mode = mode;
+    created->sourceFrames = 0;
+    created->mp3Stream = nullptr;
+    created->name[0] = 0;
     created->reportedCbsize = 0;
     created->numChannels = 0;
     created->defaultFrequency = 0;
@@ -403,17 +807,14 @@ FMOD_RESULT fmodSystemCreateSound(FMOD::System* self, const char* name, unsigned
             created->pcmReadCallback = exinfo->pcmreadcallback;
         }
     }
-    if (name != nullptr) {
-        std::snprintf(created->name, sizeof(created->name), "%s", name);
-    } else {
-        created->name[0] = '\0';
-    }
+    if (self == &gSystem) loadSource(*created, name, exinfo);
     *sound = created;
     ++gStats.soundCreates;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodSystemCreateStream(FMOD::System* self, const char* name, unsigned int mode, FMOD_CREATESOUNDEXINFO* exinfo, FMOD::Sound** sound) {
+    StateGuard lock(stateMutex);
     const FMOD_RESULT result =
         fmodSystemCreateSound(self, name, mode, exinfo, sound);
     if (result == FMOD_OK && sound != nullptr && *sound != nullptr) {
@@ -425,6 +826,7 @@ FMOD_RESULT fmodSystemCreateStream(FMOD::System* self, const char* name, unsigne
 }
 
 FMOD_RESULT fmodSystemCreateDSPByType(FMOD::System* self, FMOD_DSP_TYPE type, FMOD::DSP** dsp) {
+    StateGuard lock(stateMutex);
     if (dsp == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -439,6 +841,7 @@ FMOD_RESULT fmodSystemCreateDSPByType(FMOD::System* self, FMOD_DSP_TYPE type, FM
 }
 
 FMOD_RESULT fmodSystemCreateDSP(FMOD::System* self, FMOD_DSP_DESCRIPTION* description, FMOD::DSP** dsp) {
+    StateGuard lock(stateMutex);
     if (dsp == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -469,6 +872,7 @@ FMOD_RESULT fmodSystemCreateDSP(FMOD::System* self, FMOD_DSP_DESCRIPTION* descri
 
 
 FMOD_RESULT fmodSystemCreateChannelGroup(FMOD::System* self, const char* name, FMOD::ChannelGroup** group) {
+    StateGuard lock(stateMutex);
     (void)name;
     if (group == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
@@ -489,6 +893,9 @@ FMOD_RESULT fmodSystemCreateChannelGroup(FMOD::System* self, const char* name, F
     resetSentinel(&created->groupSentinel);
     created->owner = self;
     created->volume = 1.0F;
+    created->parent=nullptr;
+    created->traceVolumeEdges=0; created->traceZeroCaller=0;
+    std::snprintf(created->name,sizeof(created->name),"%.31s",name?name:"<unnamed>");
     created->dspCount = 0;
     *group = created;
     ++gStats.channelGroupCreates;
@@ -496,6 +903,7 @@ FMOD_RESULT fmodSystemCreateChannelGroup(FMOD::System* self, const char* name, F
 }
 
 FMOD_RESULT fmodSystemAddDSP(FMOD::System* self, FMOD::DSP* input, FMOD::DSPConnection** connection) {
+    StateGuard lock(stateMutex);
     if (self->dspSentinel.next == nullptr) {
         // Defensive: the sentinel can only be null before the first init, but
         // repairing it here costs one branch and makes the walk safe even then.
@@ -517,6 +925,7 @@ FMOD_RESULT fmodSystemAddDSP(FMOD::System* self, FMOD::DSP* input, FMOD::DSPConn
 }
 
 FMOD_RESULT fmodSystemGetDSPClock(FMOD::System* self, unsigned int* dspclock, unsigned int* dspclockprevious) {
+    StateGuard lock(stateMutex);
     if (dspclock != nullptr) {
         *dspclock = self->dspClock;
     }
@@ -527,6 +936,7 @@ FMOD_RESULT fmodSystemGetDSPClock(FMOD::System* self, unsigned int* dspclock, un
 }
 
 FMOD_RESULT fmodSystemGetDSPBufferSize(FMOD::System* self, unsigned int* length, int* numbuffers) {
+    StateGuard lock(stateMutex);
     if (length != nullptr) {
         *length = self->dspBufferLength;
     }
@@ -537,6 +947,7 @@ FMOD_RESULT fmodSystemGetDSPBufferSize(FMOD::System* self, unsigned int* length,
 }
 
 FMOD_RESULT fmodSystemSetDSPBufferSize(FMOD::System* self, unsigned int length, int numbuffers) {
+    StateGuard lock(stateMutex);
     if (length != 0) {
         self->dspBufferLength = length;
     }
@@ -547,6 +958,7 @@ FMOD_RESULT fmodSystemSetDSPBufferSize(FMOD::System* self, unsigned int length, 
 }
 
 FMOD_RESULT fmodSystemGetSoftwareFormat(FMOD::System* self, int* samplerate, FMOD_SOUND_FORMAT* format, int* numrawspeakers, int* numoutputchannels, FMOD_DSP_RESAMPLER* resampler, int* rawspeakers) {
+    StateGuard lock(stateMutex);
     // Every out-parameter is optional: the guest is allowed to pass null for
     // any of them, and dereferencing one would be a shim-side fault.
     if (samplerate != nullptr) {
@@ -571,6 +983,7 @@ FMOD_RESULT fmodSystemGetSoftwareFormat(FMOD::System* self, int* samplerate, FMO
 }
 
 FMOD_RESULT fmodSystemSetSoftwareFormat(FMOD::System* self, int samplerate, FMOD_SOUND_FORMAT format, int numrawspeakers, int numoutputchannels, FMOD_DSP_RESAMPLER resampler) {
+    StateGuard lock(stateMutex);
     // A REQUEST IS NOT A CAPABILITY.  THE PORT HAS ONE DEVICE AND IT IS
     // 48000 / 2ch / PCM16.
     //
@@ -592,6 +1005,7 @@ FMOD_RESULT fmodSystemSetSoftwareFormat(FMOD::System* self, int samplerate, FMOD
 }
 
 FMOD_RESULT fmodSystemGetOutput(FMOD::System* self, FMOD_OUTPUTTYPE* output) {
+    StateGuard lock(stateMutex);
     (void)self;
     if (output != nullptr) {
         *output = FMOD_OUTPUTTYPE_OPENSL;
@@ -600,39 +1014,48 @@ FMOD_RESULT fmodSystemGetOutput(FMOD::System* self, FMOD_OUTPUTTYPE* output) {
 }
 
 FMOD_RESULT fmodSystemPlaySound(FMOD::System* self, FMOD_CHANNELINDEX channelindex, FMOD::Sound* sound, bool paused, FMOD::Channel** channel) {
+    StateGuard lock(stateMutex);
     (void)self;
-    if (sound == nullptr) {
+    if (sound == nullptr || sound->released || sound->owner != self) {
         return FMOD_ERR_INVALID_HANDLE;
     }
     sound->inUse = true;
     const unsigned int wanted =
-        (channelindex > 0) ? static_cast<unsigned int>(channelindex) : 0xFFFFFFFFU;
+        (channelindex >= 0) ? static_cast<unsigned int>(channelindex) : 0xFFFFFFFFU;
     FMOD::Channel* started = allocChannel(wanted);
     if (started == nullptr) {
         return FMOD_ERR_CHANNEL_STOLEN;
     }
+    started->serial = ++gSerial;
     started->sound = sound;
+    started->mode = sound->mode;
+    started->loopCount = -1;
+    started->loopLast = sound->sourceFrames?sound->sourceFrames-1:0;
     started->lengthMs = sound->lengthMs;
     started->positionMs = 0;
     started->active = true;
     started->paused = paused;
     started->finished = false;
     started->callbackPhase = 0;
-    started->frequency = 1.0F;
+    started->frequency = sound->defaultFrequency ? float(sound->defaultFrequency) : 48000.f;
     started->volume = 1.0F;
     if (channel != nullptr) {
         *channel = started;
     }
+    started->requestedIndex=int(channelindex);
+    traceVoice(*started,VoiceEvent::play);
     ++gStats.channelsStarted;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodSystemSetSpeakerMode(FMOD::System* self, FMOD_SPEAKERMODE mode) {
+    StateGuard lock(stateMutex);
     self->speakerMode = mode;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodSystemSet3DNumListeners(FMOD::System* self, int numlisteners) {
+    StateGuard lock(stateMutex);
     if (numlisteners >= 0) {
         self->num3DListeners = numlisteners;
     }
@@ -640,6 +1063,7 @@ FMOD_RESULT fmodSystemSet3DNumListeners(FMOD::System* self, int numlisteners) {
 }
 
 FMOD_RESULT fmodSystemSet3DListenerAttributes(FMOD::System* self, int listener, const FMOD_VECTOR* pos, const FMOD_VECTOR* vel, const FMOD_VECTOR* forward, const FMOD_VECTOR* up) {
+    StateGuard lock(stateMutex);
     (void)listener;
     if (pos != nullptr) {
         self->listenerPos = *pos;
@@ -657,6 +1081,7 @@ FMOD_RESULT fmodSystemSet3DListenerAttributes(FMOD::System* self, int listener, 
 }
 
 FMOD_RESULT fmodSystemGetVersion(FMOD::System* self, unsigned int* version) {
+    StateGuard lock(stateMutex);
     (void)self;
     if (version != nullptr) {
         *version = kShimVersion;
@@ -665,7 +1090,10 @@ FMOD_RESULT fmodSystemGetVersion(FMOD::System* self, unsigned int* version) {
 }
 
 FMOD_RESULT fmodSystemUpdate(FMOD::System* self) {
+    StateGuard lock(stateMutex);
     ++gStats.systemUpdates;
+    if (gMixing || gDraining) return FMOD_OK;
+    // The frame hook is the sole PCM producer; update only services logical state.
     if (self->dspSentinel.next == nullptr) {
         resetSystemState(self);
     }
@@ -675,7 +1103,8 @@ FMOD_RESULT fmodSystemUpdate(FMOD::System* self) {
 
     for (unsigned int index = 0; index < kMaxChannels; ++index) {
         FMOD::Channel* channel = &gChannels[index];
-        if (!channel->active || channel->callback == nullptr) {
+        if (!channel->active || !channel->sound || channel->sound->owner != self ||
+            channel->paused || channel->callback == nullptr) {
             continue;
         }
         if (channel->callbackPhase == 0) {
@@ -684,12 +1113,13 @@ FMOD_RESULT fmodSystemUpdate(FMOD::System* self) {
             enqueueCallback(channel, FMOD_CHANNEL_CALLBACK_PLAYING);
             continue;
         }
-        if (channel->callbackPhase == 1) {
+        if (channel->callbackPhase == 1 && !channel->sound->sourceFrames) {
             // The sound is "finished". The guest's registered callback only
             // acts on type 0 (rr3+0xc08178 `cbz w1`), so END is the one that
             // matters; DONE is delivered alongside it for FMOD 5 semantics and
             // is a no-op for self guest. One-shot: never repeated.
             channel->callbackPhase = 2;
+            channel->active = false;
             channel->finished = true;
             channel->positionMs = channel->lengthMs;
             enqueueCallback(channel, FMOD_CHANNEL_CALLBACK_END);
@@ -701,7 +1131,7 @@ FMOD_RESULT fmodSystemUpdate(FMOD::System* self) {
     // After the pass, not inside it (see the header note on re-entrancy).
     drainCallbackQueue();
 
-    if (gLoggedUpdates < 6U) {
+    if (self == &gSystem && gLoggedUpdates < 6U) {
         ++gLoggedUpdates;
         if (gLoggedUpdates == 1U) {
             char details[128];
@@ -716,6 +1146,10 @@ FMOD_RESULT fmodSystemUpdate(FMOD::System* self) {
 }
 
 FMOD_RESULT fmodSystemRelease(FMOD::System* self) {
+    StateGuard lock(stateMutex);
+    for (auto& sound:gSounds)
+        if (sound.owner==self && !sound.released) fmodSoundRelease(&sound);
+    if (self==&gSystem) { gLastUs=0; gFraction=0; }
     // Tear the list down the same way it was built: unlink every node, then
     // re-arm the sentinel. A self->released System is still a valid object, because
     // the guest's finalizer holds the pointer.
@@ -741,6 +1175,7 @@ FMOD_RESULT fmodSystemRelease(FMOD::System* self) {
 // ---------------------------------------------------------------------------
 
 FMOD_RESULT fmodChannelGroupAddDSP(FMOD::ChannelGroup* self, FMOD::DSP* input, FMOD::DSPConnection** connection) {
+    StateGuard lock(stateMutex);
     if (self->dspSentinel.next == nullptr) {
         resetSentinel(&self->dspSentinel);
         resetSentinel(&self->groupSentinel);
@@ -761,6 +1196,7 @@ FMOD_RESULT fmodChannelGroupAddDSP(FMOD::ChannelGroup* self, FMOD::DSP* input, F
 }
 
 FMOD_RESULT fmodChannelGroupAddGroup(FMOD::ChannelGroup* self, FMOD::ChannelGroup* group) {
+    StateGuard lock(stateMutex);
     if (group == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -771,6 +1207,8 @@ FMOD_RESULT fmodChannelGroupAddGroup(FMOD::ChannelGroup* self, FMOD::ChannelGrou
     if (self->childCount >= 8U) {
         return FMOD_ERR_INVALID_HANDLE;
     }
+    for(auto* p=self;p;p=p->parent) if(p==group) return FMOD_ERR_INVALID_HANDLE;
+    group->parent=self;
     group->owner = self->owner;
     appendNode(&self->groupSentinel, &self->childNodes[self->childCount], nullptr);
     ++self->childCount;
@@ -778,7 +1216,10 @@ FMOD_RESULT fmodChannelGroupAddGroup(FMOD::ChannelGroup* self, FMOD::ChannelGrou
 }
 
 FMOD_RESULT fmodChannelGroupSetVolume(FMOD::ChannelGroup* self, float volume) {
+    StateGuard lock(stateMutex);
+    const float before=self->volume;
     self->volume = volume;
+    traceGroupEdge(*self,before,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     return FMOD_OK;
 }
 
@@ -787,12 +1228,14 @@ FMOD_RESULT fmodChannelGroupSetVolume(FMOD::ChannelGroup* self, float volume) {
 // ---------------------------------------------------------------------------
 
 FMOD_RESULT fmodDSPSetParameter(FMOD::DSP* self, int index, float value) {
+    StateGuard lock(stateMutex);
     self->parameterIndex = index;
     self->parameterValue = value;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodDSPGetUserData(FMOD::DSP* self, void** userdata) {
+    StateGuard lock(stateMutex);
     if (userdata == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -807,6 +1250,7 @@ FMOD_RESULT fmodDSPGetUserData(FMOD::DSP* self, void** userdata) {
 
 
 FMOD_RESULT fmodDSPGetSystemObject(FMOD::DSP* self, FMOD::System** system) {
+    StateGuard lock(stateMutex);
     if (system == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -815,6 +1259,7 @@ FMOD_RESULT fmodDSPGetSystemObject(FMOD::DSP* self, FMOD::System** system) {
 }
 
 FMOD_RESULT fmodDSPRelease(FMOD::DSP* self) {
+    StateGuard lock(stateMutex);
     // Unlink from the owning graph so a self->released self->node never stays in a walk.
     if (self->node != nullptr) {
         unlinkNode(self->node);
@@ -831,6 +1276,7 @@ FMOD_RESULT fmodDSPRelease(FMOD::DSP* self) {
 // ---------------------------------------------------------------------------
 
 FMOD_RESULT fmodSoundGetUserData(FMOD::Sound* self, void** userdata) {
+    StateGuard lock(stateMutex);
     if (userdata == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -839,11 +1285,15 @@ FMOD_RESULT fmodSoundGetUserData(FMOD::Sound* self, void** userdata) {
 }
 
 FMOD_RESULT fmodSoundSetUserData(FMOD::Sound* self, void* userdata) {
+    StateGuard lock(stateMutex);
+    RetireRead retire(*self);
+    if (self->released) return FMOD_ERR_INVALID_HANDLE;
     self->userData = userdata;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodSoundGetOpenState(FMOD::Sound* self, FMOD_OPENSTATE* openstate, unsigned int* truezeroindex, bool* starterror, bool* stalledsound) {
+    StateGuard lock(stateMutex);
     if (openstate != nullptr) {
         *openstate = self->openState;
     }
@@ -869,6 +1319,7 @@ FMOD_RESULT fmodSoundGetOpenState(FMOD::Sound* self, FMOD_OPENSTATE* openstate, 
 }
 
 FMOD_RESULT fmodSoundGetLength(FMOD::Sound* self, unsigned int* length, unsigned int lengthtype) {
+    StateGuard lock(stateMutex);
     if (length == nullptr) {
         return FMOD_OK;
     }
@@ -877,11 +1328,25 @@ FMOD_RESULT fmodSoundGetLength(FMOD::Sound* self, unsigned int* length, unsigned
     // MEASURED: libRealRacing3.so calls getLength with 1 (0xc07d48,
     // 0xc08aa0) and with 2 (0xc08730).  The port answered only 0, so the
     // guest ALWAYS GOT LENGTH 0 BACK.
-    *length = (lengthtype <= 2U) ? self->lengthMs : 0U;
+    *length = (lengthtype == 2U && self->sourceFrames) ? self->sourceFrames :
+              (lengthtype <= 2U) ? self->lengthMs : 0U;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodSoundRelease(FMOD::Sound* self) {
+    StateGuard lock(stateMutex);
+    RetireRead retire(*self);
+    for (auto& c:gChannels) if (c.sound==self) {
+        if(c.active) traceVoice(c,VoiceEvent::release);
+        c.active=false; c.sound=nullptr; ++c.serial;
+    }
+    gClipBytes-=self->clip.bytes; std::free(self->clip.data); self->clip={};
+    if (self->mp3Stream) {
+        gClipBytes-=static_cast<uint32_t>(rr3_mp3_stream_bytes(self->mp3Stream));
+        rr3_mp3_stream_close(self->mp3Stream);
+        self->mp3Stream=nullptr;
+    }
+    self->sourceFrames=0; self->owner=nullptr;
     self->released = true;
     self->inUse = false;
     self->userData = nullptr;
@@ -893,15 +1358,18 @@ FMOD_RESULT fmodSoundRelease(FMOD::Sound* self) {
 // ---------------------------------------------------------------------------
 
 FMOD_RESULT fmodChannelGetPosition(FMOD::Channel* self, unsigned int* position, unsigned int positiontype) {
+    StateGuard lock(stateMutex);
     if (position != nullptr) {
         // THE GUEST ASKS WITH 1, NEVER 0 (libRealRacing3.so 0xc07d38,
         // 0xc08ac8), so the old answer was always 0.
-        *position = (positiontype <= 1U) ? self->positionMs : 0U;
+        *position = (positiontype <= 1U) ? self->positionMs :
+                    positiontype==2U ? uint32_t(self->phase/48000) : 0U;
     }
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelGetUserData(FMOD::Channel* self, void** userdata) {
+    StateGuard lock(stateMutex);
     if (userdata == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -910,6 +1378,7 @@ FMOD_RESULT fmodChannelGetUserData(FMOD::Channel* self, void** userdata) {
 }
 
 FMOD_RESULT fmodChannelSetUserData(FMOD::Channel* self, void* userdata) {
+    StateGuard lock(stateMutex);
     self->userData = userdata;
     return FMOD_OK;
 }
@@ -917,6 +1386,7 @@ FMOD_RESULT fmodChannelSetUserData(FMOD::Channel* self, void* userdata) {
 FMOD_RESULT fmodChannelSetCallback(
     FMOD::Channel* self, FMOD_RESULT (*callback)(FMOD_CHANNEL*, FMOD_CHANNEL_CALLBACKTYPE, void*,
                                                 void*)) {
+    StateGuard lock(stateMutex);
     // Recorded only. The first delivery happens from System::update, never
     // from inside this call.
     (void)self;
@@ -926,31 +1396,46 @@ FMOD_RESULT fmodChannelSetCallback(
 }
 
 FMOD_RESULT fmodChannelSetPosition(FMOD::Channel* self, unsigned int value, unsigned int positiontype) {
-    (void)positiontype;
-    self->positionMs = value;
+    StateGuard lock(stateMutex);
+    if (self->sound && hasSampleSource(*self->sound) && (positiontype==1 || positiontype==2)) {
+        const auto& s=*self->sound;
+        const uint64_t frame=positiontype==2 ? value : uint64_t(value)*s.defaultFrequency/1000;
+        self->phase=std::min<uint64_t>(frame,s.sourceFrames-1)*48000;
+        self->positionMs=uint32_t(self->phase/(48ull*s.defaultFrequency));
+    } else if (!self->sound || !self->sound->sourceFrames) self->positionMs = value;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSetFrequency(FMOD::Channel* self, float value) {
-    self->frequency = value;
+    StateGuard lock(stateMutex);
+    if (std::isfinite(value) && value>0.f) self->frequency = std::clamp(value,8000.f,96000.f);
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSetLoopCount(FMOD::Channel* self, int value) {
+    StateGuard lock(stateMutex);
     self->loopCount = value;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSetLoopPoints(FMOD::Channel* self, unsigned int loopstart, unsigned int loopend, unsigned int channels, unsigned int channelmode) {
-    (void)self;
-    (void)loopstart;
-    (void)loopend;
-    (void)channels;
-    (void)channelmode;
+    StateGuard lock(stateMutex);
+    // AAPCS w1=start, w2=start unit, w3=end, w4=end unit (RR3 0xc0875c..6c).
+    const auto* sound=self->sound;
+    if (!sound || !sound->sourceFrames) return FMOD_OK;
+    auto frame=[&](unsigned pos,unsigned unit)->uint64_t {
+        if (unit==2) return pos;
+        if (unit==1) return uint64_t(pos)*sound->defaultFrequency/1000;
+        return UINT64_MAX;
+    };
+    const auto first=frame(loopstart,loopend), last=frame(channels,channelmode);
+    if(first>last || last>=sound->sourceFrames) return FMOD_ERR_INVALID_HANDLE;
+    self->loopFirst=uint32_t(first); self->loopLast=uint32_t(last);
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSet3DAttributes(FMOD::Channel* self, const FMOD_VECTOR* pos, const FMOD_VECTOR* vel) {
+    StateGuard lock(stateMutex);
     if (pos != nullptr) {
         self->position = *pos;
     }
@@ -961,36 +1446,43 @@ FMOD_RESULT fmodChannelSet3DAttributes(FMOD::Channel* self, const FMOD_VECTOR* p
 }
 
 FMOD_RESULT fmodChannelSetChannelGroup(FMOD::Channel* self, FMOD::ChannelGroup* value) {
+    StateGuard lock(stateMutex);
     self->group = value;
+    traceVoice(*self,VoiceEvent::route);
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSet3DDopplerLevel(FMOD::Channel* self, float value) {
+    StateGuard lock(stateMutex);
     self->dopplerLevel = value;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSet3DMinMaxDistance(FMOD::Channel* self, float min, float max) {
+    StateGuard lock(stateMutex);
     self->minDistance = min;
     self->maxDistance = max;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelStop(FMOD::Channel* self) {
+    StateGuard lock(stateMutex);
     if (self->active) {
         // Real FMOD reports END when a channel is stopped; the guest's event
         // system needs that to release the self->sound.
+        traceVoice(*self,VoiceEvent::stop);
         self->active = false;
         self->finished = true;
         enqueueCallback(self, FMOD_CHANNEL_CALLBACK_END);
         enqueueCallback(self, FMOD_CHANNEL_CALLBACK_DONE);
         ++gStats.callbackDoneDelivered;
-        drainCallbackQueue();
+        if (!gMixing) drainCallbackQueue();
     }
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelAddDSP(FMOD::Channel* self, FMOD::DSP* input, FMOD::DSPConnection** connection) {
+    StateGuard lock(stateMutex);
     ++gStats.addDspCalls;
     FMOD::DSPConnection* link = nextConnection();
     link->input = input;
@@ -1008,6 +1500,7 @@ FMOD_RESULT fmodChannelAddDSP(FMOD::Channel* self, FMOD::DSP* input, FMOD::DSPCo
 }
 
 FMOD_RESULT fmodChannelGetMode(FMOD::Channel* self, unsigned int* value) {
+    StateGuard lock(stateMutex);
     if (value != nullptr) {
         *value = self->mode;
     }
@@ -1015,11 +1508,13 @@ FMOD_RESULT fmodChannelGetMode(FMOD::Channel* self, unsigned int* value) {
 }
 
 FMOD_RESULT fmodChannelSetMode(FMOD::Channel* self, unsigned int value) {
+    StateGuard lock(stateMutex);
     self->mode = value;
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelGetPaused(FMOD::Channel* self, bool* value) {
+    StateGuard lock(stateMutex);
     if (value != nullptr) {
         *value = self->paused;
     }
@@ -1027,12 +1522,16 @@ FMOD_RESULT fmodChannelGetPaused(FMOD::Channel* self, bool* value) {
 }
 
 FMOD_RESULT fmodChannelSetPaused(FMOD::Channel* self, bool value) {
+    StateGuard lock(stateMutex);
     self->paused = value;
+    traceVoice(*self,value?VoiceEvent::pause:VoiceEvent::resume);
     return FMOD_OK;
 }
 
 FMOD_RESULT fmodChannelSetVolume(FMOD::Channel* self, float value) {
+    StateGuard lock(stateMutex);
     self->volume = value;
+    traceVoice(*self,value==0.f?VoiceEvent::volumeZero:VoiceEvent::volumeOn);
     return FMOD_OK;
 }
 
@@ -1043,6 +1542,8 @@ FMOD_RESULT fmodChannelSetVolume(FMOD::Channel* self, float value) {
 // imports the unmangled name.
 // ---------------------------------------------------------------------------
 extern "C" FMOD_RESULT FMOD_System_Create(FMOD::System** system) {
+    (void)voiceTraceOn(); // probe the opt-out file before acquiring the pool lock
+    StateGuard lock(stateMutex);
     if (system == nullptr) {
         return FMOD_ERR_INVALID_HANDLE;
     }
@@ -1058,11 +1559,27 @@ extern "C" FMOD_RESULT FMOD_System_Create(FMOD::System** system) {
 
 namespace rr3 {
 
+void fmodShimPumpFrame() {
+    std::unique_lock<StateMutex> lock(stateMutex,std::try_to_lock);
+    if (!lock || gMixing || gDraining) return;
+    ++gStats.framePumps;
+    using namespace std::chrono;
+    pumpAt(&gSystem,duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+    if (stateMutex.depth!=1 || (gVoiceClaimed==gVoiceProduced && gGroupClaimed==gGroupProduced)) return;
+    const unsigned first=gVoiceClaimed, end=gVoiceClaimed=gVoiceProduced;
+    const unsigned gf=gGroupClaimed, ge=gGroupClaimed=gGroupProduced;
+    lock.unlock();
+    for(unsigned i=gf;i<ge;++i) logLine("phase=fmod-group",gGroupLog[i]);
+    for(unsigned i=first;i<end;++i) logLine("phase=fmod-voice",gVoiceLog[i]);
+}
+
 FmodShimStats fmodShimStats() {
+    StateGuard lock(stateMutex);
     return gStats;
 }
 
 void fmodShimLogCounters(const char* reason) {
+    StateGuard lock(stateMutex);
     char details[320];
     char counters[256];
     formatCounters(counters, sizeof(counters));
@@ -1075,6 +1592,7 @@ void fmodShimLogCounters(const char* reason) {
 // object whose list head is 0. Uses local objects, so it cannot perturb the
 // session's pools or counters.
 uint64_t fmodShimSelfTest() {
+    StateGuard lock(stateMutex);
     uint64_t passed = 0;
     const rr3::FmodShimStats before = gStats;
 
@@ -1192,6 +1710,7 @@ uint64_t fmodShimSelfTest() {
     }
 
     // The probe must not leak into the session's accounting.
+    if (sound) fmodSoundRelease(sound);
     gStats = before;
     gStats.selfTestBits = static_cast<uint32_t>(passed);
     return passed;

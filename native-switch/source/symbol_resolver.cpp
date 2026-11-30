@@ -410,7 +410,7 @@ off_t censusLseek(int fd, off_t offset, int whence) {
 
 int censusFstat(int fd, struct stat* output) {
     CENSUS_IMPORT("fstat");
-    return ::fstat(fd, output);
+    return guestFstat(fd, output);
 }
 
 int censusFsync(int fd) {
@@ -733,14 +733,35 @@ void censusFreeaddrinfo(struct addrinfo* result) {
     ::freeaddrinfo(result);
 }
 
+bool hostIsLoopbackName(const char* name) {
+    if (name == nullptr || name[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(name, "localhost") == 0 ||
+           std::strcmp(name, "127.0.0.1") == 0 ||
+           std::strcmp(name, "::1") == 0;
+}
+
 int censusGetaddrinfo(const char* node, const char* service,
                       const struct addrinfo* hints, struct addrinfo** result) {
     CENSUS_IMPORT("getaddrinfo");
+    // Outbound connects are already refused offline in censusConnect(). Refuse
+    // external DNS lookups immediately so Switch Wi-Fi never blocks for 45-65s
+    // per Cloudcell/telemetry host during startup and race transitions.
+    if (!hostIsLoopbackName(node)) {
+        if (result != nullptr) {
+            *result = nullptr;
+        }
+        return EAI_FAIL;
+    }
     return ::getaddrinfo(node, service, hints, result);
 }
 
 struct hostent* censusGethostbyname(const char* name) {
     CENSUS_IMPORT("gethostbyname");
+    if (!hostIsLoopbackName(name)) {
+        return nullptr;
+    }
     return ::gethostbyname(name);
 }
 
@@ -1512,7 +1533,7 @@ const HostSymbol kHostSymbols[] = {
     RR3_BIND(eglQueryString),
     RR3_BIND(glActiveTexture),
     RR3_SHIM("glAttachShader", guestViewTracedGlAttachShader),
-    RR3_BIND(glBindAttribLocation),
+    RR3_SHIM("glBindAttribLocation", guestViewTracedGlBindAttribLocation),
     RR3_SHIM("glBindBuffer", guestViewTracedGlBindBuffer),
     RR3_SHIM("glBindFramebuffer", guestViewTracedGlBindFramebuffer),
     RR3_BIND(glBindRenderbuffer),
@@ -1535,19 +1556,19 @@ const HostSymbol kHostSymbols[] = {
     RR3_BIND(glCompressedTexSubImage2D),
     RR3_BIND(glCopyTexImage2D),
     RR3_SHIM("glCopyTexSubImage2D", guestViewTracedGlCopyTexSubImage2D),
-    RR3_BIND(glCreateProgram),
+    RR3_SHIM("glCreateProgram", guestViewTracedGlCreateProgram),
     RR3_SHIM("glCreateShader", guestViewTracedGlCreateShader),
     RR3_BIND(glCullFace),
     RR3_BIND(glDeleteBuffers),
     RR3_BIND(glDeleteFramebuffers),
-    RR3_BIND(glDeleteProgram),
+    RR3_SHIM("glDeleteProgram", guestViewTracedGlDeleteProgram),
     RR3_BIND(glDeleteRenderbuffers),
     RR3_BIND(glDeleteShader),
     RR3_BIND(glDeleteTextures),
     RR3_BIND(glDepthFunc),
     RR3_BIND(glDepthMask),
     RR3_BIND(glDepthRangef),
-    RR3_BIND(glDetachShader),
+    RR3_SHIM("glDetachShader", guestViewTracedGlDetachShader),
     RR3_BIND(glDisable),
     RR3_BIND(glDisableVertexAttribArray),
     RR3_SHIM("glDrawArrays", guestViewTracedGlDrawArrays),
@@ -1696,7 +1717,7 @@ const HostSymbol kHostSymbols[] = {
     RR3_BIND(strncasecmp),
     RR3_BIND(tolower),
     RR3_BIND(toupper),
-    RR3_BIND(usleep),
+    RR3_SHIM("usleep", bionicUsleep),
     RR3_BIND(utimes),
     RR3_BIND(btowc),
     RR3_BIND(chdir),
@@ -1729,7 +1750,7 @@ const HostSymbol kHostSymbols[] = {
     RR3_BIND(mbsrtowcs),
     RR3_BIND(mbtowc),
     RR3_SHIM("mkdir", guestMkdir),
-    RR3_BIND(nanosleep),
+    RR3_SHIM("nanosleep", bionicNanosleep),
     RR3_BIND(newlocale),
     RR3_SHIM("opendir", guestOpendir),
     RR3_SHIM("pathconf", guestPathconf),
@@ -2074,45 +2095,35 @@ bool isGuestFmodSymbol(const char* name) {
         std::strncmp(name, "FMOD_", 5) == 0;
 }
 
-// THE ONE FMOD CALL THE PORT WATCHES.
-//
-// With "fmod=real" on the card the guest's 52 FMOD imports bind to the
-// guest's own libfmodex.so.  FMOD_System_Create is the FIRST of them and
-// the one that can fail: the real library allocates a 42752-byte System
-// (0xA700) out of its own memory pool, and when that allocation fails it
-// returns a NULL handle.  The guest then drives FMOD through that NULL
-// object, which is what the 2026-11-16 Eden log shows: the first fault is
-// a read at 0x50 (the real library's "ldr x0, [pool+0x50]" with pool==0),
-// then the whole System is CONSTRUCTED AT ADDRESS 0, then the endless
-// null+0x8 / null+0x1C0 walk.
-//
-// THIS IS A PASS-THROUGH, NOT A SECOND IMPLEMENTATION: it calls the guest's
-// own FMOD_System_Create and returns its result untouched.  Nothing about
-// the guest's FMOD object model changes, so the mixed-layout failure the
-// shim exists to end cannot come back through this path.  The only thing
-// added is one line in the round's log, so that "R1 does not work" can say
-// WHICH call failed and with what code.
+// Address-zero writes and the subsequent list walk do not establish whether
+// this public entry returned. Flush both edges independently of the frame loop.
 int fmodRealSystemCreateObserved(void** system) {
     using CreateFn = int (*)(void**);
-    static CreateFn real = nullptr;
-    if (real == nullptr) {
-        real = reinterpret_cast<CreateFn>(
-            findLoaderExportBySoname("libfmodex.so", "FMOD_System_Create"));
+    constexpr const char* path = "sdmc:/switch/rr3-native-rehost.guest-view.log";
+    static unsigned long long calls = 0;
+    const auto seq = __atomic_add_fetch(&calls, 1ULL, __ATOMIC_RELAXED);
+    const bool trace = seq <= 31;
+    if (trace || seq == 32) {
+        appendGuestBootLine(path, "fmod-real", seq, 0,
+                            trace ? "fmod-real-create enter" : "budget exhausted");
+        flushGuestBootLog(path);
     }
+    const auto real = reinterpret_cast<CreateFn>(
+        findLoaderExportBySoname("libfmodex.so", "FMOD_System_Create"));
     int result = -1;
-    void* handle = nullptr;
     if (real != nullptr) {
         result = real(system);
-        handle = (system != nullptr) ? *system : nullptr;
     }
-    const unsigned long long handleValue =
-        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(handle));
-    char details[192];
-    std::snprintf(details, sizeof(details),
-                  "fmod-real-create result=%d handle=%llx real=%p",
-                  result, handleValue, reinterpret_cast<void*>(real));
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                         "fmod-real", 0, handleValue, details);
+    if (trace) {
+        // An error return does not guarantee that the out parameter was written.
+        const auto handle = result == 0 && system != nullptr ? *system : nullptr;
+        const auto value = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(handle));
+        char details[160];
+        std::snprintf(details, sizeof(details), "fmod-real-create result=%d handle=%llx real=%p",
+                      result, value, reinterpret_cast<void*>(real));
+        appendGuestBootLine(path, "fmod-real", seq, value, details);
+        flushGuestBootLog(path);
+    }
     return result;
 }
 

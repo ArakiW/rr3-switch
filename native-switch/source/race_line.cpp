@@ -88,10 +88,74 @@ void transform(const SplineChunk& chunk, const Variant& variant, double scale,
     }
 }
 
-// The distance from a point to the polyline, and the nearest point on it.
-double nearestOnPolyline(const std::vector<Point>& poly, double px, double py,
+// Precomputed polyline segments with a lightweight translation offset so ICP
+// shifts in O(1) without copying or mutating the polyline on every iteration,
+// and projects onto segments using squared distance (no inner-loop sqrt).
+struct PolySegment {
+    double ax = 0.0;
+    double ay = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double invDenom = 0.0;
+};
+
+struct PolylineSegments {
+    std::vector<PolySegment> segs;
+    double shiftX = 0.0;
+    double shiftY = 0.0;
+};
+
+void buildSegments(const std::vector<Point>& pts, PolylineSegments* out) {
+    out->segs.clear();
+    out->shiftX = 0.0;
+    out->shiftY = 0.0;
+    if (pts.size() < 2) {
+        return;
+    }
+    out->segs.reserve(pts.size() - 1);
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const double ax = pts[i].x;
+        const double ay = pts[i].y;
+        const double dx = pts[i + 1].x - ax;
+        const double dy = pts[i + 1].y - ay;
+        const double denom = dx * dx + dy * dy;
+        if (denom <= 0.0) continue;
+        out->segs.push_back(PolySegment{ax, ay, dx, dy, 1.0 / denom});
+    }
+}
+
+// Fast squared-distance projection onto precomputed shifted segments.
+double nearestOnPolyline(const PolylineSegments& poly, double px, double py,
                          double* nearestX, double* nearestY) {
-    double best = 1e30;
+    const double qpx = px - poly.shiftX;
+    const double qpy = py - poly.shiftY;
+    double bestSq = 1e60;
+    double bx = 0.0;
+    double by = 0.0;
+    for (const PolySegment& s : poly.segs) {
+        double t = ((qpx - s.ax) * s.dx + (qpy - s.ay) * s.dy) * s.invDenom;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+        const double qx = s.ax + t * s.dx;
+        const double qy = s.ay + t * s.dy;
+        const double ex = qpx - qx;
+        const double ey = qpy - qy;
+        const double dSq = ex * ex + ey * ey;
+        if (dSq < bestSq) {
+            bestSq = dSq;
+            bx = qx;
+            by = qy;
+        }
+    }
+    if (nearestX != nullptr) *nearestX = bx + poly.shiftX;
+    if (nearestY != nullptr) *nearestY = by + poly.shiftY;
+    return bestSq < 1e59 ? std::sqrt(bestSq) : 1e30;
+}
+
+// The distance from a point to the polyline, and the nearest point on it.
+[[maybe_unused]] double nearestOnPolyline(const std::vector<Point>& poly, double px, double py,
+                         double* nearestX, double* nearestY) {
+    double bestSq = 1e60;
     for (size_t i = 0; i + 1 < poly.size(); ++i) {
         const double ax = poly[i].x;
         const double ay = poly[i].y;
@@ -104,14 +168,14 @@ double nearestOnPolyline(const std::vector<Point>& poly, double px, double py,
         if (t > 1.0) t = 1.0;
         const double qx = ax + t * dx;
         const double qy = ay + t * dy;
-        const double d = std::sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
-        if (d < best) {
-            best = d;
+        const double dSq = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+        if (dSq < bestSq) {
+            bestSq = dSq;
             if (nearestX != nullptr) *nearestX = qx;
             if (nearestY != nullptr) *nearestY = qy;
         }
     }
-    return best;
+    return bestSq < 1e59 ? std::sqrt(bestSq) : 1e30;
 }
 
 // ALIGN THE POLYLINE ONTO THE CAR, AND MEASURE HOW WELL IT FITS.
@@ -125,23 +189,29 @@ double nearestOnPolyline(const std::vector<Point>& poly, double px, double py,
 //
 // ⇒ The translation is refined the way ICP does it: take each car's
 // nearest point on the line, and move the line by the mean of the
-// differences.  A few iterations converge, and the loop is over a few
-// hundred nodes and a few dozen samples.
+// differences.  A few iterations converge, and shifting poly.shiftX/shiftY
+// avoids copying or mutating the polyline on every step.
 struct Alignment {
     double residual = 0.0;  // port units
     double shiftX = 0.0;
     double shiftY = 0.0;
 };
 
-Alignment alignOntoCar(std::vector<Point> poly, const double* carX,
-                       const double* carY, size_t count) {
+Alignment alignOntoCar(const std::vector<Point>& pts, const double* carX,
+                       const double* carY, size_t count,
+                       PolylineSegments* segBuf) {
     Alignment alignment;
-    if (poly.empty() || count == 0) {
+    if (pts.size() < 2 || count == 0) {
         alignment.residual = 1e30;
         return alignment;
     }
-    double totalShiftX = 0.0;
-    double totalShiftY = 0.0;
+    buildSegments(pts, segBuf);
+    if (segBuf->segs.empty()) {
+        alignment.residual = 1e30;
+        return alignment;
+    }
+    PolylineSegments& poly = *segBuf;
+    const double invCount = 1.0 / static_cast<double>(count);
     for (int iteration = 0; iteration < 8; ++iteration) {
         double sx = 0.0;
         double sy = 0.0;
@@ -152,23 +222,19 @@ Alignment alignOntoCar(std::vector<Point> poly, const double* carX,
             sx += carX[i] - qx;
             sy += carY[i] - qy;
         }
-        const double dx = sx / static_cast<double>(count);
-        const double dy = sy / static_cast<double>(count);
-        if (std::sqrt(dx * dx + dy * dy) < 0.01) break;
-        for (Point& p : poly) {
-            p.x += dx;
-            p.y += dy;
-        }
-        totalShiftX += dx;
-        totalShiftY += dy;
+        const double dx = sx * invCount;
+        const double dy = sy * invCount;
+        if (dx * dx + dy * dy < 0.0001) break;
+        poly.shiftX += dx;
+        poly.shiftY += dy;
     }
     double total = 0.0;
     for (size_t i = 0; i < count; ++i) {
         total += nearestOnPolyline(poly, carX[i], carY[i], nullptr, nullptr);
     }
-    alignment.residual = total / static_cast<double>(count);
-    alignment.shiftX = totalShiftX;
-    alignment.shiftY = totalShiftY;
+    alignment.residual = total * invCount;
+    alignment.shiftX = poly.shiftX;
+    alignment.shiftY = poly.shiftY;
     return alignment;
 }
 
@@ -261,10 +327,11 @@ bool raceLineFit(const SplineFile& spline, const char* chunkName,
     double fallbackScale = 0.0;
     Variant fallbackVariant{false, false, false};
     std::vector<Point> poly;
+    PolylineSegments segBuf;
     for (const Variant& variant : kVariants) {
         for (double scale : kScales) {
             transform(*chunk, variant, scale, &poly);
-            const Alignment alignment = alignOntoCar(poly, carX, carY, count);
+            const Alignment alignment = alignOntoCar(poly, carX, carY, count, &segBuf);
             if (alignment.residual < fallbackResidual) {
                 fallbackResidual = alignment.residual;
                 fallbackScale = scale;
@@ -272,8 +339,8 @@ bool raceLineFit(const SplineFile& spline, const char* chunkName,
             }
             if (turnIsUsable) {
                 // THE NODE THE CAR IS ON, AND THE WAY THE LINE BENDS THERE.
-                // The polyline is not shifted yet -- alignOntoCar() works on a
-                // copy -- so the shift is applied to the node here.
+                // The polyline is not shifted yet -- alignOntoCar() works in
+                // unshifted space -- so the shift is applied to the node here.
                 size_t nearest = 0;
                 double nearestDistance = 1e30;
                 for (size_t i = 0; i < poly.size(); ++i) {
@@ -311,23 +378,14 @@ bool raceLineFit(const SplineFile& spline, const char* chunkName,
     }
 
     // REFINE the scale around the winner, MULTIPLICATIVELY.
-    //
-    // The powers of two are a grid, and the truth need not be on it: the
-    // guest multiplies the stored coordinates by 16 when it uses them, but
-    // the line the port can see is the CENTRE line, which is not the same
-    // length as the track the guest drives.  A refinement of +/-0.5 around
-    // the winning power of two cannot reach a scale that is a factor of 1.5
-    // away from it, and the fit would then report a large residual and
-    // REFUSE a line that is perfectly good.
-    //
-    // ⇒ The sweep covers 0.5x .. 2x of the winner, in 1/32 steps of the
-    // factor, which is 49 fits.
+    // The sweep covers 0.5x .. 2x of the winner, in 1/32 steps of the factor.
+    const double baseScale = bestScale;
     for (int step = 0; step <= 48; ++step) {
         const double factor = 0.5 + static_cast<double>(step) / 32.0;
-        const double scale = bestScale * factor;
+        const double scale = baseScale * factor;
         if (scale <= 0.0) continue;
         transform(*chunk, bestVariant, scale, &poly);
-        const Alignment alignment = alignOntoCar(poly, carX, carY, count);
+        const Alignment alignment = alignOntoCar(poly, carX, carY, count, &segBuf);
         if (alignment.residual < bestResidual) {
             bestResidual = alignment.residual;
             bestScale = scale;
@@ -336,7 +394,7 @@ bool raceLineFit(const SplineFile& spline, const char* chunkName,
 
     // The final alignment, whose shift IS the offset.
     transform(*chunk, bestVariant, bestScale, &poly);
-    const Alignment alignment = alignOntoCar(poly, carX, carY, count);
+    const Alignment alignment = alignOntoCar(poly, carX, carY, count, &segBuf);
 
     RaceLine line;
     line.scale = bestScale;

@@ -53,9 +53,11 @@
             <Language>AmericanEnglish</Language>
             <IconPath>@SDK_SAMPLE_ICON@</IconPath>
         </Icon>
-        <DisplayVersion>0.22.14</DisplayVersion>
+        <DisplayVersion>0.23.1</DisplayVersion>
         <StartupUserAccount>None</StartupUserAccount>
         <UserAccountSwitchLock>Disable</UserAccountSwitchLock>
+        <Screenshot>Allow</Screenshot>
+        <VideoCapture>Disable</VideoCapture>
         <SupportedLanguage>AmericanEnglish</SupportedLanguage>
         <Rating>
             <Organization>ESRB</Organization>

@@ -34,8 +34,10 @@
 
 #include "rr3/guest_teardown_repair.hpp"
 
+#include "rr3/gfx_backend.hpp"
 #include "rr3/recovery_guard.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -148,7 +150,11 @@ void repairLog(const char* line) {
     const size_t n = std::strlen(line);
     const size_t wrote = std::fwrite(line, 1, n, handle);
     const int put = std::fputc('\n', handle);
-    const int flushed = std::fflush(handle);
+    const int flushed =
+        (gfxPerCallLog() ||
+         __atomic_load_n(&g_guestTeardownRepairSettled, __ATOMIC_RELAXED) == 0u)
+            ? std::fflush(handle)
+            : 0;
     g_lastWriteResult = static_cast<uint32_t>(wrote);
     if (wrote != n || put == EOF || flushed != 0) {
         ++g_writeFailures;
@@ -237,7 +243,7 @@ inline uintptr_t currentSp() {
 
 // Every write this file makes to the log goes through here, so the budget is a
 // property of one function and cannot be forgotten at a call site.
-bool budgetAllows() {
+[[maybe_unused]] bool budgetAllows() {
     const uint32_t ordinal = __atomic_fetch_add(&g_budget, 1U, __ATOMIC_RELAXED);
     if (ordinal < kTeardownLogBudget) {
         return true;
@@ -308,12 +314,14 @@ inline void zeroSlots(uintptr_t fp) {
 
 __attribute__((noinline))
 // Defined in the .cpp because repairLog's handle lives in this file's anonymous
-// namespace. Unconditional and uncapped on purpose: it runs once per hop per
-// guest log line, and the walk is bounded at kTeardownMaxDepth, so a boot
-// produces at most a few hundred short lines even with no hit at all.
+// namespace. Per-hop logging is opt-in because a single boot can walk tens
+// of thousands of frames. The walk still runs with logging off.
 void guestTeardownHopTrace(uint32_t hop, uintptr_t fp, uintptr_t savedFp,
                            uintptr_t savedLr, bool folded, uint64_t off,
                            bool inRange) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     static uint32_t emitted = 0;
     const uint32_t n = __atomic_fetch_add(&emitted, 1U, __ATOMIC_RELAXED) + 1U;
     // 20000, not 200 and not 24. The walk runs 1318 times per boot at 5..16 hops
@@ -343,6 +351,9 @@ namespace rr3 {
 
 void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
     bump(g_callsSeen);
+    const uint32_t seen = load(g_callsSeen);
+    const bool verbose = gfxPerCallLog();
+    const bool traceExit = verbose || seen <= 8u;
     // UNCONDITIONAL ENTRY TRACE, before any early return, first 3 only.
     //
     // This exists because static reasoning has now gone in circles twice on the
@@ -361,7 +372,6 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
     // guest's log path at all, whatever the disassembly says. If they do appear,
     // the early return is the story and the fields on the same line say which.
     {
-        const uint32_t seen = load(g_callsSeen);
         if (seen <= 6u) {
             char probe[256];
             __builtin_snprintf(probe, sizeof(probe),
@@ -376,7 +386,7 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
         }
     }
     if (load(g_guestTeardownRepairSettled) != 0u) {
-        {
+        if (traceExit) {
             char e[192];
             __builtin_snprintf(e, sizeof(e),
                 "EXIT-TRACE seen=%u reason=already_settled settled=1 attempts=%u "
@@ -388,7 +398,7 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
         return;
     }
     if (t_inAttempt) {
-        {
+        if (traceExit) {
             char e[192];
             __builtin_snprintf(e, sizeof(e),
                 "EXIT-TRACE seen=%u reason=reentrancy_guard t_in_attempt=1 "
@@ -410,13 +420,13 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
     // from "a path I did not think to instrument" -- or something returns in a
     // way the text does not show. A destructor does not care which: it is the
     // only exit path that is correct by construction rather than by audit.
-    // It costs one relaxed load on the settled fast path (reported here, not
-    // at construction) and one snprintf plus one fwrite per attempt.
+    // With per-call logging off, sample early calls and periodic exits.
     struct ExitGuard {
         uintptr_t anchorFp;
         uint32_t seen;
+        bool trace;
         ~ExitGuard() {
-            if (load(g_guestTeardownRepairSettled) != 0u
+            if (!trace || load(g_guestTeardownRepairSettled) != 0u
                 || load(g_inAttemptSeenAtExit) == 0u) {
                 return;
             }
@@ -431,7 +441,7 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
                 load(g_writeFailures));
             repairLog(line);
         }
-    } exitGuard{anchorFp, load(g_callsSeen)};
+    } exitGuard{anchorFp, seen, traceExit};
     __atomic_store_n(&g_inAttemptSeenAtExit, 1U, __ATOMIC_RELAXED);
     (void)exitGuard;
 
@@ -551,16 +561,9 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
         // of lines across a whole boot and is the only thing that separates
         // those two.
         const uint32_t total = attempt + 1u;
-        const bool periodic = (total % 64u) == 0u;
-        // UNCONDITIONAL. This line carries the chain summary (depth, last_fp,
-        // last_saved_fp, last_saved_lr) and it is the ONLY signal that has ever
-        // reached the interesting calls: the guest prints ~687 log lines and the
-        // DeviceInfo ones are ordinals 666+, while the entry trace is capped at 6
-        // and the hop trace at 200 lines. Both caps are the reason this looked
-        // like "the walk never runs" for half a dozen rounds. One line per guest
-        // log line is ~700 short lines for a whole boot -- affordable, and it is
-        // the line that tells us whether a given call's chain contains Manager.
-        {
+        const bool periodic = (total % 1024u) == 0u;
+        // Keep the first attempts and a periodic chain summary in normal runs.
+        if (verbose || total <= 8u || periodic) {
             char line[320];
             // found=0, why, depth, anchor, sp, and the last record examined, so
             // "did not trigger" and "triggered and found nothing" cannot be
@@ -654,18 +657,23 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
     // this is ~58 short lines, against a hop trace that already emits ~12000.
     // ------------------------------------------------------------------------
     if (walk.elfOff != kTeardownDestructOff) {
-        char line[320];
-        const int n = __builtin_snprintf(
-            line, sizeof(line),
-            "found=1 wrote=0 skipped=1 why=not_destructor_entry attempt=%u/%u "
-            "depth=%u target_fp=%016llx elf_off=0x%llx want_elf_off=0x%llx "
-            "verdict=SKIPPED_NOT_DESTRUCTOR "
-            "note=zeroing_earlier_is_a_noop_end_is_rewritten_at_0xcd2b04_"
-            "so_the_store_must_wait_for_the_destructor_entry",
-            attempt + 1u, kTeardownMaxAttempts, walk.depth,
-            (unsigned long long)walk.savedFp, (unsigned long long)walk.elfOff,
-            (unsigned long long)kTeardownDestructOff);
-        repairLogBounded(line, n, sizeof(line));
+        static std::atomic<uint32_t> s_notDestructorSkips{0};
+        const uint32_t skipIdx =
+            s_notDestructorSkips.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (rr3::gfxPerCallLog() || skipIdx <= 8u || (skipIdx % 1024u) == 0u) {
+            char line[320];
+            const int n = __builtin_snprintf(
+                line, sizeof(line),
+                "found=1 wrote=0 skipped=1 why=not_destructor_entry attempt=%u/%u "
+                "skip=%u depth=%u target_fp=%016llx elf_off=0x%llx want_elf_off=0x%llx "
+                "verdict=SKIPPED_NOT_DESTRUCTOR "
+                "note=zeroing_earlier_is_a_noop_end_is_rewritten_at_0xcd2b04_"
+                "so_the_store_must_wait_for_the_destructor_entry",
+                attempt + 1u, kTeardownMaxAttempts, skipIdx, walk.depth,
+                (unsigned long long)walk.savedFp, (unsigned long long)walk.elfOff,
+                (unsigned long long)kTeardownDestructOff);
+            repairLogBounded(line, n, sizeof(line));
+        }
         t_inAttempt = false;
         return;
     }

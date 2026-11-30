@@ -1,6 +1,7 @@
 #include "rr3/guest_touch_hw.hpp"
 
 #include "rr3/gfx_backend.hpp"
+#include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_touch.hpp"
 #include "rr3/recovery_guard.hpp"
 
@@ -151,6 +152,13 @@ size_t readDigitizer(HidTouchScreenState* state) {
 
 void logTouchHw(const char* phase, unsigned long long ordinal,
                 const char* details) {
+    if (!rr3::gfxPerCallLog() && phase != nullptr &&
+        (std::strcmp(phase, "touch-hw-finger") == 0 ||
+         std::strcmp(phase, "touch-hw-event") == 0 ||
+         std::strcmp(phase, "touch-hw-summary") == 0 ||
+         std::strcmp(phase, "touch-hw-state") == 0)) {
+        return;
+    }
     appendGuestBootLine(kTouchHwLogPath, phase, ordinal, 0, details);
 }
 
@@ -383,6 +391,27 @@ void pumpGuestTouchHardware(void* jniEnvironment, void* activityObject) {
         logTouchHw("touch-hw-finger", 963, detail);
     }
 
+    // THE SCRIPT YIELDS TO THE HUMAN (same rule as guest_input.cpp).
+    // If a real finger touches the hardware digitizer (not the emulator's debug
+    // autopilot probe), immediately yield any rr3-touch.txt script on the card
+    // so the player can tap menus and HUD controls on the very first touch.
+    if (!g_syntheticActive && hw.count > 0) {
+        if (!guestTouchControlYieldedToHuman()) {
+            yieldGuestTouchControlToHuman();
+        }
+        // Clear the pre-race DriverAssists popup latch only when a real finger
+        // taps the bottom-center "OK / 确定" button region (460..810 x 530..630
+        // in 1280x720 digitizer pixels), so tapping assist toggles above keeps
+        // gamepad confirmation available until the dialog is actually closed.
+        if (guestDriverAssistsPopupActive()) {
+            const uint32_t tx = hw.touches[0].x;
+            const uint32_t ty = hw.touches[0].y;
+            if (tx >= 460u && tx <= 810u && ty >= 530u && ty <= 630u) {
+                clearGuestDriverAssistsPopup();
+            }
+        }
+    }
+
     // 2. The guest's own state. The guest's JNI exports drop a touch when the
     //    guest is paused or unfocused, and the port must not fight that, so
     //    the gates are read here and the press is suspended while they are
@@ -391,8 +420,9 @@ void pumpGuestTouchHardware(void* jniEnvironment, void* activityObject) {
     const GuestTouchState guest = readGuestTouchState();
 
     // 3. The file control owns the guest's touch path while its control file
-    //    is on the card. The hardware path never presses into a scripted
-    //    gesture; it only lets go of a finger it is holding.
+    //    is on the card -- unless a real human finger has claimed the screen.
+    //    The hardware path never presses into a scripted gesture; it only lets
+    //    go of a finger it is holding.
     //
     //    Four conditions, because there are four ways the file control can
     //    still own the path: it has not looked at the card yet (so it cannot
@@ -401,10 +431,11 @@ void pumpGuestTouchHardware(void* jniEnvironment, void* activityObject) {
     //    file was deleted but its events are due), and this very frame
     //    already carried a file event (the file control is pumped
     //    immediately before this one).
-    const bool controlOwnsTouch = !guestTouchControlHasPolled() ||
+    const bool controlOwnsTouch = !guestTouchControlYieldedToHuman() &&
+                                  (!guestTouchControlHasPolled() ||
                                    guestTouchControlFilePresent() ||
                                    guestTouchControlHasPending() ||
-                                   guestTouchControlInjectedThisFrame();
+                                   guestTouchControlInjectedThisFrame());
     const bool guestShut =
         !guest.valid || guest.paused != 0 || guest.focus == 0;
     const bool suspend = controlOwnsTouch || guestShut;

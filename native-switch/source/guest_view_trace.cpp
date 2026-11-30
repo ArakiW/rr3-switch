@@ -9,12 +9,15 @@
 
 #include <EGL/egl.h>
 #include <switch.h>
+#include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace rr3 {
 namespace {
@@ -89,10 +92,8 @@ uintptr_t g_freeCaller = 0;
 uintptr_t g_freeAddress = 0;
 uintptr_t g_glCaller = 0;
 GLuint g_glObject = 0;
-// Host-owned texture used when the guest binds 0 or uploads a 0-sized image.
-// Proves whether the GL bridge can put a real texture on screen (Kimi plan C).
+// Host-owned texture used only by the positive-GL fallback test quad.
 GLuint g_hostFallbackTex = 0;
-unsigned g_hostTexInject = 0;
 // Host fullscreen-quad draw after guest Render when the guest issued no
 // indexed draws — independent of the guest vertex layout.
 GLuint g_hostQuadProgram = 0;
@@ -385,6 +386,17 @@ std::atomic<uint32_t> g_glNoContextRecordIndex{0};
 
 // THE OBSERVER.  Called from the GL tracers BEFORE the real call.
 void noteGlCallWithoutContext(const char* fn, uintptr_t callerPc) {
+    // Fast path: the EGL context owner thread always holds the current context
+    // during rendering; avoid calling Mesa's eglGetCurrentContext() on every
+    // single GL draw/state call (tens of thousands per second).
+    static thread_local uint32_t s_selfHandle = 0;
+    if (s_selfHandle == 0) {
+        s_selfHandle = threadGetCurHandle();
+    }
+    const uint32_t ownerHandle = g_glContextOwnerHandle.load(std::memory_order_relaxed);
+    if (ownerHandle != 0 && s_selfHandle == ownerHandle) {
+        return;
+    }
     static thread_local bool s_inObserver = false;
     if (s_inObserver) {
         return;
@@ -497,6 +509,8 @@ GuestViewGlStats g_glStats{};
 constexpr uint32_t kGlFailureLogBudget = 32;
 static std::atomic<uint32_t> g_glFailureLogCount{0};
 static std::atomic<bool> g_glFailureBudgetSpent{false};
+static std::atomic<GLuint> g_guestErrorTextureId{0};
+static std::atomic<uint32_t> g_guestErrorTexBinds{0};
 
 static void reportGlFailure(const char* tag, unsigned long long ordinal,
                             unsigned long long target, const char* details) {
@@ -517,8 +531,10 @@ struct TrackedShaderEntry {
     GLuint shader;
     GLuint program;
     GLenum type;
+    uint64_t srcHash;
+    uint32_t srcLen;
 };
-constexpr size_t kMaxTrackedShaders = 256;
+constexpr size_t kMaxTrackedShaders = 1024;
 static TrackedShaderEntry g_trackedShaders[kMaxTrackedShaders]{};
 static size_t g_trackedShaderCount = 0;
 
@@ -526,13 +542,61 @@ static void recordShaderCreated(GLuint shader, GLenum type) {
     if (shader == 0) return;
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
+            g_trackedShaders[i].program = 0;
             g_trackedShaders[i].type = type;
+            g_trackedShaders[i].srcHash = 0;
+            g_trackedShaders[i].srcLen = 0;
             return;
         }
     }
     if (g_trackedShaderCount < kMaxTrackedShaders) {
-        g_trackedShaders[g_trackedShaderCount++] = {shader, 0, type};
+        g_trackedShaders[g_trackedShaderCount++] = {shader, 0, type, 0, 0};
     }
+}
+
+static void recordShaderSourceHash(GLuint shader, GLsizei count,
+                                   const GLchar* const* strings,
+                                   const GLint* lengths) {
+    if (shader == 0 || strings == nullptr || count <= 0) return;
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t total = 0;
+    for (GLsizei i = 0; i < count; ++i) {
+        const GLchar* s = strings[i];
+        if (s == nullptr) continue;
+        size_t len = 0;
+        if (lengths != nullptr && lengths[i] >= 0) {
+            len = static_cast<size_t>(lengths[i]);
+        } else {
+            len = std::strlen(s);
+        }
+        for (size_t j = 0; j < len; ++j) {
+            h ^= static_cast<uint8_t>(s[j]);
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+        total += static_cast<uint32_t>(len);
+    }
+    if (h == 0) h = 1;
+    for (size_t i = 0; i < g_trackedShaderCount; ++i) {
+        if (g_trackedShaders[i].shader == shader) {
+            g_trackedShaders[i].srcHash = h;
+            g_trackedShaders[i].srcLen = total;
+            return;
+        }
+    }
+    if (g_trackedShaderCount < kMaxTrackedShaders) {
+        g_trackedShaders[g_trackedShaderCount++] = {shader, 0, 0, h, total};
+    }
+}
+
+static const TrackedShaderEntry* findTrackedShader(GLuint shader) {
+    for (size_t i = 0; i < g_trackedShaderCount; ++i) {
+        if (g_trackedShaders[i].shader == shader) {
+            return &g_trackedShaders[i];
+        }
+    }
+    return nullptr;
 }
 
 static void recordShaderAttached(GLuint program, GLuint shader) {
@@ -544,7 +608,7 @@ static void recordShaderAttached(GLuint program, GLuint shader) {
         }
     }
     if (g_trackedShaderCount < kMaxTrackedShaders) {
-        g_trackedShaders[g_trackedShaderCount++] = {shader, program, 0};
+        g_trackedShaders[g_trackedShaderCount++] = {shader, program, 0, 0, 0};
     }
 }
 
@@ -556,6 +620,393 @@ static GLuint findProgramForShader(GLuint shader) {
     }
     return 0;
 }
+
+// ---------------------------------------------------------------------------
+// GLES Program Binary Disk Cache (glGetProgramBinary / glProgramBinary)
+//
+// Real Racing 3 compiles and links ~565 GLSL programs across boot and race
+// loading. When the GLES driver reports GL_NUM_PROGRAM_BINARY_FORMATS >= 1,
+// caching linked program binaries on SD card avoids recompiling/re-linking on
+// subsequent launches and races.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr GLenum kGlProgramBinaryLength = 0x8741;
+constexpr GLenum kGlNumProgramBinaryFormats = 0x87FE;
+constexpr GLenum kGlProgramBinaryRetrievableHint = 0x8257;
+constexpr uint32_t kProgramCacheMagic = 0x31435047u;  // "GPC1"
+constexpr uint32_t kProgramCacheVersion = 1u;
+constexpr size_t kProgramCacheMaxEntries = 1024u;
+constexpr size_t kProgramCacheMaxTotalBytes = 16u * 1024u * 1024u;
+constexpr size_t kProgramCacheMaxSingleBytes = 2u * 1024u * 1024u;
+constexpr const char* kProgramCacheDir = "sdmc:/switch/rr3-native-rehost/cache";
+constexpr const char* kProgramCachePath =
+    "sdmc:/switch/rr3-native-rehost/cache/gl_programs.bin";
+constexpr const char* kProgramCacheTmpPath =
+    "sdmc:/switch/rr3-native-rehost/cache/gl_programs.tmp";
+
+using PfnGetProgramBinary = void (*)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+using PfnProgramBinary = void (*)(GLuint, GLenum, const void*, GLsizei);
+using PfnProgramParameteri = void (*)(GLuint, GLenum, GLint);
+
+struct TrackedAttribBinding {
+    GLuint index;
+    char name[48];
+};
+
+struct TrackedProgramEntry {
+    GLuint program{};
+    GLuint shaders[8]{};
+    uint8_t shaderCount{};
+    TrackedAttribBinding attribs[16]{};
+    uint8_t attribCount{};
+    bool uncacheable{};
+};
+
+constexpr size_t kMaxTrackedPrograms = 1024;
+TrackedProgramEntry g_trackedPrograms[kMaxTrackedPrograms]{};
+size_t g_trackedProgramCount = 0;
+
+struct ProgramBinaryCacheEntry {
+    uint64_t key{};
+    uint32_t format{};
+    std::vector<uint8_t> bytes;
+};
+
+struct ProgramBinaryCacheState {
+    bool initialized{false};
+    bool supported{false};
+    bool dirty{false};
+    GLint numFormats{0};
+    uint64_t driverHash{0};
+    PfnGetProgramBinary pfnGetProgramBinary{nullptr};
+    PfnProgramBinary pfnProgramBinary{nullptr};
+    PfnProgramParameteri pfnProgramParameteri{nullptr};
+    std::vector<ProgramBinaryCacheEntry> entries;
+    size_t totalBytes{0};
+    uint32_t loadedCount{0};
+    uint32_t hitCount{0};
+    uint32_t missCount{0};
+    uint32_t loadFailCount{0};
+    uint32_t capturedCount{0};
+    uint32_t savedCount{0};
+};
+
+ProgramBinaryCacheState g_progCache{};
+Mutex g_progCacheMutex = 0;
+std::atomic<bool> g_progCacheUnsupported{false};
+
+uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t fnv1aUpdateStr(uint64_t h, const char* s) {
+    if (s == nullptr) return fnv1aUpdate(h, "", 1);
+    return fnv1aUpdate(h, s, std::strlen(s) + 1);
+}
+
+TrackedProgramEntry* findOrCreateTrackedProgram(GLuint program) {
+    if (program == 0) return nullptr;
+    for (size_t i = 0; i < g_trackedProgramCount; ++i) {
+        if (g_trackedPrograms[i].program == program) {
+            return &g_trackedPrograms[i];
+        }
+    }
+    if (g_trackedProgramCount < kMaxTrackedPrograms) {
+        TrackedProgramEntry& e = g_trackedPrograms[g_trackedProgramCount++];
+        e = {};
+        e.program = program;
+        return &e;
+    }
+    return nullptr;
+}
+
+void resetTrackedProgram(GLuint program) {
+    if (program == 0) return;
+    for (size_t i = 0; i < g_trackedProgramCount; ++i) {
+        if (g_trackedPrograms[i].program == program) {
+            g_trackedPrograms[i] = {};
+            g_trackedPrograms[i].program = program;
+            return;
+        }
+    }
+    if (g_trackedProgramCount < kMaxTrackedPrograms) {
+        TrackedProgramEntry& e = g_trackedPrograms[g_trackedProgramCount++];
+        e = {};
+        e.program = program;
+    }
+}
+
+void removeTrackedProgram(GLuint program) {
+    if (program == 0) return;
+    for (size_t i = 0; i < g_trackedProgramCount; ++i) {
+        if (g_trackedPrograms[i].program == program) {
+            g_trackedPrograms[i] = g_trackedPrograms[g_trackedProgramCount - 1];
+            --g_trackedProgramCount;
+            return;
+        }
+    }
+}
+
+void trackProgramAttach(GLuint program, GLuint shader) {
+    TrackedProgramEntry* e = findOrCreateTrackedProgram(program);
+    if (e == nullptr || shader == 0) return;
+    for (uint8_t i = 0; i < e->shaderCount; ++i) {
+        if (e->shaders[i] == shader) return;
+    }
+    if (e->shaderCount < 8) {
+        e->shaders[e->shaderCount++] = shader;
+    } else {
+        e->uncacheable = true;
+    }
+}
+
+void trackProgramDetach(GLuint program, GLuint shader) {
+    if (program == 0 || shader == 0) return;
+    for (size_t i = 0; i < g_trackedProgramCount; ++i) {
+        if (g_trackedPrograms[i].program == program) {
+            TrackedProgramEntry& e = g_trackedPrograms[i];
+            for (uint8_t j = 0; j < e.shaderCount; ++j) {
+                if (e.shaders[j] == shader) {
+                    e.shaders[j] = e.shaders[e.shaderCount - 1];
+                    --e.shaderCount;
+                    return;
+                }
+            }
+            return;
+        }
+    }
+}
+
+void trackProgramBindAttrib(GLuint program, GLuint index, const GLchar* name) {
+    TrackedProgramEntry* e = findOrCreateTrackedProgram(program);
+    if (e == nullptr || name == nullptr) return;
+    const size_t len = std::strlen(name);
+    if (len >= sizeof(TrackedAttribBinding::name)) {
+        e->uncacheable = true;
+        return;
+    }
+    for (uint8_t i = 0; i < e->attribCount; ++i) {
+        if (std::strcmp(e->attribs[i].name, name) == 0) {
+            e->attribs[i].index = index;
+            return;
+        }
+    }
+    if (e->attribCount < 16) {
+        TrackedAttribBinding& b = e->attribs[e->attribCount++];
+        b.index = index;
+        std::memcpy(b.name, name, len + 1);
+    } else {
+        e->uncacheable = true;
+    }
+}
+
+bool computeProgramCacheKey(GLuint program, uint64_t driverHash, uint64_t* outKey) {
+    if (program == 0 || outKey == nullptr) return false;
+    const TrackedProgramEntry* e = nullptr;
+    for (size_t i = 0; i < g_trackedProgramCount; ++i) {
+        if (g_trackedPrograms[i].program == program) {
+            e = &g_trackedPrograms[i];
+            break;
+        }
+    }
+    if (e == nullptr || e->uncacheable || e->shaderCount == 0) {
+        return false;
+    }
+    struct ShaderSig {
+        uint32_t type;
+        uint32_t len;
+        uint64_t hash;
+    };
+    ShaderSig sigs[8]{};
+    uint8_t sigCount = 0;
+    bool hasVs = false;
+    bool hasFs = false;
+    for (uint8_t i = 0; i < e->shaderCount; ++i) {
+        const TrackedShaderEntry* s = findTrackedShader(e->shaders[i]);
+        if (s == nullptr || s->srcHash == 0) {
+            return false;
+        }
+        if (s->type == GL_VERTEX_SHADER) hasVs = true;
+        else if (s->type == GL_FRAGMENT_SHADER) hasFs = true;
+        sigs[sigCount++] = {static_cast<uint32_t>(s->type), s->srcLen, s->srcHash};
+    }
+    if (!hasVs || !hasFs) {
+        return false;
+    }
+    std::sort(sigs, sigs + sigCount, [](const ShaderSig& a, const ShaderSig& b) {
+        if (a.type != b.type) return a.type < b.type;
+        if (a.hash != b.hash) return a.hash < b.hash;
+        return a.len < b.len;
+    });
+
+    TrackedAttribBinding sortedAttribs[16]{};
+    for (uint8_t i = 0; i < e->attribCount; ++i) {
+        sortedAttribs[i] = e->attribs[i];
+    }
+    std::sort(sortedAttribs, sortedAttribs + e->attribCount,
+              [](const TrackedAttribBinding& a, const TrackedAttribBinding& b) {
+                  if (a.index != b.index) return a.index < b.index;
+                  return std::strcmp(a.name, b.name) < 0;
+              });
+
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1aUpdate(h, &driverHash, sizeof(driverHash));
+    h = fnv1aUpdate(h, &sigCount, sizeof(sigCount));
+    for (uint8_t i = 0; i < sigCount; ++i) {
+        h = fnv1aUpdate(h, &sigs[i], sizeof(sigs[i]));
+    }
+    h = fnv1aUpdate(h, &e->attribCount, sizeof(e->attribCount));
+    for (uint8_t i = 0; i < e->attribCount; ++i) {
+        h = fnv1aUpdate(h, &sortedAttribs[i].index, sizeof(sortedAttribs[i].index));
+        h = fnv1aUpdateStr(h, sortedAttribs[i].name);
+    }
+    if (h == 0) h = 1;
+    *outKey = h;
+    return true;
+}
+
+void initProgramBinaryCacheLocked() {
+    if (g_progCache.initialized) return;
+    g_progCache.initialized = true;
+
+    const char* vendor = reinterpret_cast<const char*>(::glGetString(GL_VENDOR));
+    const char* renderer = reinterpret_cast<const char*>(::glGetString(GL_RENDERER));
+    const char* version = reinterpret_cast<const char*>(::glGetString(GL_VERSION));
+    uint64_t dh = 14695981039346656037ULL;
+    dh = fnv1aUpdateStr(dh, vendor);
+    dh = fnv1aUpdateStr(dh, renderer);
+    dh = fnv1aUpdateStr(dh, version);
+    g_progCache.driverHash = dh;
+
+    GLint numFormats = 0;
+    while (::glGetError() != GL_NO_ERROR) {}
+    ::glGetIntegerv(kGlNumProgramBinaryFormats, &numFormats);
+    if (::glGetError() != GL_NO_ERROR) {
+        numFormats = 0;
+    }
+    g_progCache.numFormats = numFormats;
+
+    g_progCache.pfnGetProgramBinary = reinterpret_cast<PfnGetProgramBinary>(
+        ::eglGetProcAddress("glGetProgramBinary"));
+    if (g_progCache.pfnGetProgramBinary == nullptr) {
+        g_progCache.pfnGetProgramBinary = reinterpret_cast<PfnGetProgramBinary>(
+            ::eglGetProcAddress("glGetProgramBinaryOES"));
+    }
+    g_progCache.pfnProgramBinary = reinterpret_cast<PfnProgramBinary>(
+        ::eglGetProcAddress("glProgramBinary"));
+    if (g_progCache.pfnProgramBinary == nullptr) {
+        g_progCache.pfnProgramBinary = reinterpret_cast<PfnProgramBinary>(
+            ::eglGetProcAddress("glProgramBinaryOES"));
+    }
+    g_progCache.pfnProgramParameteri = reinterpret_cast<PfnProgramParameteri>(
+        ::eglGetProcAddress("glProgramParameteri"));
+
+    g_progCache.supported =
+        numFormats > 0 &&
+        g_progCache.pfnGetProgramBinary != nullptr &&
+        g_progCache.pfnProgramBinary != nullptr;
+    if (!g_progCache.supported) {
+        g_progCacheUnsupported.store(true, std::memory_order_relaxed);
+    }
+
+    if (g_progCache.supported) {
+        std::FILE* f = std::fopen(kProgramCachePath, "rb");
+        if (f != nullptr) {
+            struct FileHeader {
+                uint32_t magic;
+                uint32_t version;
+                uint64_t driverHash;
+                uint32_t entryCount;
+                uint32_t reserved;
+            } hdr{};
+            if (std::fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+                hdr.magic == kProgramCacheMagic &&
+                hdr.version == kProgramCacheVersion &&
+                hdr.driverHash == g_progCache.driverHash &&
+                hdr.entryCount <= kProgramCacheMaxEntries) {
+                g_progCache.entries.reserve(hdr.entryCount);
+                for (uint32_t i = 0; i < hdr.entryCount; ++i) {
+                    struct EntryHeader {
+                        uint64_t key;
+                        uint32_t format;
+                        uint32_t size;
+                    } eh{};
+                    if (std::fread(&eh, sizeof(eh), 1, f) != 1) break;
+                    if (eh.size == 0 || eh.size > kProgramCacheMaxSingleBytes ||
+                        g_progCache.totalBytes + eh.size > kProgramCacheMaxTotalBytes) {
+                        break;
+                    }
+                    ProgramBinaryCacheEntry entry{};
+                    entry.key = eh.key;
+                    entry.format = eh.format;
+                    entry.bytes.resize(eh.size);
+                    if (std::fread(entry.bytes.data(), 1, eh.size, f) != eh.size) {
+                        break;
+                    }
+                    g_progCache.totalBytes += eh.size;
+                    g_progCache.entries.push_back(std::move(entry));
+                }
+                g_progCache.loadedCount =
+                    static_cast<uint32_t>(g_progCache.entries.size());
+            }
+            std::fclose(f);
+        }
+    }
+
+    char detail[256];
+    std::snprintf(detail, sizeof(detail),
+                  "formats=%d supported=%d loaded=%u bytes=%zu driver=0x%016llx renderer=\"%.80s\"",
+                  static_cast<int>(g_progCache.numFormats),
+                  g_progCache.supported ? 1 : 0,
+                  g_progCache.loadedCount,
+                  g_progCache.totalBytes,
+                  static_cast<unsigned long long>(g_progCache.driverHash),
+                  renderer != nullptr ? renderer : "-");
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "gl-prog-cache-init", g_progCache.loadedCount,
+                        static_cast<unsigned long long>(g_progCache.numFormats),
+                        detail);
+}
+
+ProgramBinaryCacheEntry* findProgramCacheEntryLocked(uint64_t key) {
+    for (auto& e : g_progCache.entries) {
+        if (e.key == key) return &e;
+    }
+    return nullptr;
+}
+
+void storeProgramCacheEntryLocked(uint64_t key, uint32_t format,
+                                  const uint8_t* data, size_t size) {
+    if (size == 0 || size > kProgramCacheMaxSingleBytes || data == nullptr) return;
+    if (ProgramBinaryCacheEntry* existing = findProgramCacheEntryLocked(key)) {
+        g_progCache.totalBytes -= existing->bytes.size();
+        existing->format = format;
+        existing->bytes.assign(data, data + size);
+        g_progCache.totalBytes += size;
+        g_progCache.dirty = true;
+        return;
+    }
+    if (g_progCache.entries.size() >= kProgramCacheMaxEntries ||
+        g_progCache.totalBytes + size > kProgramCacheMaxTotalBytes) {
+        return;
+    }
+    ProgramBinaryCacheEntry entry{};
+    entry.key = key;
+    entry.format = format;
+    entry.bytes.assign(data, data + size);
+    g_progCache.totalBytes += size;
+    g_progCache.entries.push_back(std::move(entry));
+    g_progCache.dirty = true;
+    ++g_progCache.capturedCount;
+}
+
+} // namespace
 
 // THE PORT'S OWN BINDS.  Set while the port binds a framebuffer for its own
 // reasons (the blit into the window), so the tracer does not redirect them.
@@ -819,9 +1270,9 @@ extern "C" void* guestViewTracedMemcpyBody(void* destination, const void* source
 }
 
 void guestViewTracedFree(void* allocation) {
-    // Pointer-sequence observation, first statement, and it never changes what
-    // the function does: std::free is called on every path exactly as before.
-    {
+    // Fast path during normal gameplay: skip global atomic RMW sequence
+    // tracking on every free() unless diagnostics are explicitly active.
+    if (g_enabled || rr3::gfxPerCallLog()) {
         const uintptr_t p = reinterpret_cast<uintptr_t>(allocation);
         const uintptr_t total =
             g_freeSeqTotal.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -845,8 +1296,6 @@ void guestViewTracedFree(void* allocation) {
                 g_freeSeqStride.load(std::memory_order_relaxed),
                 std::memory_order_relaxed);
         }
-        // Milestones only, and only while a run is actually growing, so the log
-        // shows the shape of the runaway instead of a firehose.
         const bool firstFew = total <= 8;
         const bool milestone = run == 64 || run == 1024 || run == 16384 ||
                                run == 131072 || run == 1048576;
@@ -889,8 +1338,11 @@ void guestViewTracedFree(void* allocation) {
 }
 
 void* guestViewTracedMemset(void* destination, int value, size_t length) {
+    if (!g_enabled) {
+        return std::memset(destination, value, length);
+    }
     const char* kind = memsetKind(length);
-    if (!g_enabled || kind == nullptr) {
+    if (kind == nullptr) {
         return std::memset(destination, value, length);
     }
 
@@ -948,6 +1400,7 @@ void guestViewTracedGlShaderSource(GLuint shader, GLsizei count,
                                    const GLchar* const* strings, const GLint* lengths) {
     noteGlCallWithoutContext("glShaderSource",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    recordShaderSourceHash(shader, count, strings, lengths);
     if (!g_enabled || g_checkpointInProgress) {
         ::glShaderSource(shader, count, strings, lengths);
         return;
@@ -980,11 +1433,62 @@ void guestViewTracedGlShaderSource(GLuint shader, GLsizei count,
     checkpointPhase("view-gl-shader-source-return", 41, shader);
 }
 
+GLuint guestViewTracedGlCreateProgram() {
+    noteGlCallWithoutContext("glCreateProgram",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    const GLuint program = ::glCreateProgram();
+    if (program != 0 && !g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        resetTrackedProgram(program);
+        mutexUnlock(&g_progCacheMutex);
+    }
+    return program;
+}
+
+void guestViewTracedGlDeleteProgram(GLuint program) {
+    noteGlCallWithoutContext("glDeleteProgram",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (program != 0 && !g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        removeTrackedProgram(program);
+        mutexUnlock(&g_progCacheMutex);
+    }
+    ::glDeleteProgram(program);
+}
+
 void guestViewTracedGlAttachShader(GLuint program, GLuint shader) {
     noteGlCallWithoutContext("glAttachShader",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     recordShaderAttached(program, shader);
+    if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        trackProgramAttach(program, shader);
+        mutexUnlock(&g_progCacheMutex);
+    }
     ::glAttachShader(program, shader);
+}
+
+void guestViewTracedGlDetachShader(GLuint program, GLuint shader) {
+    noteGlCallWithoutContext("glDetachShader",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        trackProgramDetach(program, shader);
+        mutexUnlock(&g_progCacheMutex);
+    }
+    ::glDetachShader(program, shader);
+}
+
+void guestViewTracedGlBindAttribLocation(GLuint program, GLuint index,
+                                         const GLchar* name) {
+    noteGlCallWithoutContext("glBindAttribLocation",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        trackProgramBindAttrib(program, index, name);
+        mutexUnlock(&g_progCacheMutex);
+    }
+    ::glBindAttribLocation(program, index, name);
 }
 
 void guestViewTracedGlCompileShader(GLuint shader) {
@@ -1000,32 +1504,34 @@ void guestViewTracedGlCompileShader(GLuint shader) {
         checkpointPhase("view-gl-compile-shader-enter", 42, shader);
     }
     ::glCompileShader(shader);
-    GLint compiled = 0;
-    ::glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-    if (compiled == 0) {
-        ++g_glStats.shaderCompileFails;
-        g_glStats.lastFailedShader = shader;
+    {
+        GLint compiled = 0;
+        ::glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled == 0) {
+            ++g_glStats.shaderCompileFails;
+            g_glStats.lastFailedShader = shader;
 
-        GLint logLen = 0;
-        ::glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLen);
-        char infoLog[512] = {0};
-        if (logLen > 0) {
-            GLsizei actual = 0;
-            ::glGetShaderInfoLog(shader, sizeof(infoLog) - 1, &actual, infoLog);
-            for (GLsizei i = 0; i < actual; ++i) {
-                if (infoLog[i] == '\r' || infoLog[i] == '\n') {
-                    infoLog[i] = ' ';
+            GLint logLen = 0;
+            ::glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLen);
+            char infoLog[512] = {0};
+            if (logLen > 0) {
+                GLsizei actual = 0;
+                ::glGetShaderInfoLog(shader, sizeof(infoLog) - 1, &actual, infoLog);
+                for (GLsizei i = 0; i < actual; ++i) {
+                    if (infoLog[i] == '\r' || infoLog[i] == '\n') {
+                        infoLog[i] = ' ';
+                    }
                 }
             }
-        }
 
-        const GLuint prog = findProgramForShader(shader);
-        char details[640];
-        std::snprintf(details, sizeof(details),
-                      "shader=%u program=%u status=%d log=\"%s\"",
-                      static_cast<unsigned>(shader), static_cast<unsigned>(prog),
-                      static_cast<int>(compiled), infoLog[0] ? infoLog : "none");
-        reportGlFailure("shader-compile-fail", shader, prog, details);
+            const GLuint prog = findProgramForShader(shader);
+            char details[640];
+            std::snprintf(details, sizeof(details),
+                          "shader=%u program=%u status=%d log=\"%s\"",
+                          static_cast<unsigned>(shader), static_cast<unsigned>(prog),
+                          static_cast<int>(compiled), infoLog[0] ? infoLog : "none");
+            reportGlFailure("shader-compile-fail", shader, prog, details);
+        }
     }
     if (probeTrace) {
         checkpointPhase("view-gl-compile-shader-return", 43, shader);
@@ -1042,7 +1548,54 @@ void guestViewTracedGlLinkProgram(GLuint program) {
         g_glObject = program;
         checkpointPhase("view-gl-link-program-enter", 44, program);
     }
-    ::glLinkProgram(program);
+
+    uint64_t cacheKey = 0;
+    bool cacheSupported = false;
+    bool hasKey = false;
+    bool loadedFromCache = false;
+    PfnProgramBinary pfnProgramBinary = nullptr;
+    PfnGetProgramBinary pfnGetProgramBinary = nullptr;
+    PfnProgramParameteri pfnProgramParameteri = nullptr;
+
+    if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+        mutexLock(&g_progCacheMutex);
+        initProgramBinaryCacheLocked();
+        cacheSupported = g_progCache.supported;
+        pfnProgramBinary = g_progCache.pfnProgramBinary;
+        pfnGetProgramBinary = g_progCache.pfnGetProgramBinary;
+        pfnProgramParameteri = g_progCache.pfnProgramParameteri;
+        if (cacheSupported) {
+            hasKey = computeProgramCacheKey(program, g_progCache.driverHash, &cacheKey);
+            if (hasKey) {
+                ProgramBinaryCacheEntry* hit = findProgramCacheEntryLocked(cacheKey);
+                if (hit != nullptr && !hit->bytes.empty()) {
+                    const GLenum fmt = static_cast<GLenum>(hit->format);
+                    const GLsizei sz = static_cast<GLsizei>(hit->bytes.size());
+                    const void* ptr = hit->bytes.data();
+                    while (::glGetError() != GL_NO_ERROR) {}
+                    pfnProgramBinary(program, fmt, ptr, sz);
+                    GLint linked = 0;
+                    ::glGetProgramiv(program, GL_LINK_STATUS, &linked);
+                    if (::glGetError() == GL_NO_ERROR && linked == GL_TRUE) {
+                        ++g_progCache.hitCount;
+                        loadedFromCache = true;
+                    } else {
+                        ++g_progCache.loadFailCount;
+                        while (::glGetError() != GL_NO_ERROR) {}
+                    }
+                }
+            }
+        }
+        mutexUnlock(&g_progCacheMutex);
+    }
+
+    if (!loadedFromCache) {
+        if (cacheSupported && hasKey && pfnProgramParameteri != nullptr) {
+            pfnProgramParameteri(program, kGlProgramBinaryRetrievableHint, GL_TRUE);
+        }
+        ::glLinkProgram(program);
+    }
+
     GLint linked = 0;
     ::glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (linked == 0) {
@@ -1081,10 +1634,107 @@ void guestViewTracedGlLinkProgram(GLuint program) {
                       static_cast<unsigned>(program), attachedStr,
                       static_cast<int>(linked), infoLog[0] ? infoLog : "none");
         reportGlFailure("gl-link-fail", program, 0, details);
+    } else if (!loadedFromCache && cacheSupported && hasKey &&
+               pfnGetProgramBinary != nullptr) {
+        GLint binLen = 0;
+        while (::glGetError() != GL_NO_ERROR) {}
+        ::glGetProgramiv(program, kGlProgramBinaryLength, &binLen);
+        if (::glGetError() == GL_NO_ERROR && binLen > 0 &&
+            static_cast<size_t>(binLen) <= kProgramCacheMaxSingleBytes) {
+            std::vector<uint8_t> buf(static_cast<size_t>(binLen));
+            GLsizei actualLen = 0;
+            GLenum binFormat = 0;
+            pfnGetProgramBinary(program, binLen, &actualLen, &binFormat, buf.data());
+            if (::glGetError() == GL_NO_ERROR && actualLen > 0 &&
+                actualLen <= binLen) {
+                mutexLock(&g_progCacheMutex);
+                ++g_progCache.missCount;
+                storeProgramCacheEntryLocked(cacheKey,
+                                             static_cast<uint32_t>(binFormat),
+                                             buf.data(),
+                                             static_cast<size_t>(actualLen));
+                mutexUnlock(&g_progCacheMutex);
+            } else {
+                while (::glGetError() != GL_NO_ERROR) {}
+            }
+        } else {
+            mutexLock(&g_progCacheMutex);
+            ++g_progCache.missCount;
+            mutexUnlock(&g_progCacheMutex);
+            while (::glGetError() != GL_NO_ERROR) {}
+        }
     }
     if (probeTrace) {
         checkpointPhase("view-gl-link-program-return", 45, program);
     }
+}
+
+void flushGuestProgramBinaryCache() {
+    mutexLock(&g_progCacheMutex);
+    if (!g_progCache.initialized) {
+        mutexUnlock(&g_progCacheMutex);
+        return;
+    }
+    bool savedNow = false;
+    if (g_progCache.supported && g_progCache.dirty && !g_progCache.entries.empty()) {
+        ::mkdir(kProgramCacheDir, 0777);
+        std::FILE* f = std::fopen(kProgramCacheTmpPath, "wb");
+        if (f != nullptr) {
+            std::setvbuf(f, nullptr, _IOFBF, 65536);
+            struct FileHeader {
+                uint32_t magic;
+                uint32_t version;
+                uint64_t driverHash;
+                uint32_t entryCount;
+                uint32_t reserved;
+            } hdr{kProgramCacheMagic, kProgramCacheVersion, g_progCache.driverHash,
+                  static_cast<uint32_t>(g_progCache.entries.size()), 0u};
+            bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
+            for (const auto& e : g_progCache.entries) {
+                if (!ok) break;
+                struct EntryHeader {
+                    uint64_t key;
+                    uint32_t format;
+                    uint32_t size;
+                } eh{e.key, e.format, static_cast<uint32_t>(e.bytes.size())};
+                ok = std::fwrite(&eh, sizeof(eh), 1, f) == 1 &&
+                     std::fwrite(e.bytes.data(), 1, e.bytes.size(), f) == e.bytes.size();
+            }
+            const int closeRc = std::fclose(f);
+            if (ok && closeRc == 0) {
+                std::remove(kProgramCachePath);
+                if (std::rename(kProgramCacheTmpPath, kProgramCachePath) == 0) {
+                    g_progCache.dirty = false;
+                    ++g_progCache.savedCount;
+                    savedNow = true;
+                } else {
+                    std::remove(kProgramCacheTmpPath);
+                }
+            } else {
+                std::remove(kProgramCacheTmpPath);
+            }
+        }
+    }
+    char detail[256];
+    std::snprintf(detail, sizeof(detail),
+                  "supported=%d formats=%d hits=%u misses=%u load_fail=%u loaded=%u "
+                  "captured=%u entries=%zu bytes=%zu saved=%u flushed=%d",
+                  g_progCache.supported ? 1 : 0,
+                  static_cast<int>(g_progCache.numFormats),
+                  g_progCache.hitCount,
+                  g_progCache.missCount,
+                  g_progCache.loadFailCount,
+                  g_progCache.loadedCount,
+                  g_progCache.capturedCount,
+                  g_progCache.entries.size(),
+                  g_progCache.totalBytes,
+                  g_progCache.savedCount,
+                  savedNow ? 1 : 0);
+    const uint32_t hits = g_progCache.hitCount;
+    const uint32_t misses = g_progCache.missCount;
+    mutexUnlock(&g_progCacheMutex);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "gl-prog-cache-stats", hits, misses, detail);
 }
 
 void guestViewTracedGlShaderBinary(GLsizei count, const GLuint* shaders,
@@ -1199,7 +1849,8 @@ void guestViewTracedGlDrawArrays(GLenum mode, GLint first, GLsizei count) {
         // fullscreen quad and means "background only"; a few thousand vertices
         // means real geometry is being submitted and the problem is downstream
         // (blend, depth, texture, or the vertex buffer it is reading).
-        if (g_glStats.drawArrays <= 6 || g_glStats.drawArrays % 4096 == 0) {
+        if (g_glStats.drawArrays <= 6 ||
+            (rr3::gfxPerCallLog() && g_glStats.drawArrays % 4096 == 0)) {
             GLint tex = -1;
             GLint prog = -1;
             ::glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
@@ -1293,22 +1944,20 @@ void guestViewTracedGlTexImage2D(GLenum target, GLint level, GLint internalforma
                                  static_cast<uint32_t>(width),
                                  static_cast<uint32_t>(height));
         // 512x0 is the broken guest upload (empty atlas slot). Replace with a
-        // valid 128x128 magenta/black image so the texture object is complete.
+        // valid 128x128 neutral dark-grey image so the texture object is complete
+        // without injecting bright magenta artifacts.
         if ((width <= 0 || height <= 0) && pixels == nullptr) {
-            ensureHostFallbackTexture();
             width = 128;
             height = 128;
-            // Reuse the already-uploaded fallback as the source of truth:
-            // upload a solid color derived from the same magenta pattern.
             static unsigned char fill[128 * 128 * 4];
-            for (int y = 0; y < 128; ++y) {
-                for (int x = 0; x < 128; ++x) {
-                    const bool dark = ((x / 16) + (y / 16)) % 2 == 0;
-                    unsigned char* p = &fill[(y * 128 + x) * 4];
-                    p[0] = dark ? 20 : 255;
-                    p[1] = dark ? 20 : 0;
-                    p[2] = dark ? 20 : 255;
-                    p[3] = 255;
+            static bool fillInit = false;
+            if (!fillInit) {
+                fillInit = true;
+                for (int i = 0; i < 128 * 128; ++i) {
+                    fill[i * 4 + 0] = 32;
+                    fill[i * 4 + 1] = 32;
+                    fill[i * 4 + 2] = 32;
+                    fill[i * 4 + 3] = 255;
                 }
             }
             pixels = fill;
@@ -1324,26 +1973,81 @@ void guestViewTracedGlTexImage2D(GLenum target, GLint level, GLint internalforma
                              static_cast<unsigned long long>(internalformat),
                              pixels != nullptr ? "pixels" : "null");
         }
+        // Detect guest mtTextureGL::createErrorTexture (level 0, 64x64 GL_RGBA /
+        // GL_UNSIGNED_SHORT_4_4_4_4 0x8033 magenta/black 8x8 checkerboard: pixels
+        // alternate 0xF0FF and 0x000F every 8 texels). Only latch g_guestErrorTextureId
+        // on the genuine checkerboard so ordinary 64x64 RGBA4444 textures never
+        // overwrite it.
+        if (level == 0 && width == 64 && height == 64 && type == 0x8033u &&
+            pixels != nullptr) {
+            const auto* p16 = static_cast<const uint16_t*>(pixels);
+            const bool isChecker =
+                ((p16[0] == 0xF0FFu && p16[8] == 0x000Fu) ||
+                 (p16[0] == 0x000Fu && p16[8] == 0xF0FFu));
+            if (isChecker && g_glStats.lastBoundTexture != 0) {
+                g_guestErrorTextureId.store(g_glStats.lastBoundTexture,
+                                            std::memory_order_relaxed);
+            }
+            static std::atomic<uint32_t> s_errorTexLogs{0};
+            const uint32_t idx =
+                s_errorTexLogs.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (idx <= 32u) {
+                ServedTextureRecord recent0{};
+                ServedTextureRecord recent1{};
+                const bool has0 = getRecentServedTexture(0, &recent0);
+                const bool has1 = getRecentServedTexture(1, &recent1);
+                char detail[384];
+                std::snprintf(
+                    detail, sizeof(detail),
+                    "tex=%u checker=%d p0=0x%04x p8=0x%04x target=0x%x level=%d fmt=0x%x type=0x%x caller=0x%llx "
+                    "recent0=\"%.100s\" recent1=\"%.100s\"",
+                    g_glStats.lastBoundTexture, isChecker ? 1 : 0,
+                    static_cast<unsigned>(p16[0]), static_cast<unsigned>(p16[8]),
+                    static_cast<unsigned>(target),
+                    static_cast<int>(level), static_cast<unsigned>(format),
+                    static_cast<unsigned>(type),
+                    static_cast<unsigned long long>(
+                        reinterpret_cast<uintptr_t>(__builtin_return_address(0))),
+                    has0 ? recent0.path : "-", has1 ? recent1.path : "-");
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "error-tex-upload", idx,
+                                    g_glStats.lastBoundTexture, detail);
+            }
+        }
     }
-    // Drain any prior error so it is not misattributed to this texture upload
-    while (::glGetError() != GL_NO_ERROR) {}
+    // Avoid calling glGetError() twice on every UI/glyph texture upload during
+    // menu transitions; verify initial boot uploads, explicit percall logging,
+    // or if any upload error has occurred.
+    const bool checkErr =
+        g_glStats.texImage2D <= 64u ||
+        (g_glStats.texUploadFails > 0u &&
+         !g_glFailureBudgetSpent.load(std::memory_order_relaxed)) ||
+        g_enabled || rr3::gfxPerCallLog();
+    if (checkErr) {
+        while (::glGetError() != GL_NO_ERROR) {}
+    }
 
     ::glTexImage2D(target, level, internalformat, width, height, border,
                    format, type, pixels);
 
-    const GLenum err = ::glGetError();
-    if (err != GL_NO_ERROR) {
-        ++g_glStats.texUploadFails;
-        g_glStats.lastTexUploadError = err;
-        char details[256];
-        std::snprintf(details, sizeof(details),
-                      "op=glTexImage2D target=0x%x level=%d internal=0x%x w=%d h=%d fmt=0x%x type=0x%x err=0x%x",
-                      static_cast<unsigned>(target), static_cast<int>(level),
-                      static_cast<unsigned>(internalformat),
-                      static_cast<int>(width), static_cast<int>(height),
-                      static_cast<unsigned>(format), static_cast<unsigned>(type),
-                      static_cast<unsigned>(err));
-        reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+    if (checkErr) {
+        const GLenum err = ::glGetError();
+        if (err != GL_NO_ERROR) {
+            ++g_glStats.texUploadFails;
+            g_glStats.lastTexUploadError = err;
+            ServedTextureRecord recent{};
+            const bool hasRecent = getRecentServedTexture(0, &recent);
+            char details[320];
+            std::snprintf(details, sizeof(details),
+                          "op=glTexImage2D target=0x%x level=%d internal=0x%x w=%d h=%d fmt=0x%x type=0x%x err=0x%x recent=\"%.110s\"",
+                          static_cast<unsigned>(target), static_cast<int>(level),
+                          static_cast<unsigned>(internalformat),
+                          static_cast<int>(width), static_cast<int>(height),
+                          static_cast<unsigned>(format), static_cast<unsigned>(type),
+                          static_cast<unsigned>(err),
+                          hasRecent ? recent.path : "-");
+            reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+        }
     }
 }
 
@@ -1370,18 +2074,27 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
         }
     }
 
-    while (::glGetError() != GL_NO_ERROR) {}
+    static unsigned s_ctexDiagLines = 0;
+    constexpr unsigned kMaxCtexDiagLines = 32;
+    const bool wantDiag = s_ctexDiagLines < kMaxCtexDiagLines;
+    // Check base-level (level == 0) compressed texture uploads once after upload
+    // while failure budget remains so zero 3D/car texture upload errors go unseen,
+    // without draining glGetError() twice on every mipmap level 1..10.
+    const bool drainBefore = wantDiag || g_enabled || rr3::gfxPerCallLog();
+    const bool checkErr =
+        drainBefore ||
+        (level == 0 && !g_glFailureBudgetSpent.load(std::memory_order_relaxed));
+
+    if (drainBefore) {
+        while (::glGetError() != GL_NO_ERROR) {}
+    }
 
     ::glCompressedTexImage2D(target, level, internalformat, width, height,
                              border, imageSize, data);
 
-    const GLenum err = ::glGetError();
+    const GLenum err = checkErr ? ::glGetError() : GL_NO_ERROR;
 
-    // Defect B diagnostic: link every compressed upload to recent served texture
-    // and report glGetError() even on success, with a hard budget of 32 lines.
-    static unsigned s_ctexDiagLines = 0;
-    constexpr unsigned kMaxCtexDiagLines = 32;
-    if (s_ctexDiagLines < kMaxCtexDiagLines) {
+    if (wantDiag) {
         ++s_ctexDiagLines;
         ServedTextureRecord recent{};
         const bool hasRecent = getRecentServedTexture(0, &recent);
@@ -1395,7 +2108,7 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
         char detail[320];
         std::snprintf(detail, sizeof(detail),
                       "call=%u level=%d w=%d h=%d size=%d internal=0x%x(%s) err=0x%x "
-                      "recent_file=\"%s\" recent_fourcc=%.4s recent_dim=%ux%u recent_mips=%u",
+                      "recent_file=\"%.120s\" recent_fourcc=%.4s recent_dim=%ux%u recent_mips=%u",
                       static_cast<unsigned>(g_glStats.compressedTexImage2D),
                       static_cast<int>(level),
                       static_cast<int>(width), static_cast<int>(height),
@@ -1419,14 +2132,17 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
     if (err != GL_NO_ERROR) {
         ++g_glStats.texUploadFails;
         g_glStats.lastTexUploadError = err;
-        char details[256];
+        ServedTextureRecord recent{};
+        const bool hasRecent = getRecentServedTexture(0, &recent);
+        char details[320];
         std::snprintf(details, sizeof(details),
-                      "op=glCompressedTexImage2D target=0x%x level=%d internal=0x%x w=%d h=%d size=%d err=0x%x",
+                      "op=glCompressedTexImage2D target=0x%x level=%d internal=0x%x w=%d h=%d size=%d err=0x%x recent=\"%.110s\"",
                       static_cast<unsigned>(target), static_cast<int>(level),
                       static_cast<unsigned>(internalformat),
                       static_cast<int>(width), static_cast<int>(height),
                       static_cast<int>(imageSize),
-                      static_cast<unsigned>(err));
+                      static_cast<unsigned>(err),
+                      hasRecent ? recent.path : "-");
         reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
     }
 }
@@ -1436,23 +2152,28 @@ void guestViewTracedGlTexSubImage2D(GLenum target, GLint level, GLint xoffset,
                                     GLenum format, GLenum type, const void* pixels) {
     noteGlCallWithoutContext("glTexSubImage2D",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    while (::glGetError() != GL_NO_ERROR) {}
+    const bool checkErr = g_enabled || rr3::gfxPerCallLog();
+    if (checkErr) {
+        while (::glGetError() != GL_NO_ERROR) {}
+    }
 
     ::glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 
-    const GLenum err = ::glGetError();
-    if (err != GL_NO_ERROR) {
-        ++g_glStats.texUploadFails;
-        g_glStats.lastTexUploadError = err;
-        char details[256];
-        std::snprintf(details, sizeof(details),
-                      "op=glTexSubImage2D target=0x%x level=%d xoff=%d yoff=%d w=%d h=%d fmt=0x%x type=0x%x err=0x%x",
-                      static_cast<unsigned>(target), static_cast<int>(level),
-                      static_cast<int>(xoffset), static_cast<int>(yoffset),
-                      static_cast<int>(width), static_cast<int>(height),
-                      static_cast<unsigned>(format), static_cast<unsigned>(type),
-                      static_cast<unsigned>(err));
-        reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+    if (checkErr) {
+        const GLenum err = ::glGetError();
+        if (err != GL_NO_ERROR) {
+            ++g_glStats.texUploadFails;
+            g_glStats.lastTexUploadError = err;
+            char details[256];
+            std::snprintf(details, sizeof(details),
+                          "op=glTexSubImage2D target=0x%x level=%d xoff=%d yoff=%d w=%d h=%d fmt=0x%x type=0x%x err=0x%x",
+                          static_cast<unsigned>(target), static_cast<int>(level),
+                          static_cast<int>(xoffset), static_cast<int>(yoffset),
+                          static_cast<int>(width), static_cast<int>(height),
+                          static_cast<unsigned>(format), static_cast<unsigned>(type),
+                          static_cast<unsigned>(err));
+            reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+        }
     }
 }
 
@@ -1461,23 +2182,28 @@ void guestViewTracedGlCopyTexSubImage2D(GLenum target, GLint level, GLint xoffse
                                         GLsizei width, GLsizei height) {
     noteGlCallWithoutContext("glCopyTexSubImage2D",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    while (::glGetError() != GL_NO_ERROR) {}
+    const bool checkErr = g_enabled || rr3::gfxPerCallLog();
+    if (checkErr) {
+        while (::glGetError() != GL_NO_ERROR) {}
+    }
 
     ::glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
 
-    const GLenum err = ::glGetError();
-    if (err != GL_NO_ERROR) {
-        ++g_glStats.texUploadFails;
-        g_glStats.lastTexUploadError = err;
-        char details[256];
-        std::snprintf(details, sizeof(details),
-                      "op=glCopyTexSubImage2D target=0x%x level=%d xoff=%d yoff=%d x=%d y=%d w=%d h=%d err=0x%x",
-                      static_cast<unsigned>(target), static_cast<int>(level),
-                      static_cast<int>(xoffset), static_cast<int>(yoffset),
-                      static_cast<int>(x), static_cast<int>(y),
-                      static_cast<int>(width), static_cast<int>(height),
-                      static_cast<unsigned>(err));
-        reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+    if (checkErr) {
+        const GLenum err = ::glGetError();
+        if (err != GL_NO_ERROR) {
+            ++g_glStats.texUploadFails;
+            g_glStats.lastTexUploadError = err;
+            char details[256];
+            std::snprintf(details, sizeof(details),
+                          "op=glCopyTexSubImage2D target=0x%x level=%d xoff=%d yoff=%d x=%d y=%d w=%d h=%d err=0x%x",
+                          static_cast<unsigned>(target), static_cast<int>(level),
+                          static_cast<int>(xoffset), static_cast<int>(yoffset),
+                          static_cast<int>(x), static_cast<int>(y),
+                          static_cast<int>(width), static_cast<int>(height),
+                          static_cast<unsigned>(err));
+            reportGlFailure("gl-tex-upload-fail", g_glStats.lastBoundTexture, err, details);
+        }
     }
 }
 
@@ -1561,10 +2287,9 @@ void guestViewTracedGlBindFramebuffer(GLenum target, GLuint framebuffer) {
             g_glStats.lastNonZeroFboWidth = w;
             g_glStats.lastNonZeroFboHeight = h;
         }
-        // The volume is bounded: a change record per bind per frame is
-        // thousands of lines a run, and the first two hundred cover the
-        // shape of the frame.  The CENSUS (fboBindChanges) covers the rest.
-        if (g_glStats.fboBindChanges <= 200) {
+        // Bounded diagnostic: glCheckFramebufferStatus forces a full GPU
+        // pipeline flush, so only probe the first 8 changes unless percall=1.
+        if (g_glStats.fboBindChanges <= 8 || rr3::gfxPerCallLog()) {
             GLenum status = GL_NONE;
             if (bindFrame != 0) {
                 status = ::glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -1747,6 +2472,16 @@ GLenum guestViewTracedGlCheckFramebufferStatus(GLenum target) {
         g_glStats.lastFboStatus = status;
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             ++g_glStats.fboIncomplete;
+            char details[192];
+            std::snprintf(details, sizeof(details),
+                          "target=0x%x fbo=%u status=0x%x size=%ux%u",
+                          static_cast<unsigned>(target),
+                          g_glStats.lastBoundFramebuffer,
+                          static_cast<unsigned>(status),
+                          g_glStats.lastNonZeroFboWidth,
+                          g_glStats.lastNonZeroFboHeight);
+            reportGlFailure("gl-fbo-incomplete", g_glStats.lastBoundFramebuffer,
+                            status, details);
         }
     }
     return status;
@@ -1773,16 +2508,29 @@ void guestViewTracedGlBindTexture(GLenum target, GLuint texture) {
         g_glStats.lastBoundTexture = texture;
         if (texture == 0) {
             ++g_glStats.bindTextureZero;
-            ensureHostFallbackTexture();
-            if (g_hostFallbackTex != 0) {
-                texture = g_hostFallbackTex;
-                ++g_hostTexInject;
-                g_glStats.hostTexInject = g_hostTexInject;
-                g_glStats.lastBoundTexture = texture;
-            }
+            // Preserve standard GLES semantics when the guest unbinds a texture
+            // unit (texture == 0). The old bringup hack substituted an opaque
+            // magenta/black checkerboard here, which painted over opponent car
+            // bodywork during composite livery / unused decal slot binds.
         }
         else if (g_glStats.bindTexture <= 8) {
             guestViewWideLog("bind-tex", texture, target);
+        }
+        const GLuint errTex =
+            g_guestErrorTextureId.load(std::memory_order_relaxed);
+        if (errTex != 0 && texture == errTex) {
+            const uint32_t n =
+                g_guestErrorTexBinds.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (n <= 16u || n == 64u || n == 256u || n == 1024u) {
+                char detail[192];
+                std::snprintf(detail, sizeof(detail),
+                              "tex=%u binds=%u target=0x%x fbo=%u draws=%u/%u",
+                              texture, n, static_cast<unsigned>(target),
+                              g_glStats.lastBoundFramebuffer,
+                              g_glStats.drawArrays, g_glStats.drawElements);
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "error-tex-bind", n, texture, detail);
+            }
         }
     }
     ::glBindTexture(target, texture);
@@ -1796,10 +2544,12 @@ void guestViewTracedGlGenTextures(GLsizei n, GLuint* textures) {
         g_glStats.genTextures += static_cast<uint32_t>(n > 0 ? n : 0);
         if (n > 0 && textures != nullptr) {
             g_glStats.lastGenTexture = textures[0];
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "gen-textures",
-                                static_cast<unsigned long long>(g_glStats.genTextures),
-                                textures[0]);
+            if (g_glStats.genTextures <= 8 || rr3::gfxPerCallLog()) {
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "gen-textures",
+                                    static_cast<unsigned long long>(g_glStats.genTextures),
+                                    textures[0]);
+            }
         }
     }
 }
@@ -1952,6 +2702,41 @@ void guestViewNoteAndroidLog(const char* text) {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "guest-log", 76, hash, text);
         return;
+    }
+    // Always capture a bounded stream of guest texture/shader/streaming error
+    // lines even when percall=0 so texture fallback causes stay diagnosable.
+    {
+        const bool texErr =
+            std::strstr(text, "Failed to load") != nullptr ||
+            std::strstr(text, "Decompression error") != nullptr ||
+            std::strstr(text, "FileStreaming") != nullptr ||
+            std::strstr(text, "Not enough data") != nullptr ||
+            std::strstr(text, "Compressed format") != nullptr ||
+            std::strstr(text, "CarLivery") != nullptr ||
+            std::strstr(text, "mtTextureManager") != nullptr ||
+            std::strstr(text, "mtTextureBin") != nullptr ||
+            std::strstr(text, "mtResourceCache") != nullptr ||
+            std::strstr(text, "unable to load file") != nullptr ||
+            std::strstr(text, "Mipmapped texture") != nullptr ||
+            std::strstr(text, "Failed memory-mapping") != nullptr ||
+            std::strstr(text, "Failed creating") != nullptr ||
+            std::strstr(text, "Failed opening") != nullptr ||
+            std::strstr(text, "No livery data") != nullptr ||
+            std::strstr(text, "Unable to find livery") != nullptr ||
+            std::strstr(text, "compile error") != nullptr ||
+            std::strstr(text, "link error") != nullptr;
+        if (texErr) {
+            static std::atomic<uint32_t> s_texErrCount{0};
+            const uint32_t idx =
+                s_texErrCount.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (idx <= 64u) {
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "guest-tex-err", idx, 0, text);
+            }
+            if (!rr3::gfxPerCallLog()) {
+                return;
+            }
+        }
     }
     if (!rr3::gfxPerCallLog()) {
         return;

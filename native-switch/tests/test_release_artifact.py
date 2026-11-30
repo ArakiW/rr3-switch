@@ -32,6 +32,18 @@ def main() -> None:
     assert b"Switching the default NWindow" not in nro
 
     assert len(nacp) == 0x4000
+    assert nacp[0x3035] == 0, f"expected NACP VideoCapture (0x3035) == 0, got {nacp[0x3035]}"
+    assert "<VideoCapture>Disable</VideoCapture>" in nmeta, (
+        "rr3.nmeta must explicitly set <VideoCapture>Disable</VideoCapture> "
+        "so AuthoringTool does not emit control.nacp[0x3035]=2 (which crashes am with 2128-0007)"
+    )
+    cfw_npdm_json = (root / "rr3-cfw-npdm.json").read_text(encoding="utf-8")
+    assert '"0x4b"' in cfw_npdm_json and '"0x4c"' in cfw_npdm_json, (
+        "rr3-cfw-npdm.json must permit svcCreateCodeMemory (0x4b) and svcControlCodeMemory (0x4c)"
+    )
+    assert '"0x200000"' in cfw_npdm_json, (
+        "rr3-cfw-npdm.json must permit SdCard FAH access (0x200000)"
+    )
     assert b"RR3 Native Rehost\0" in nacp
     assert b"Native Port Lab\0" in nacp
     assert version + b"\0" in nacp

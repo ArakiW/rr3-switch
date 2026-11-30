@@ -162,7 +162,7 @@ static void testCanonical() {
 static void testDefaults() {
     gp::Mapping mapping;
     gp::mappingSetDefaults(&mapping);
-    check(mapping.autopilot == gp::kAutopilotAuto, "the default is autopilot");
+    check(mapping.autopilot == gp::kAutopilotManual, "the built-in default is manual");
     check(mapping.deadzone > 0.0f && mapping.deadzone < 1.0f, "the default deadzone");
 
     gp::NpadState n;
@@ -221,8 +221,8 @@ static void testParser() {
 
     check(gp::parseMappingText("# only a comment\n", &mapping, &errorLine),
           "a file with only a comment parses");
-    check(mapping.autopilot == gp::kAutopilotAuto,
-          "a file with no settings keeps the default autopilot");
+    check(mapping.autopilot == gp::kAutopilotManual,
+          "a partial mapping keeps manual control unless it opts into autopilot");
 
     check(gp::parseMappingText("autopilot = 0\n", &mapping, &errorLine),
           "autopilot = 0 parses");
@@ -850,6 +850,40 @@ static void testNpadStateDecision() {
           "Aggregated slots with all disconnected returns npad-none");
 }
 
+static void testControllerTakeoverAndRelease() {
+    gp::Mapping mapping;
+    gp::mappingSetDefaults(&mapping);
+    gp::State pad{};
+    check(!gp::hasControllerInput(pad, mapping), "a centered controller stays idle");
+
+    pad.sticks[0] = -0.08f;
+    pad.sticks[2] = 0.01f;
+    check(!gp::hasControllerInput(pad, mapping), "stick drift does not take over");
+    pad.sticks[0] = -mapping.deadzone;
+    check(gp::hasControllerInput(pad, mapping), "a stick at the deadzone boundary takes over");
+
+    pad.sticks[0] = 0.08f;
+    pad.buttons = 1u << gp::kInA;
+    check(gp::hasControllerInput(pad, mapping), "a held button takes over");
+    pad.buttons = 0;
+    pad.triggers[1] = 0.05f;
+    check(gp::hasControllerInput(pad, mapping), "a partly pressed trigger takes over");
+    pad.triggers[1] = 0.0f;
+    check(!gp::hasControllerInput(pad, mapping), "releasing the last control ends takeover");
+
+    int errorLine = 0;
+    check(gp::parseMappingText("LSTICK_X = BTN_A thresh=0.05\n", &mapping, &errorLine),
+          "a low threshold stick-to-button remap parses");
+    check(gp::hasControllerInput(pad, mapping),
+          "stick movement that reaches a remapped button takes over");
+
+    check(!gp::axisUpdateNeeded(0.017f, 0.020f), "axis jitter still stays filtered");
+    check(gp::axisUpdateNeeded(0.005f, 0.020f), "a gradual release can send a small value");
+    check(gp::axisUpdateNeeded(0.0f, 0.005f), "a released trigger clears the last small value");
+    check(gp::axisUpdateNeeded(0.0f, -0.005f), "a released stick clears the last negative value");
+    check(!gp::axisUpdateNeeded(0.0f, 0.0f), "neutral is sent only on the transition");
+}
+
 int main(int argc, char** argv) {
     testNames();
     testCanonical();
@@ -860,6 +894,7 @@ int main(int argc, char** argv) {
     testXbox();
     testRawHid();
     testNpadStateDecision();
+    testControllerTakeoverAndRelease();
     testCardFile(argc > 1 ? argv[1] : nullptr);
 
     if (g_failures == 0) {

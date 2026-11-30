@@ -57,6 +57,7 @@
  * ideographic would break a word that must stay whole.
  */
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -265,6 +266,16 @@ struct Line {
     float width;    // the advance width of the line, trailing spaces excluded
 };
 
+// Keep the port's upper guard; zero is a constrained paragraph, not plain init().
+constexpr float kMaxWrapWidth = 4096.f;
+struct WrapSpec { float width; bool wrap; };
+inline WrapSpec wrapSpec(bool paragraph, float width) {
+    if (!paragraph) return {0.f, false};
+    if (!(width < kMaxWrapWidth)) return {width, false};
+    // GlyphVector.java clamps negatives and passes integer pixels to StaticLayout.
+    return {floorf(fmaxf(0.f, width)), true};
+}
+
 // THE BREAKER.
 //
 // `items` is the measured text: one item per codepoint, in order. `wrap` is
@@ -298,7 +309,7 @@ inline size_t breakLines(const Item* items, size_t itemCount, float wrapWidth,
     }
 
     // The whole text on one line: no width limit, or nothing to break.
-    if (!wrap || wrapWidth <= 0.f) {
+    if (!wrap) {
         size_t last = itemCount;
         while (last > 0 && items[last - 1].isSpace) {
             --last;
@@ -335,6 +346,9 @@ inline size_t breakLines(const Item* items, size_t itemCount, float wrapWidth,
             // A hard break ends the line where it is.
             if (items[i].codepoint == '\n' || items[i].codepoint == '\r') {
                 emit(contentEnd, lineWidth);
+                // A CRLF is one hard break.
+                if (items[i].codepoint == '\r' && i + 1 < itemCount &&
+                    items[i + 1].codepoint == '\n') ++i;
                 lineFirst = i + 1;
                 contentEnd = i + 1;
                 lineWidth = 0.f;
@@ -376,18 +390,17 @@ inline size_t breakLines(const Item* items, size_t itemCount, float wrapWidth,
             // the paragraph. The break never lands in front of a closing
             // punctuation mark: that mark belongs to the character before it.
             float chunk = 0.f;
-            size_t chunkStart = unitStart;
+            lineFirst = unitStart;
             for (size_t k = unitStart; k < unitEnd; ++k) {
                 if (chunk > 0.f && chunk + items[k].advance > wrapWidth &&
-                    !isClosingPunctuation(items[k].codepoint)) {
+                    items[k].advance != 0.f &&
+                    (wrapWidth == 0.f || !isClosingPunctuation(items[k].codepoint))) {
                     emit(k, chunk);
-                    lineFirst = chunkStart;
-                    chunkStart = k;
+                    lineFirst = k;
                     chunk = 0.f;
                 }
                 chunk += items[k].advance;
             }
-            lineFirst = chunkStart;
             contentEnd = unitEnd;
             lineWidth = chunk;
             pendingSpace = 0.f;
@@ -401,10 +414,8 @@ inline size_t breakLines(const Item* items, size_t itemCount, float wrapWidth,
         i = unitEnd;
     }
 
-    if (contentEnd > lineFirst || lineCount == 0) {
-        // The last line.
-        emit(contentEnd, lineWidth);
-    }
+    // StaticLayout includes the final (possibly empty) line after a hard break.
+    emit(contentEnd, lineWidth);
     return lineCount;
 }
 

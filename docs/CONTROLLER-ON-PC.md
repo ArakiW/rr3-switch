@@ -17,13 +17,11 @@ Controller**, and the port's existing Npad path does the rest.
    `XINPUT-SLOT-SCAN  slot0 CONNECTED` -- Windows sees the Xbox Elite
    Controller through XInput, so it is plugged in, powered and paired.
 
-2. **Eden gives the guest nothing but a keyboard.** Eden's global config is
-   `E:\Eden-rr3\user\config\qt-config.ini`. Every binding in its `[Controls]`
-   section is a keyboard binding:
-   `player_0_button_a="engine:keyboard,code:67"`, `player_0_button_b=...`, and
-   so on for `player_0` .. `player_9`, plus `player_0_lstick`,
-   `player_0_rstick` and `debug_pad_*`. **No host gamepad is bound to any
-   player.** The same file also carries `enable_all_controllers=false`.
+2. **Player 1 has saved SDL bindings.** The earlier keyboard-only result was
+   a historical snapshot. On 2026-11-18 the global `qt-config.ini` showed
+   `player_0_connected=true`; both sticks, triggers, D-pad and buttons used
+   SDL port 0. The GUID alone does not identify which physical controller
+   sent an event. Check per-game overrides and actual input before rebinding.
 
 3. **The guest cannot see the host's HID stack either.** The port's own
    device inventory (`logRawHidInventory()` in `native-switch/source/raw_hid.cpp`)
@@ -32,7 +30,7 @@ Controller**, and the port's existing Npad path does the rest.
    the previous round is therefore a **real-Switch** feature (a non-Npad pad
    plugged into the dock/USB), and it cannot help on the PC.
 
-## What to do in Eden
+## If bindings are absent or point to the wrong device
 
 1. Open Eden.
 2. `Settings` -> `Controllers` -> `Configure Current Game` (the binary carries
@@ -44,7 +42,7 @@ Controller**, and the port's existing Npad path does the rest.
 
 The port does not need any change for this: `rr3-gamepad.txt` is the single
 place that says which guest control means which key, and the Npad read path is
-already proven by the port's own autopilot, which drives the car through it.
+used for physical input. An autopilot run is not evidence of physical input.
 
 ## How we will know it worked
 
@@ -53,7 +51,7 @@ nothing" stop looking the same:
 
 - `npad-none`  -- no Npad slot is connected at all: Eden forwarded nothing.
 - `npad-idle`  -- a slot is connected but the guest's input never changes:
-  Eden is emulating a Pro Controller but no pad is bound to it.
+  this may simply mean nobody moved it during the observation.
 - `npad-active` -- the guest's input changes: the pad is reaching the guest.
 
 The heartbeat is emitted every 5 seconds and on every change of the connected

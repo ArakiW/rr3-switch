@@ -31,6 +31,10 @@ unsigned long long guestGuiTwosquareOpens();
 // policy.  See docs/OPEN-ISSUES.md section 9.47.
 unsigned long long guestStartLightsOpens();
 unsigned long long guestRaceScreenOpens();
+bool guestDriverAssistsPopupActive();
+void clearGuestDriverAssistsPopup();
+bool guestTrackLoadingActive();
+void clearGuestTrackLoading();
 
 constexpr size_t kExternalDataVolumeCount = 7;
 
@@ -64,6 +68,7 @@ int guestOpen2(const char* path, int flags);
 int guestAccess(const char* path, int mode);
 int guestStat(const char* path, struct stat* output);
 int guestLstat(const char* path, struct stat* output);
+int guestFstat(int fd, void* guestOutput);
 // Verifies that the bionic stat layout writes st_size at +0x30, the offset the
 // guest loads its mmap length from (ELF 0x12a4a24). Depends on nothing but the
 // converter, so it needs no volume and no guest run.

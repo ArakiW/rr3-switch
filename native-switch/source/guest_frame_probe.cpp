@@ -32,6 +32,7 @@
 
 #include "rr3/guest_frame_probe.hpp"
 
+#include "rr3/gfx_backend.hpp"
 #include "rr3/recovery_guard.hpp"
 
 #include <cstdio>
@@ -153,38 +154,25 @@ bool accept(uintptr_t fp, uintptr_t sp) {
 
 void guestFrameObserve(uintptr_t guestFp, uintptr_t guestLr, uintptr_t arg0,
                        const char* symbol) {
+    // Capture self-test immediately before any gating or fast-path return.
+    if (t_selfTest) {
+        bump(g_seen);
+        g_selfTestCapturedFp = guestFp;
+        return;
+    }
+    // Fast path during normal gameplay: after the initial liveness lines prove
+    // the stub is wired, skip cross-core atomic RMWs and per-memcpy ELF range
+    // scans unless percall diagnostics are explicitly enabled.
+    if (!gfxPerCallLog() && read(g_seen) > kGuestFrameLivenessLines) {
+        return;
+    }
     bump(g_seen);
 
-    // LIVENESS + CUMULATIVE COUNTERS, before anything else can return.
-    //
-    // Without this, "the shim is never called" and "the shim is called four
-    // hundred times and no caller is in range" produce byte-identical logs:
-    // silence. A 240-second run came and went with zero `guest-frame` lines and
-    // no way to say why.
-    //
-    // So the first few calls always report, and after that the line reappears at
-    // exponentially spaced call counts carrying the running seen/inrange/rejected
-    // totals. That is what separates the three cases that used to look alike:
-    //   seen grows, inrange stays 0  -> the guest never calls this import from
-    //                                  the function under study (a static-site
-    //                                  problem, not a probe problem)
-    //   inrange grows, rejected grows-> the capture works but the address gates
-    //                                  are refusing it
-    //   inrange grows, both 0        -> an observation should exist; if none does,
-    //                                  the log-card path is broken
     const uint32_t seenNow = read(g_seen);
     const bool milestone = seenNow <= kGuestFrameLivenessLines
         || seenNow == 64u || seenNow == 512u || seenNow == 4096u
         || seenNow == 32768u || seenNow == 262144u;
     if (milestone) {
-        // Fold FIRST, then report in_range against the ELF-space offset. The
-        // old line printed `in_range` computed from the raw runtime address,
-        // which is the field that read 0 forever and told us nothing; both the
-        // raw address and the folded one are printed so the two coordinate
-        // systems are visible side by side in one line and cannot be confused
-        // again. `fold` says whether the translation happened at all, which is
-        // what separates "the guest never calls this import from there" from
-        // "we could not place the address in any loaded image".
         uint64_t elfOff = 0;
         const bool folded = censusGuestElfOffset(guestLr, &elfOff);
         const bool inRange =
@@ -201,26 +189,6 @@ void guestFrameObserve(uintptr_t guestFp, uintptr_t guestLr, uintptr_t arg0,
             (unsigned long long)kGuestFrameFnHi,
             symbol != nullptr ? symbol : "?");
         (void)appendGuestBootLine(kLogPath, "guest-frame-liveness", 0, 0, live);
-    }
-
-    // The self-test capture comes FIRST, before the range filter.
-    //
-    // It used to sit after it, which made the self-test unable to pass by
-    // construction: the self-test caller is a host function, so its return
-    // address is a host address, so it could never pass the range test and the
-    // assignment was unreachable. The first on-target run duly reported
-    // `captured_fp=0 verdict=SELFTEST_FAIL` -- a reading about the TEST's
-    // control flow, not about the stub. The liveness lines from that same run
-    // carry real guest x29 values, and those are the evidence the stub works.
-    //
-    // This order is now load-bearing for a second reason: the range test
-    // depends on the startup plan, which is not captured yet at boot. Capturing
-    // first keeps the self-test independent of the plan entirely, so the stub
-    // control still works on a cold boot even though the translation control
-    // below honestly reports "plan unavailable" there.
-    if (t_selfTest) {
-        g_selfTestCapturedFp = guestFp;
-        return;
     }
 
     // The filter, and the only thing that makes this cheap. One range compare

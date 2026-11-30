@@ -144,6 +144,9 @@ bool uiControlFind(const char* name, int* x, int* y, int* w, int* h);
 // card-side files mean the same thing by "frame".
 bool uiControlNextRequest(UiControl* out);
 
+// True if rr3-ui.txt has any unserved control request.
+bool uiControlHasPendingRequests();
+
 // Marks a request as done, after the port has pressed it.
 void uiControlServeRequest(const char* name);
 

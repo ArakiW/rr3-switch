@@ -21,6 +21,7 @@
 // `objdump -T`.
 
 #include <cstdint>
+#include "rr3/fmod_pcm_wave.hpp"
 
 // ---------------------------------------------------------------------------
 // FMOD Ex public types. Spelling and nesting are load-bearing: they are what
@@ -315,6 +316,8 @@ struct FMOD_DSP_DESCRIPTION {
 // signature (_ZN4FMOD7Channel11setCallbackEPF11FMOD_RESULTP12FMOD_CHANNEL25
 // FMOD_CHANNEL_CALLBACKTYPEPvS5_E), so it must exist at global scope. It is
 // declared before namespace FMOD because FMOD::Channel::setCallback names it.
+struct Rr3Mp3Stream;
+
 namespace FMOD {
 class Channel;
 } // namespace FMOD
@@ -385,6 +388,8 @@ class ChannelGroup {
 public:
 
     System* owner = nullptr;
+    ChannelGroup* parent = nullptr;
+    char name[32]{};
     float volume = 1.0F;
     unsigned int dspCount = 0;
     DspNode dspSentinel{};
@@ -394,6 +399,8 @@ public:
     // nodes come from, so a walk always terminates on the sentinel.
     DspNode childNodes[8]{};
     unsigned int childCount = 0;
+    unsigned traceVolumeEdges = 0; // one immutable record per direction per group
+    uintptr_t traceZeroCaller = 0;
 };
 
 class Sound {
@@ -401,7 +408,7 @@ public:
 
     void* userData = nullptr;
     // Deterministic by decision: a Sound is READY from the moment it is
-    // created. We never decode audio, so holding LOADING forever would be the
+    // created. Unsupported inputs remain silent; holding LOADING would be the
     // same stall in a new place -- and the guest polls this in a loop
     // (rr3+0xc05684) before it will release the sound from its event system.
     FMOD_OPENSTATE openState = FMOD_OPENSTATE_READY;
@@ -417,6 +424,12 @@ public:
     unsigned int format = 0;
     unsigned int decodeBufferLength = 0;
     void* pcmReadCallback = nullptr;
+    System* owner = nullptr;
+    uint32_t mode{}, sourceFrames{}, readPins{}, retirePins{};
+    uintptr_t readOwner{};
+    bool mp3{};
+    rr3::wave::Clip clip{}; // owned until Sound::release
+    Rr3Mp3Stream* mp3Stream = nullptr; // owned until Sound::release (streaming MP3)
     char name[64] = {0};
 };
 
@@ -428,9 +441,16 @@ public:
 
     // Shim state.
     Sound* sound = nullptr;
+    uint64_t serial{}, phase{}; // source position in units of 1/48000 frame
+    uint32_t cacheAt{}, cacheCount{};
+    int requestedIndex{};
+    uint32_t traceEvents{}, tracePre{}, tracePost{}, traceReadBytes{};
+    uint64_t traceRendered{};
+    alignas(16) int16_t cache[256*2]{}; // OPENUSER PCM16 only
     ChannelGroup* group = nullptr;
     void* userData = nullptr;
     Callback callback = nullptr;
+    bool delivering = false;
     bool callbackSet = false;
     bool active = false;
     bool paused = false;
@@ -447,6 +467,7 @@ public:
     float minDistance = 1.0F;
     float maxDistance = 20.0F;
     int loopCount = 0;
+    uint32_t loopFirst{}, loopLast{}; // source PCM frames, inclusive FMOD endpoints
     unsigned int mode = 0;
     FMOD_VECTOR position{0.0F, 0.0F, 0.0F};
     FMOD_VECTOR velocity{0.0F, 0.0F, 0.0F};
@@ -560,6 +581,8 @@ namespace rr3 {
 // Honest telemetry. Nothing here claims audible output: there is no Horizon
 // Android audio device, and `audible` is always 0 like fmod_audio_stub.
 struct FmodShimStats {
+    uint64_t pcmReadCalls{}, wavLoads{}, mp3Loads{}, mixedFrames{}, mixNonzeroFrames{}, mixAcceptedBytes{}, clockDroppedFrames{};
+    uint32_t sourceUnsupported{}, pcmReadErrors{}, framePumps{};
     uint32_t systemCreates{};
     uint32_t systemInits{};
     uint32_t systemUpdates{};
@@ -593,6 +616,9 @@ struct FmodShimStats {
 };
 
 FmodShimStats fmodShimStats();
+// Sole PCM producer: call on the render thread with guest TLS installed.
+// System::update never calls the PCM producer.
+void fmodShimPumpFrame();
 
 // Self-test bits (run once, lazily, from the first System::init):
 //   0  System::init returns FMOD_OK

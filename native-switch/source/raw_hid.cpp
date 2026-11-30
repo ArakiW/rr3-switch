@@ -591,9 +591,18 @@ bool pollRawHidInput(rr3::gamepad::NpadState* outState, RawHidDevice* outActiveD
     static size_t s_count = 0;
     static uint64_t s_polls = 0;
     const uint64_t poll = ++s_polls;
+#if defined(__SWITCH__)
+    // USB raw HID reads are not submitted on Horizon OS (all Switch gamepads
+    // report through Npad), so scan once instead of issuing usbHs IPC every
+    // 15 frames.
+    if (poll == 1u) {
+        s_count = enumerateRawHidDevices(s_devices, kMaxTrackedDevices);
+    }
+#else
     if (poll == 1u || (poll % kRawHidRescanFrames) == 0u) {
         s_count = enumerateRawHidDevices(s_devices, kMaxTrackedDevices);
     }
+#endif
     // NOT const: the layout of a device whose report has just been seen is
     // learned here and remembered, so the cache is written to.
     RawHidDevice* devices = s_devices;

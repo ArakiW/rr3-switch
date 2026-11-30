@@ -1,4 +1,5 @@
 #include "rr3/jni_bridge.hpp"
+#include "rr3/bionic_misc_shims.hpp"
 #include "rr3/guest_filesystem.hpp"
 #include "rr3/fmod_shim.hpp"
 #include "rr3/fmod_audio_stub.hpp"
@@ -14,12 +15,16 @@
 #include <cstring>
 
 #include "rr3/elf_preflight.hpp"
+#include "rr3/boot_splash.hpp"
+#include "rr3/guest_currency.hpp"
+#include "rr3/switch_platform.hpp"
 #include "rr3/guest_res_probe.hpp"
 #include "rr3/rr3_deinfo_probe.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/guest_input.hpp"
 #include "rr3/guest_view_trace.hpp"
 #include "rr3/pthread_bridge.hpp"
+#include "rr3/diagnostic_census.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/tls_probe.hpp"
 
@@ -110,6 +115,15 @@ const char* gfxRenderThreadName();
 bool gfxRenderThreadIsWorker();
 
 namespace {
+
+void noteBootTiming(const char* stage, unsigned long long frame = 0) {
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "stage=%s tick=%llu hz=%llu frame=%llu",
+                  stage, static_cast<unsigned long long>(armGetSystemTick()),
+                  static_cast<unsigned long long>(armGetSystemTickFreq()), frame);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "boot-timing", frame, 0, detail);
+}
 
 // Minimal cloudcell vtable stubs. Known call sites:
 //   vtable+48   main-render path (void, must preserve this/x0)
@@ -1865,8 +1879,6 @@ void startGuestPcSampler() {
     if (g_samplerStarted) {
         return;
     }
-    g_samplerStarted = true;
-
     // "Inside guest code" needs a definition, and the startup plan is the only
     // in-process source of the images' runtime [base, base+bytes). The rebase:
     // lines in the same log give newBias per image; the sampler-start line
@@ -1937,7 +1949,13 @@ void startGuestPcSampler() {
                             326, 0, line);
         return;
     }
-    threadStart(&g_samplerThread);
+    const Result started = threadStart(&g_samplerThread);
+    if (R_FAILED(started)) {
+        g_samplerRunning.store(false, std::memory_order_relaxed);
+        threadClose(&g_samplerThread);
+        return;
+    }
+    g_samplerStarted = true;
 }
 
 void stopGuestPcSampler() {
@@ -2445,10 +2463,46 @@ void* frameLoopDriver(void* opaque);
 
 } // namespace
 
+void configureBootWindowSurface(NWindow* window, bool logDimensions) {
+    rr3::initSwitchPlatform();
+    int reqW = 1280;
+    int reqH = 720;
+    rr3::resolveSwitchStartupSurfaceSize(&reqW, &reqH);
+    int actualW = reqW;
+    int actualH = reqH;
+    Result dimRc = 0;
+    if (window != nullptr && !gfxNullActive()) {
+        dimRc = nwindowSetDimensions(window, static_cast<u32>(reqW),
+                                     static_cast<u32>(reqH));
+        u32 nwW = 0;
+        u32 nwH = 0;
+        if (R_SUCCEEDED(nwindowGetDimensions(window, &nwW, &nwH)) &&
+            nwW >= 640 && nwH >= 360) {
+            actualW = static_cast<int>(nwW);
+            actualH = static_cast<int>(nwH);
+        } else if (R_FAILED(dimRc)) {
+            actualW = 1280;
+            actualH = 720;
+        }
+    }
+    gfxSetRealSurfaceSize(actualW, actualH);
+    if (logDimensions) {
+        char diag[160];
+        std::snprintf(diag, sizeof(diag),
+                      "req=%dx%d actual=%dx%d docked=%d rc=0x%x",
+                      reqW, reqH, actualW, actualH,
+                      rr3::switchPlatformIsDocked() ? 1 : 0,
+                      static_cast<unsigned>(dimRc));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "view-nwindow-size", 252, 0, diag);
+    }
+}
+
 GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
     GuestViewProbe probe{};
     probe.attempted = true;
     probe.surfaceMode = 1; // default NWindow surface
+    noteBootTiming("view-enter");
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-probe-enter", 240, 0);
     if (window == nullptr) {
         probe.failureCode = 5;
@@ -2540,100 +2594,124 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "view-egl-probe-end", 249, 0);
 
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-get-display", 249, 0);
-    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    // TRIED AND REFUTED 2026-10-11, archive 20261011-1*mesa1, tag mesa1:
-    // building the display from the enumerated device instead --
-    //     eglQueryDevicesEXT -> eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, dev)
-    // -- works exactly as far as it can be observed working and changes
-    // nothing afterwards:
-    //     device-platform: max=1 found=1 first=0x80c41b10
-    //     dev[0]=0x80c41b10 display=0x2103eb1ac0     <- valid, non-null
-    //     view-egl-get-display-ret
-    //     view-egl-init-begin                        <- and then nothing, 412 s
-    // Identical to the default-platform path. So the display handle is NOT the
-    // bug: eglInitialize blocks on ANY display in this process. That kills the
-    // "wrong platform enum" hypothesis outright, and leaves the real question
-    // open -- something about this process's GPU frontend state before
-    // runGuestViewProbe ever asks for a display.
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-get-display-ret", 249, 0);
-
-    if (display == EGL_NO_DISPLAY) {
-        probe.failureCode = 5;
-        logEglFailure("getDisplay", display, probe);
-        return probe;
-    }
-    probe.displayCreated = true;
-
-    EGLint major = 0;
-    EGLint minor = 0;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-init-begin", 249, 0);
-    if (eglInitialize(display, &major, &minor) != EGL_TRUE) {
-        probe.failureCode = 5;
-        logEglFailure("initialize", display, probe);
-        eglTerminate(display);
-        return probe;
-    }
-    probe.initialized = true;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-init-ok", 250, 0);
-
-    constexpr EGLint configAttributes[] = {
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 24,
-        EGL_STENCIL_SIZE, 8,
-        EGL_NONE,
-    };
+    rr3::initSwitchPlatform();
+    EGLDisplay display = EGL_NO_DISPLAY;
     EGLConfig config{};
-    EGLint configCount = 0;
-    if (eglChooseConfig(display, configAttributes, &config, 1, &configCount) != EGL_TRUE ||
-        configCount == 0) {
-        probe.failureCode = 5;
-        recordEglFailure(probe);
-        eglTerminate(display);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-config-fail", 251, 0);
-        return probe;
-    }
-    probe.configChosen = true;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-config-ok", 252, 0);
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    const bool adoptedEarlyEgl = rr3::adoptEarlyBootSplashEgl(
+        window, &display, &config, &surface, &context);
+    if (adoptedEarlyEgl) {
+        probe.displayCreated = true;
+        probe.initialized = true;
+        probe.configChosen = true;
+        probe.surfaceCreated = true;
+        probe.contextCreated = true;
+        probe.madeCurrent = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "view-egl-adopted-early", 257, 0);
+    } else {
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-get-display", 249, 0);
+        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        // TRIED AND REFUTED 2026-10-11, archive 20261011-1*mesa1, tag mesa1:
+        // building the display from the enumerated device instead --
+        //     eglQueryDevicesEXT -> eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, dev)
+        // -- works exactly as far as it can be observed working and changes
+        // nothing afterwards:
+        //     device-platform: max=1 found=1 first=0x80c41b10
+        //     dev[0]=0x80c41b10 display=0x2103eb1ac0     <- valid, non-null
+        //     view-egl-get-display-ret
+        //     view-egl-init-begin                        <- and then nothing, 412 s
+        // Identical to the default-platform path. So the display handle is NOT the
+        // bug: eglInitialize blocks on ANY display in this process. That kills the
+        // "wrong platform enum" hypothesis outright, and leaves the real question
+        // open -- something about this process's GPU frontend state before
+        // runGuestViewProbe ever asks for a display.
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-get-display-ret", 249, 0);
 
-    EGLSurface surface = eglCreateWindowSurface(display, config, window, nullptr);
-    if (surface == EGL_NO_SURFACE) {
-        probe.failureCode = 5;
-        recordEglFailure(probe);
-        eglTerminate(display);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-surface-fail", 253, 0);
-        return probe;
-    }
-    probe.surfaceCreated = true;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-surface-ok", 254, 0);
+        if (display == EGL_NO_DISPLAY) {
+            probe.failureCode = 5;
+            logEglFailure("getDisplay", display, probe);
+            return probe;
+        }
+        probe.displayCreated = true;
 
-    constexpr EGLint contextAttributes[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 2,
-        EGL_NONE,
-    };
-    EGLContext context = eglCreateContext(
-        display, config, EGL_NO_CONTEXT, contextAttributes);
-    if (context == EGL_NO_CONTEXT) {
-        probe.failureCode = 5;
-        logEglFailure("createContext", display, probe);
-        releaseEgl(display, surface, EGL_NO_CONTEXT);
-        return probe;
-    }
-    probe.contextCreated = true;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-context-ok", 255, 0);
+        EGLint major = 0;
+        EGLint minor = 0;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-init-begin", 249, 0);
+        if (eglInitialize(display, &major, &minor) != EGL_TRUE) {
+            probe.failureCode = 5;
+            logEglFailure("initialize", display, probe);
+            eglTerminate(display);
+            return probe;
+        }
+        probe.initialized = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-init-ok", 250, 0);
 
-    if (eglMakeCurrent(display, surface, surface, context) != EGL_TRUE) {
-        probe.failureCode = 5;
-        recordEglFailure(probe);
-        releaseEgl(display, surface, context);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-current-fail", 256, 0);
-        return probe;
+        constexpr EGLint configAttributes[] = {
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 24,
+            EGL_STENCIL_SIZE, 8,
+            EGL_NONE,
+        };
+        EGLint configCount = 0;
+        if (eglChooseConfig(display, configAttributes, &config, 1, &configCount) != EGL_TRUE ||
+            configCount == 0) {
+            probe.failureCode = 5;
+            recordEglFailure(probe);
+            eglTerminate(display);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-config-fail", 251, 0);
+            return probe;
+        }
+        probe.configChosen = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-config-ok", 252, 0);
+
+        rr3::configureBootWindowSurface(window, true);
+
+        surface = eglCreateWindowSurface(display, config, window, nullptr);
+        if (surface == EGL_NO_SURFACE) {
+            probe.failureCode = 5;
+            recordEglFailure(probe);
+            eglTerminate(display);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-surface-fail", 253, 0);
+            return probe;
+        }
+        probe.surfaceCreated = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-surface-ok", 254, 0);
+
+        constexpr EGLint contextAttributes[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL_NONE,
+        };
+        context = eglCreateContext(
+            display, config, EGL_NO_CONTEXT, contextAttributes);
+        if (context == EGL_NO_CONTEXT) {
+            probe.failureCode = 5;
+            logEglFailure("createContext", display, probe);
+            releaseEgl(display, surface, EGL_NO_CONTEXT);
+            return probe;
+        }
+        probe.contextCreated = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-context-ok", 255, 0);
+
+        if (eglMakeCurrent(display, surface, surface, context) != EGL_TRUE) {
+            probe.failureCode = 5;
+            recordEglFailure(probe);
+            releaseEgl(display, surface, context);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-current-fail", 256, 0);
+            return probe;
+        }
+        probe.madeCurrent = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-current-ok", 257, 0);
+        // Present the bundled ArakiW tribute splash immediately so the Switch screen
+        // displays artwork instead of black while onViewCreatedJNI / onViewChangedJNI
+        // compile GLSL shaders and load initial assets.
+        rr3::presentBootSplashEgl(display, surface, gfxRealSurfaceWidth(),
+                                  gfxRealSurfaceHeight());
     }
-    probe.madeCurrent = true;
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-current-ok", 257, 0);
 
     // THE OFFSCREEN TARGET, BEFORE THE GUEST'S FIRST VIEW CALLBACK.
     //
@@ -2673,16 +2751,18 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
     {
         const int wantedWidth = gfxViewWidthOverride();
         const int wantedHeight = gfxViewHeightOverride();
+        const int surfW = gfxRealSurfaceWidth();
+        const int surfH = gfxRealSurfaceHeight();
         constexpr bool kEnableOffscreenTarget = false;
-        if (!kEnableOffscreenTarget && (wantedWidth > 1280 || wantedHeight > 720)) {
+        if (!kEnableOffscreenTarget && (wantedWidth > surfW || wantedHeight > surfH)) {
             char diag[224];
             __builtin_snprintf(
                 diag, sizeof(diag),
                 "view %dx%d was asked for but the port owns no offscreen "
                 "target: the guest renders into its own framebuffer and the "
                 "port's target made the screen flat (measured, q76-q80). "
-                "The view stays 1280x720 and the picture stays correct.",
-                wantedWidth, wantedHeight);
+                "The view stays %dx%d and the picture stays correct.",
+                wantedWidth, wantedHeight, surfW, surfH);
             appendGuestBootLine(
                 "sdmc:/switch/rr3-native-rehost.guest-view.log", "hd-target",
                 258, 0, diag);
@@ -2866,8 +2946,10 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         }
     }
     probe.createdCalled = true;
+    noteBootTiming("view-created-enter");
     reinterpret_cast<void (*)(void*, void*)>(createdTarget)(
         jniEnvironment, activityObject);
+    noteBootTiming("view-created-return");
     probe.createdReturned = true;
     cloudcell_pump("after-created");
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-created-ret", 262, 0);
@@ -2897,7 +2979,8 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         // Where the view actually lands on the screen.  A letterboxed view
         // and a stretched one look identical in this log and completely
         // different on the screen, so the rectangle is part of the record.
-        const GfxPresentRect present = gfxPresentRect(1280, 720);
+        const GfxPresentRect present =
+            gfxPresentRect(gfxRealSurfaceWidth(), gfxRealSurfaceHeight());
         char detail[160];
         std::snprintf(detail, sizeof(detail),
                       "view=%dx%d present=%d,%d %dx%d", viewWidth, viewHeight,
@@ -2905,8 +2988,13 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "view-size", 0, 0, detail);
     }
+    noteBootTiming("view-changed-enter");
     reinterpret_cast<void (*)(void*, void*, int, int, int, int)>(changedTarget)(
         jniEnvironment, activityObject, viewWidth, viewHeight, 0, 0);
+    noteBootTiming("view-changed-return");
+    // Keep ApmCpuBoostMode_FastLoad active past onViewChangedJNI through initial
+    // asset parsing and main-menu shader linking; clocks drop back to Normal as
+    // soon as the live menu renders (or on frame-loop exit).
     probe.changedReturned = true;
     cloudcell_pump("after-changed");
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-changed-ret", 264, 0);
@@ -3214,6 +3302,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         return probe;
     }
 
+    noteBootTiming("initial-swap-return");
     // P3 persistent frame loop: keep the EGL context/surface alive and drive
     // the guest Render callback each frame instead of releasing after one swap.
     // The guest worker threads created during Changed keep using this context,
@@ -3641,9 +3730,14 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
                             "frame-loop-worker-create", 284,
                             static_cast<unsigned long long>(renderThread), diag);
         if (createResult == 0) {
-            // The main thread parks here. It must not touch padUpdate, the
-            // Cloudcell queue or onViewRenderJNI, or the experiment is void.
+            // The main thread parks here and pumps appletMainLoop() so Home
+            // button, Sleep Mode, and Close Software remain responsive on real
+            // Switch hardware without touching padUpdate or guest GL state.
             while (!loop.done.load(std::memory_order_acquire)) {
+                if (!appletMainLoop()) {
+                    probe.frameLoopActive = false;
+                    g_frameLoopExitReason = "applet-exit";
+                }
                 svcSleepThread(16666666LL); // ~60Hz
             }
         }
@@ -4427,24 +4521,49 @@ void probeFlushPageCache() {
     }
 }
 
-bool probeKernelReadable(uintptr_t address) {
+bool probeKernelPageInfo(uintptr_t address, bool* isNativeHeapOut) {
     const uintptr_t page = address & ~static_cast<uintptr_t>(0xFFF);
     const uint64_t pageId = static_cast<uint64_t>(page) >> 12;
     const size_t slot = static_cast<size_t>(pageId % kProbePageSlots);
     const uint64_t cached = __atomic_load_n(&g_probePages[slot], __ATOMIC_RELAXED);
-    if (cached != 0 && (cached >> 2) == pageId) {
+    if (cached != 0 && (cached >> 3) == pageId) {
+        if (isNativeHeapOut != nullptr) {
+            *isNativeHeapOut = (cached & 4ULL) != 0;
+        }
         return (cached & 2ULL) != 0;
     }
     MemoryInfo info{};
     u32 pageInfo = 0;
     bool readable = false;
+    bool isNativeHeap = false;
     if (!R_FAILED(svcQueryMemory(&info, &pageInfo, static_cast<u64>(address)))) {
         readable = (info.perm & Perm_R) != 0;
+        if ((info.perm & Perm_Rw) == Perm_Rw && page >= info.addr &&
+            info.size >= 0x1000ULL && page - info.addr <= info.size - 0x1000ULL) {
+            if (envHasHeapOverride()) {
+                const uintptr_t heap =
+                    reinterpret_cast<uintptr_t>(envGetHeapOverrideAddr());
+                const uint64_t heapSize = envGetHeapOverrideSize();
+                isNativeHeap = heap != 0 && page >= heap &&
+                               heapSize >= 0x1000ULL &&
+                               page - heap <= heapSize - 0x1000ULL;
+            } else {
+                isNativeHeap = (info.type & MemState_Type) == MemType_Heap;
+            }
+        }
     }
     __atomic_store_n(&g_probePages[slot],
-                     (pageId << 2) | (readable ? 2ULL : 1ULL),
+                     (pageId << 3) | (isNativeHeap ? 4ULL : 0ULL) |
+                         (readable ? 2ULL : 0ULL) | 1ULL,
                      __ATOMIC_RELAXED);
+    if (isNativeHeapOut != nullptr) {
+        *isNativeHeapOut = isNativeHeap;
+    }
     return readable;
+}
+
+bool probeKernelReadable(uintptr_t address) {
+    return probeKernelPageInfo(address, nullptr);
 }
 
 // THE READ. One field, one verdict, one reason.
@@ -4470,16 +4589,21 @@ ProbeValue probeReadGuest(uintptr_t bias, uintptr_t address, unsigned bytes) {
             out.reason = "no-bias";
             return out;
         }
-        // The guest's own 64-bit window: the host's heap is readable and is
-        // not the guest's, so a pointer-shaped address outside this window
-        // is refused.
-        const uintptr_t lo = static_cast<uintptr_t>(bias - kGuestWindowRadius);
-        const uintptr_t hi = static_cast<uintptr_t>(bias + kGuestWindowRadius);
-        if (address < lo || address >= hi) {
+        // Accept addresses inside the guest window OR in the native process
+        // heap (hbloader override on NRO, MemType_Heap on standalone NSP where
+        // ASLR can place AliasCode >100 GiB above the process heap).
+        const uintptr_t lo =
+            bias > kGuestWindowRadius ? static_cast<uintptr_t>(bias - kGuestWindowRadius) : 0;
+        const uintptr_t hi =
+            static_cast<uintptr_t>(bias + kGuestWindowRadius);
+        const bool inWindow = (address >= lo && address < hi);
+        bool isNativeHeap = false;
+        const bool readable = probeKernelPageInfo(address, &isNativeHeap);
+        if (!inWindow && !isNativeHeap) {
             out.reason = "outside-guest";
             return out;
         }
-        if (!probeKernelReadable(address)) {
+        if (!readable) {
             out.reason = "unmapped";
             return out;
         }
@@ -7196,6 +7320,96 @@ T flRead(uintptr_t address, T fallback) {
         ? *reinterpret_cast<const volatile T*>(address) : fallback;
 }
 
+// The data packs ship a pre-saved player_profile.2.dat whose saved volume and
+// musicVolume fields are both 0, which silences all 15 FMOD SFX/UI/Engine
+// channel groups and pauses all music MP3s at startup. During the boot/menu
+// load window (first 360 frames), detect that muted-profile state on CGlobal
+// and restore RR3's native defaults (SFX=100, Music=50) via RR3's own setters
+// (0x14068b0 / 0x1403544). After frame 360 this never runs again, so any
+// volume changes the player makes in RR3's Settings menu are always respected.
+void ensureDefaultAudibleProfileVolumes(uint64_t frames) {
+    if (frames > 360ULL || (frames % 15ULL) != 1ULL) {
+        return;
+    }
+    const rr3::FmodShimStats fstats = rr3::fmodShimStats();
+    if (fstats.soundCreates == 0 && fstats.streamCreates == 0) {
+        return;
+    }
+    const uintptr_t bias = static_cast<uintptr_t>(resolveMainImageLoadBias());
+    if (bias == 0) {
+        return;
+    }
+    const uintptr_t cell = flRead<uintptr_t>(bias + kMenuAssetGateCGlobalGotElfVa, 0);
+    if (cell == 0) {
+        return;
+    }
+    const uintptr_t cglobal = flRead<uintptr_t>(cell, 0);
+    if (cglobal == 0 || !flReadable(cglobal, 0x10CC0ULL)) {
+        return;
+    }
+    const uintptr_t audioEngine = flRead<uintptr_t>(cglobal + 0x198ULL, 0);
+    if (audioEngine == 0) {
+        return;
+    }
+    const int32_t sfxVol = flRead<int32_t>(cglobal + 0x100ULL, -1);
+    const int32_t musicVol = flRead<int32_t>(cglobal + 0x104ULL, -1);
+    const uintptr_t settingsPtr = cglobal + 0x10CA4ULL;
+    const int32_t profVer = flRead<int32_t>(settingsPtr + 0ULL, -1);
+    const int32_t profSfx = flRead<int32_t>(settingsPtr + 8ULL, -1);
+    const int32_t profMusic = flRead<int32_t>(settingsPtr + 12ULL, -1);
+
+    static bool s_loggedInitial = false;
+    if (!s_loggedInitial) {
+        s_loggedInitial = true;
+        char diag[224];
+        std::snprintf(diag, sizeof(diag),
+                      "frame=%llu cglobal=0x%llx audio=0x%llx ver=%d "
+                      "prof=(sfx=%d mus=%d) live=(sfx=%d mus=%d)",
+                      static_cast<unsigned long long>(frames),
+                      static_cast<unsigned long long>(cglobal),
+                      static_cast<unsigned long long>(audioEngine),
+                      static_cast<int>(profVer),
+                      static_cast<int>(profSfx), static_cast<int>(profMusic),
+                      static_cast<int>(sfxVol), static_cast<int>(musicVol));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "audio-profile-check", frames, 0, diag);
+    }
+
+    const bool sfxMuted = (sfxVol == 0 && profSfx == 0);
+    const bool musicMuted = (musicVol == 0 && profMusic == 0);
+    if (!sfxMuted && !musicMuted) {
+        return;
+    }
+
+    constexpr uint64_t kSetSfxVolumeElfVa = 0x14068B0ULL;
+    constexpr uint64_t kSetMusicVolumeElfVa = 0x1403544ULL;
+    using SetVolFn = void (*)(void*, int32_t);
+    auto setSfxFn = reinterpret_cast<SetVolFn>(bias + kSetSfxVolumeElfVa);
+    auto setMusicFn = reinterpret_cast<SetVolFn>(bias + kSetMusicVolumeElfVa);
+
+    if (sfxMuted) {
+        *reinterpret_cast<volatile int32_t*>(settingsPtr + 8ULL) = 100;
+        setSfxFn(reinterpret_cast<void*>(cglobal), 100);
+    }
+    if (musicMuted) {
+        *reinterpret_cast<volatile int32_t*>(settingsPtr + 12ULL) = 50;
+        // Ensure MusicPlayer::enabled byte (cglobal + 0x148 + 18) is set when
+        // the backing music stream object (cglobal + 0x148 + 8) exists.
+        if (flRead<uintptr_t>(cglobal + 0x148ULL + 8ULL, 0) != 0) {
+            *reinterpret_cast<volatile uint8_t*>(cglobal + 0x148ULL + 18ULL) = 1;
+        }
+        setMusicFn(reinterpret_cast<void*>(cglobal), 50);
+    }
+    char detail[192];
+    std::snprintf(detail, sizeof(detail),
+                  "frame=%llu restored sfx=%d->%d music=%d->%d",
+                  static_cast<unsigned long long>(frames),
+                  static_cast<int>(sfxVol), sfxMuted ? 100 : static_cast<int>(sfxVol),
+                  static_cast<int>(musicVol), musicMuted ? 50 : static_cast<int>(musicVol));
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "audio-profile-unmute", frames, 0, detail);
+}
+
 // The frame loop, verbatim, on whichever thread the dispatch above chose.
 //
 // Two things are thread-dependent and are handled here rather than at the call
@@ -7276,9 +7490,11 @@ void* frameLoopDriver(void* opaque) {
     // `gfx-stats frames=1` is the graphics layer's own tally, NOT this loop's
     // counter; reading it as "frame 1 completed" is what sent this file down a
     // two-hour wrong path in the first place.
-    startGuestPcSampler();
+    if (rr3::diagnosticCensusRequested(std::getenv("RR3_CENSUS"), "sdmc:/switch/rr3-census.conf")) {
+        startGuestPcSampler();
+        if (g_samplerStarted) runSamplerSelfTest();
+    }
     g_samplerPhase.store(kSamplerPhaseFrameLoopHost, std::memory_order_relaxed);
-    runSamplerSelfTest();
     // THE FRAME'S THREE COSTS.
     //
     // WHY: the frame rate is a PHASE measurement (MEASURED 2026-11-04: the
@@ -7300,8 +7516,11 @@ void* frameLoopDriver(void* opaque) {
     // change the thing it measures.  The values are the PREVIOUS iteration's,
     // because the census line is written before the swap it reports.
     uint64_t prevTopTick = 0;
+    uint64_t prevRenderStartTick = 0;
     uint64_t prevRenderTick = 0;
+    uint64_t prevSwapStartTick = 0;
     uint64_t prevSwapTick = 0;
+    uint64_t prevInputTicks = 0;
     uint64_t prevJniTick = 0;
     uint64_t prevJniTexTick = 0;
     uint64_t prevJniStrTick = 0;
@@ -7312,7 +7531,48 @@ void* frameLoopDriver(void* opaque) {
     uint64_t prevFsHit = 0;
     uint64_t prevFsMiss = 0;
     bool havePrevTiming = false;
+    bool notedLiveMenu = false;
+    bool notedRaceUi = false;
+    unsigned slowLoadReports = 0;
+    const uint64_t bootTimingHz = armGetSystemTickFreq();
+    const uint32_t threadTickInfo = hosversionAtLeast(13, 0, 0)
+        ? InfoType_ThreadTickCount : InfoType_ThreadTickCountDeprecated;
     while (probe.frameLoopActive) {
+        // Pump Horizon OS applet notifications on the main thread every frame
+        // so Home button, Sleep Mode, Dock/Undock, and Close Software work
+        // cleanly on real Switch standalone NSP titles.
+        if ((!context->worker && !appletMainLoop()) ||
+            rr3::switchPlatformExitRequested()) {
+            probe.frameLoopActive = false;
+            g_frameLoopExitReason = "applet-exit";
+            logFrameLoopExit(g_frameLoopExitReason, "applet-main-loop", frames,
+                             probe, renderTarget);
+            break;
+        }
+        rr3::serviceSwitchPlatformLifecycle(jniEnvironment, activityObject,
+                                            frames);
+        if (rr3::switchPlatformIsSuspended()) {
+            while (probe.frameLoopActive && rr3::switchPlatformIsSuspended()) {
+                if ((!context->worker && !appletMainLoop()) ||
+                    rr3::switchPlatformExitRequested()) {
+                    probe.frameLoopActive = false;
+                    g_frameLoopExitReason = "applet-exit";
+                    break;
+                }
+                rr3::serviceSwitchPlatformLifecycle(jniEnvironment,
+                                                    activityObject, frames);
+                svcSleepThread(33333333LL);  // ~30 Hz low-power suspend wait
+            }
+            rr3::serviceSwitchPlatformLifecycle(jniEnvironment, activityObject,
+                                                frames);
+            if (!probe.frameLoopActive) {
+                logFrameLoopExit(g_frameLoopExitReason, "applet-suspend-exit",
+                                 frames, probe, renderTarget);
+                break;
+            }
+        }
+        rr3::serviceSwitchKeyboardRequest(jniEnvironment, activityObject,
+                                          frames);
         // The top of the iteration: everything below is inside this window.
         const uint64_t tickTop = armGetSystemTick();
         jniResetFrameTicks();
@@ -7354,7 +7614,7 @@ void* frameLoopDriver(void* opaque) {
         // Only meaningful when the host is not substituting its own object
         // (ccsynth=0, the default); with ccsynth=1 the cell holds s_ccBuf and
         // the line just confirms that.
-        if ((frames % 240) == 0) {
+        if ((frames % 240) == 0 && (gfxPerCallLog() || frames == 0)) {
             const uintptr_t pollGot = renderTarget + 0x00CB9FBCULL;
             const uintptr_t pollGlobal =
                 *reinterpret_cast<const uintptr_t*>(pollGot);
@@ -7550,19 +7810,6 @@ void* frameLoopDriver(void* opaque) {
                 static_cast<unsigned long>(repB));
             appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                                 cc, 74, 0);
-            // The menu gate at 0x12aefc8 is a four-way AND whose terms are, in
-            // order, [x23]!=0, [*ccGlobal]!=0, cc->[0x4c1]!=0, and
-            // (vtable[17]() & 1)==0. The fourth is NOT a bool-returning method:
-            // vtable slot 17 is 0x1cbfad4, which is `ldr x0,[x0,#0x280] ; ret`
-            // -- an accessor returning the sub-object at Cloudcell+0x280, and
-            // `& 1` is a LOW-BIT TAG test on that pointer. So the fourth term
-            // asks whether that sub-object is present, and the host can read
-            // the word directly instead of calling guest code across a thread
-            // boundary -- which is also the only way to look at it that does
-            // not do the very thing the gate exists to police.
-            //
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                cc, 74, 0);
             // A LATE sample of the guest's Cloudcell ServerTimeManager.
             //
             // The three samples taken inside the /time exchange all happen
@@ -7673,9 +7920,17 @@ void* frameLoopDriver(void* opaque) {
 #ifndef RR3_FRAME_LOOP_PUMP
 #define RR3_FRAME_LOOP_PUMP 1
 #endif
-        if (RR3_FRAME_LOOP_PUMP) {
+        uint64_t inputTicks = 0;
+        const bool moneyOverlayConsumed =
+            rr3::pumpGuestMoneyEditor(frames, &framePad, notedLiveMenu);
+        if (RR3_FRAME_LOOP_PUMP && !moneyOverlayConsumed) {
+            const uint64_t inputStart = armGetSystemTick();
             pumpGuestControllerInput(jniEnvironment, activityObject,
                                      reinterpret_cast<GuestPadHandle*>(&framePad), 1);
+            inputTicks = armGetSystemTick() - inputStart;
+        } else if (moneyOverlayConsumed) {
+            rr3::updateSwitchRumble(&framePad, false, true, 0.0f, 0.0f, 0.0f,
+                                    0.0f, 0.0f, frames);
         }
         if (frames < 3) {
             appendGuestBootLine(
@@ -8237,11 +8492,11 @@ void* frameLoopDriver(void* opaque) {
         // behind that gate would be silent for the whole out-of-range window
         // and would be indistinguishable from a sampler that never started.
         // That is why the worker added an explicit NOT-GUEST-IMAGE line.
-        if (frames == 0) {
+        if (frames == 0 && gfxPerCallLog()) {
             rr3RootPcSamplerStart();
         }
 
-        if (frames == 0) {
+        if (frames == 0 && gfxPerCallLog()) {
             reportSegmentOwnerSlave();
 
             // ---- install the container-teardown probe FIRST ----
@@ -8430,7 +8685,7 @@ void* frameLoopDriver(void* opaque) {
             }
         }
 
-        if (renderTarget != 0 && frames < 600) {
+        if (renderTarget != 0 && frames < 600 && gfxPerCallLog()) {
             static constexpr uint64_t kRenderExportElfVa2 = 0x12B3614ULL;
             static constexpr uint64_t kAsyncFutureElfVa = 0x1FB5328ULL;
             static constexpr uint64_t kAsyncOnceElfVa   = 0x1FB5330ULL;
@@ -8988,7 +9243,7 @@ void* frameLoopDriver(void* opaque) {
         // The first capture keeps the old "LATE" label so that archives
         // before and after this change can be compared on the same label.
 
-        if (renderTarget != 0 && frames == 30) {
+        if (gfxFrameCaptureEnabled() && renderTarget != 0 && frames == 30) {
             appendGuestBootLine(
                 "sdmc:/switch/rr3-native-rehost.guest-view.log",
                 "second-render: frame=30 invoking onViewRenderJNI a second time",
@@ -9009,12 +9264,74 @@ void* frameLoopDriver(void* opaque) {
         // Eden and native on a console, so the two are not comparable -- but
         // the SHARE of the frame it takes is the question.  It is declared
         // out here because the swap below needs it.
+        uint64_t tickRenderStart = tickTop;
         uint64_t tickRender = tickTop;
         if (RR3_FRAME_LOOP_RENDER) {
         hdTargetBind();
+        const bool sampleMenuCpu =
+            gfxPerCallLog() && bootTimingHz != 0 &&
+            (frames == 220 || frames == 450 || frames == 510 || frames == 1200);
+        const bool trackLoad = !notedRaceUi && slowLoadReports < 64 && bootTimingHz != 0;
+        const bool measureCpu = trackLoad || sampleMenuCpu;
+        u64 cpuStart = 0;
+        const bool cpuAvailable = measureCpu &&
+            R_SUCCEEDED(svcGetInfo(&cpuStart, threadTickInfo, CUR_THREAD_HANDLE,
+                                   TickCountInfo_Total));
+        if (trackLoad) jniBeginThreadCallTiming();
+        if (sampleMenuCpu) bionicResetThreadSleepStats();
+        tickRenderStart = armGetSystemTick();
         reinterpret_cast<void (*)(void*, void*, int, uint32_t)>(renderTarget)(
             jniEnvironment, activityObject, 2, 0);
         tickRender = armGetSystemTick();
+        if (sampleMenuCpu) {
+            u64 cpuEnd = 0;
+            const bool cpuMeasured = cpuAvailable &&
+                R_SUCCEEDED(svcGetInfo(&cpuEnd, threadTickInfo, CUR_THREAD_HANDLE,
+                                      TickCountInfo_Total)) && cpuEnd != 0 && cpuEnd >= cpuStart;
+            const uint64_t wallUs = (tickRender - tickRenderStart) * 1000000ULL / bootTimingHz;
+            const uint64_t cpuUs = cpuMeasured ? (cpuEnd - cpuStart) * 1000000ULL / bootTimingHz : 0;
+            uint64_t usleepUs = 0, nanosleepUs = 0;
+            uint32_t usleepCalls = 0, nanosleepCalls = 0;
+            uintptr_t sleepCaller = 0;
+            bionicReadThreadSleepStats(&usleepUs, &usleepCalls, &nanosleepUs,
+                                       &nanosleepCalls, &sleepCaller);
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                          "frame=%llu wall_us=%llu cpu_us=%llu cpu_ok=%d"
+                          " usleep_us=%llu(%u) nanosleep_us=%llu(%u) caller=0x%llx",
+                          static_cast<unsigned long long>(frames + 1),
+                          static_cast<unsigned long long>(wallUs),
+                          static_cast<unsigned long long>(cpuUs), cpuMeasured ? 1 : 0,
+                          static_cast<unsigned long long>(usleepUs), usleepCalls,
+                          static_cast<unsigned long long>(nanosleepUs), nanosleepCalls,
+                          static_cast<unsigned long long>(sleepCaller));
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "frame-cpu-sample", frames + 1, 0, detail);
+        }
+        uint64_t jniCallTicks = 0;
+        const char* jniSite = trackLoad ? jniEndThreadCallTiming(&jniCallTicks) : "none";
+        if (trackLoad && tickRender - tickRenderStart >= bootTimingHz) {
+            ++slowLoadReports;
+            u64 cpuEnd = 0;
+            const bool cpuMeasured = cpuAvailable &&
+                R_SUCCEEDED(svcGetInfo(&cpuEnd, threadTickInfo, CUR_THREAD_HANDLE,
+                                      TickCountInfo_Total)) && cpuEnd != 0 && cpuEnd >= cpuStart;
+            const uint64_t wallMs = (tickRender - tickRenderStart) * 1000 / bootTimingHz;
+            const uint64_t cpuMs = cpuMeasured ? (cpuEnd - cpuStart) * 1000 / bootTimingHz : 0;
+            char detail[320];
+            std::snprintf(detail, sizeof(detail),
+                          "frame=%llu thread=0x%x wall_ms=%llu thread_cpu_ms=%llu cpu_measured=%d"
+                          " jni_top=%s jni_top_ms=%llu",
+                          static_cast<unsigned long long>(frames + 1), threadGetCurHandle(),
+                          static_cast<unsigned long long>(wallMs),
+                          static_cast<unsigned long long>(cpuMs), cpuMeasured ? 1 : 0,
+                          jniSite, static_cast<unsigned long long>(jniCallTicks * 1000 / bootTimingHz));
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                notedLiveMenu ? "slow-pre-race-render" : "slow-startup-render",
+                                frames + 1, 0, detail);
+        }
+        if (!rr3::guestFmodUsesRealLibrary()) rr3::fmodShimPumpFrame();
+        ensureDefaultAudibleProfileVolumes(frames);
         // WHAT THE GUEST'S FRAME LEFT BEHIND.  Recorded before the blit,
         // because the blit rebinds framebuffer 0 and would erase the
         // evidence.
@@ -9029,12 +9346,21 @@ void* frameLoopDriver(void* opaque) {
             static unsigned s_census = 0;
             ++s_census;
             const bool want =
-                (s_census % 60u == 1u) || (stats.fboBindChanges != g_hdLastBindChanges);
+                gfxPerCallLog()
+                    ? ((s_census % 60u == 1u) ||
+                       stats.fboBindChanges != g_hdLastBindChanges)
+                    : (s_census == 1u || s_census == 180u ||
+                       (s_census % 600u) == 0u);
             g_hdLastBindChanges = stats.fboBindChanges;
             if (want) {
-                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &g_hdBoundAfterRender);
-                glGetIntegerv(GL_VIEWPORT, g_hdViewportAfterRender);
-                char cdiag[512];
+                // Use the tracer's already-maintained FBO/viewport state instead of
+                // issuing synchronous glGetIntegerv() pipeline queries every frame.
+                g_hdBoundAfterRender = static_cast<GLint>(stats.lastBoundFramebuffer);
+                g_hdViewportAfterRender[0] = static_cast<GLint>(stats.lastViewport[0]);
+                g_hdViewportAfterRender[1] = static_cast<GLint>(stats.lastViewport[1]);
+                g_hdViewportAfterRender[2] = static_cast<GLint>(stats.lastViewport[2]);
+                g_hdViewportAfterRender[3] = static_cast<GLint>(stats.lastViewport[3]);
+                char cdiag[640];
                 // THE FRAME'S THREE COSTS.  See the comment at the top of the
                 // loop: the frame rate is a phase measurement and the CPU is
                 // flat, so the only way to know what the frame waits on is to
@@ -9045,6 +9371,9 @@ void* frameLoopDriver(void* opaque) {
                 unsigned long long tr = 0;
                 unsigned long long ts = 0;
                 unsigned long long tp = 0;
+                unsigned long long inputMs = 0;
+                unsigned long long preRenderMs = 0;
+                unsigned long long postRenderMs = 0;
                 unsigned long long jni = 0;
                 unsigned long long jnitex = 0;
                 unsigned long long jnistr = 0;
@@ -9059,11 +9388,16 @@ void* frameLoopDriver(void* opaque) {
                     if (freq != 0) {
                         tt = (unsigned long long)((prevSwapTick - prevTopTick) *
                                                   1000ULL / freq);
-                        tr = (unsigned long long)((prevRenderTick - prevTopTick) *
+                        tr = (unsigned long long)((prevRenderTick - prevRenderStartTick) *
                                                   1000ULL / freq);
-                        ts = (unsigned long long)((prevSwapTick - prevRenderTick) *
+                        ts = (unsigned long long)((prevSwapTick - prevSwapStartTick) *
                                                   1000ULL / freq);
-                        tp = tt > tr + ts ? tt - tr - ts : 0;
+                        const uint64_t preTicks = prevRenderStartTick - prevTopTick;
+                        const uint64_t postTicks = prevSwapStartTick - prevRenderTick;
+                        tp = (preTicks + postTicks) * 1000ULL / freq;
+                        inputMs = prevInputTicks * 1000ULL / freq;
+                        preRenderMs = preTicks * 1000ULL / freq;
+                        postRenderMs = postTicks * 1000ULL / freq;
                         jni = (unsigned long long)(prevJniTick * 1000ULL / freq);
                         jnitex = (unsigned long long)(prevJniTexTick * 1000ULL / freq);
                         jnistr = (unsigned long long)(prevJniStrTick * 1000ULL / freq);
@@ -9083,10 +9417,10 @@ void* frameLoopDriver(void* opaque) {
                     "frame=%llu lights=%llu race=%llu fmst=0x%llx snd=%llu str=%llu ch=%llu osq=%llu osr=%llu rrate=%d ast=0x%llx arate=%u ach=%u pcm_enq=%u pcm_bytes=%u fmt=%u/%u/%u fmrt=%u census bound=%d viewport=%d,%d,%d,%d"
                     " scene=fbo=%u size=%ux%u binds=%u changes=%u vpChanges=%u"
                     " draws=%u arr=%u"
-                    " tt=%llu tr=%llu ts=%llu tp=%llu"
+                    " tt=%llu tr=%llu ts=%llu tp=%llu timing=2"
                     " jni=%llu jnitex=%llu jnistr=%llu jnifile=%llu jnioth=%llu"
                     " fs=%llu fsr=%llu fshit=%llu fsmiss=%llu"
-                    " gui=%llu twosq=%llu",
+                    " gui=%llu twosq=%llu input_ms=%llu pre_ms=%llu post_ms=%llu",
                     static_cast<unsigned long long>(frames),
                     // THE RACE NUMBERS AND THE FMOD STATE COME FIRST, ON
                     // PURPOSE.  The log file is written by two threads into
@@ -9161,10 +9495,53 @@ void* frameLoopDriver(void* opaque) {
                     // THE CENSUS'S COUNTERS, read by the round's census instead
                     // of a regex over this log's text (docs/OPEN-ISSUES.md 9.37).
                     static_cast<unsigned long long>(rr3::guestGuiLayoutOpens()),
-                    static_cast<unsigned long long>(rr3::guestGuiTwosquareOpens()));
+                    static_cast<unsigned long long>(rr3::guestGuiTwosquareOpens()),
+                    inputMs, preRenderMs, postRenderMs);
                 appendGuestBootLine(
                     "sdmc:/switch/rr3-native-rehost.guest-view.log",
                     "guest-frame-census", 249, 0, cdiag);
+                // Separate record: the frame census is already close to its line limit.
+                // Sample on a frame clock, never per enqueue or per FBO change.
+                static unsigned audioLines = 0;
+                const unsigned audioPeriod = s_census < 1200 ? 60u : 300u;
+                if (gfxPerCallLog() && s_census % audioPeriod == 1u && audioLines < 65u) {
+                    ++audioLines;
+                    char audio[416];
+                    if (audioLines == 65u) {
+                        std::snprintf(audio, sizeof(audio), "budget exhausted");
+                    } else {
+                        const auto device = rr3::fmodAudioOutputStats();
+                        const auto freq = armGetSystemTickFreq();
+                        const auto tick = armGetSystemTick();
+                        const auto ms = freq ? tick / freq * 1000 + (tick % freq) * 1000 / freq : 0;
+                        std::snprintf(audio, sizeof(audio),
+                            "frame=%llu pulls=%llu wav=%llu mp3=%llu mix=%llu mixnz=%llu pcm=%llu nonzero=%llu "
+                            "submitted=%llu released=%llu drops=%llu error=%llu ms=%llu released_frames=%llu end",
+                            static_cast<unsigned long long>(frames),
+                            static_cast<unsigned long long>(fmodStats.pcmReadCalls),
+                            static_cast<unsigned long long>(fmodStats.wavLoads),
+                            static_cast<unsigned long long>(fmodStats.mp3Loads),
+                            static_cast<unsigned long long>(fmodStats.mixedFrames),
+                            static_cast<unsigned long long>(fmodStats.mixNonzeroFrames),
+                            static_cast<unsigned long long>(audioStats.pcmBytes),
+                            static_cast<unsigned long long>(audioStats.outNonzeroBuffers),
+                            static_cast<unsigned long long>(audioStats.outSubmitted),
+                            static_cast<unsigned long long>(audioStats.outReleased),
+                            static_cast<unsigned long long>(audioStats.outDrops),
+                            static_cast<unsigned long long>(audioStats.outLastError),
+                            static_cast<unsigned long long>(ms),
+                            static_cast<unsigned long long>(device.releasedFrames));
+                        char drops[224];
+                        std::snprintf(drops, sizeof(drops),
+                            "frame=%llu budget=%u slot=%u lock=%u inactive=%u invalid=%u external=%u cancelled_frames=%llu end",
+                            static_cast<unsigned long long>(frames), device.rejectBudget, device.rejectSlot,
+                            device.rejectLock, device.rejectInactive, device.rejectInvalid, device.rejectExternal,
+                            static_cast<unsigned long long>(device.cancelledFrames));
+                        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "audio-refusals", audioLines, 0, drops);
+                    }
+                    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                        "audio-pipeline", audioLines, 0, audio);
+                }
             }
         }
         // THE BLIT MAY ONLY RUN WHEN THE GUEST REALLY DREW INTO THE TARGET.
@@ -9290,19 +9667,29 @@ void* frameLoopDriver(void* opaque) {
                 jniEnvironment, activityObject);
         }
 
-        const uint32_t glError = static_cast<uint32_t>(glGetError());
-        if (glError != 0 && glError != lastGlError) {
-            lastGlError = glError;
-            if (progressPath != nullptr) {
-                writeGuestBootProgress(progressPath, "frame-loop-gl-error",
-                                       73, glError);
+        if (frames == 0 || frames % 600 == 0 || gfxPerCallLog()) {
+            const uint32_t glError = static_cast<uint32_t>(glGetError());
+            if (glError != 0 && glError != lastGlError) {
+                lastGlError = glError;
+                if (progressPath != nullptr) {
+                    writeGuestBootProgressNoSync(progressPath, "frame-loop-gl-error",
+                                                 73, glError);
+                }
             }
         }
-        if (frames % 30 == 0) {
+        if (frames <= 120 ? (frames % 30 == 0) : (frames % 300 == 0)) {
             if (progressPath != nullptr) {
-                writeGuestBootProgress(progressPath, "frame-loop-heartbeat",
-                                       74, frames);
+                if (frames <= 120) {
+                    writeGuestBootProgress(progressPath, "frame-loop-heartbeat",
+                                           74, frames);
+                } else {
+                    writeGuestBootProgressNoSync(progressPath, "frame-loop-heartbeat",
+                                                 74, frames);
+                }
             }
+        }
+        if ((frames <= 120 || gfxPerCallLog()) ? (frames % 30 == 0)
+                                               : (frames % 300 == 0)) {
             writeGuestViewState(progressPath, renderTarget,
                                 static_cast<unsigned long long>(77 + frames / 30));
         }
@@ -9419,10 +9806,11 @@ void* frameLoopDriver(void* opaque) {
                     const bool interesting =
                         (presentFbo != s_lastPresentFbo) ||
                         (stats.lastNonZeroFramebuffer != s_lastSceneFbo) ||
-                        (s_tick % 60u == 1u);
+                        (gfxPerCallLog() && (s_tick % 60u == 1u));
                     if (interesting) {
                         s_lastPresentFbo = presentFbo;
                         s_lastSceneFbo = stats.lastNonZeroFramebuffer;
+                        const GLenum pErr = gfxPerCallLog() ? glGetError() : GL_NO_ERROR;
                         char pdiag[288];
                         std::snprintf(
                             pdiag, sizeof(pdiag),
@@ -9434,7 +9822,7 @@ void* frameLoopDriver(void* opaque) {
                             viewWidth, viewHeight, target.x, target.y,
                             target.width, target.height, fullScreen ? 1 : 0,
                             stats.bindFramebuffer, stats.fboBindChanges,
-                            stats.viewportChanges, glGetError());
+                            stats.viewportChanges, pErr);
                         appendGuestBootLine(
                             "sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "present-path", 249, 0, pdiag);
@@ -9449,8 +9837,11 @@ void* frameLoopDriver(void* opaque) {
                 guestViewSetHostBinding(true);
                 glBindFramebuffer(kReadFramebuffer, presentFbo);
                 glBindFramebuffer(kDrawFramebuffer, 0);
-                if (!fullScreen) {
+                // Even a fullscreen blit is clipped by the last guest scissor.
+                if (scissorTest) {
                     glDisable(GL_SCISSOR_TEST);
+                }
+                if (!fullScreen) {
                     glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
                     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
                     glClear(GL_COLOR_BUFFER_BIT);
@@ -9461,9 +9852,9 @@ void* frameLoopDriver(void* opaque) {
                 if (!fullScreen) {
                     glClearColor(clearColor[0], clearColor[1], clearColor[2],
                                  clearColor[3]);
-                    if (scissorTest) {
-                        glEnable(GL_SCISSOR_TEST);
-                    }
+                }
+                if (scissorTest) {
+                    glEnable(GL_SCISSOR_TEST);
                 }
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 guestViewSetHostBinding(false);
@@ -9543,10 +9934,8 @@ void* frameLoopDriver(void* opaque) {
             // The glove is pressed for a second or two, so 30 frames is
             // well inside its lifetime.
             //
-            // IT IS ALSO OPT-OUT: the config file turns it off, because a
-            // run that wants the pixel coordinates exactly (the archives
-            // that measured them) must not have them fighting with the
-            // glove.
+            // uiauto=0 stops inferred presses while leaving explicitly
+            // requested named controls and actual player input available.
             {
                 static unsigned char* glovePrev = nullptr;
                 static unsigned char* gloveCur = nullptr;
@@ -9597,9 +9986,22 @@ void* frameLoopDriver(void* opaque) {
                 // The same schedule the port's own capture uses, so the two
                 // readbacks cannot disagree about what the screen looks
                 // like.
+                const bool autoPress = gfxUiAutoPressEnabled();
+                const rr3::RaceStateSample& raceNow = rr3::raceStateSample();
+                const rr3::RaceMetricsValueSample& metricsNow =
+                    rr3::raceMetricsValueSample();
+                const bool racingNow =
+                    raceNow.metricsCount > 0 || raceNow.activeIndex >= 0 ||
+                    (metricsNow.ok && metricsNow.vptrOk);
+                const unsigned pollEvery = racingNow ? 120u : kGloveEvery;
+                bool inspectUi = false;
                 if (!gfxNullActive() && frames >= 30u &&
-                    frames - s_gloveAt >= kGloveEvery) {
+                    frames - s_gloveAt >= pollEvery) {
                     s_gloveAt = frames;
+                    inspectUi = autoPress || s_waitingFeedback ||
+                                rr3::uiControlNextRequest(nullptr);
+                }
+                if (inspectUi) {
                     // The detector reads the SAME buffer the capture reads,
                     // and that buffer is the VIEW: at a 2048x1152 view a
                     // fixed 1280x720 readback is the bottom left corner, and
@@ -9928,7 +10330,7 @@ void* frameLoopDriver(void* opaque) {
                                         "ui-press", 251, 0, diag);
                                 }
                             }
-                            for (int i = 0; i < targets.count; ++i) {
+                            for (int i = 0; autoPress && i < targets.count; ++i) {
                                 const rr3::ui::Target& t = targets.items[i];
                                 // IN A RACE, ONLY THE ACCENT COLOURS.
                                 //
@@ -10045,7 +10447,10 @@ void* frameLoopDriver(void* opaque) {
                          (s_index - (sizeof(kScheduleHead) / sizeof(kScheduleHead[0]))) *
                              kScheduleStep;
             }
-            if (wanted <= kScheduleLast && frames >= wanted) {
+            rr3::renderGuestMoneyOverlay(gfxRealSurfaceWidth(),
+                                         gfxRealSurfaceHeight());
+
+            if (gfxFrameCaptureEnabled() && wanted <= kScheduleLast && frames >= wanted) {
                 const unsigned at = wanted;
                 ++s_index;
                 // The frame-3000 capture keeps the old "LATE" label so that
@@ -10056,26 +10461,29 @@ void* frameLoopDriver(void* opaque) {
             }
         }
 
+        const uint64_t tickSwapStart = armGetSystemTick();
+        if (guestViewGlStats().drawElements == 0 &&
+            guestViewGlStats().drawArrays == 0) {
+            // Guest has not issued any draw calls yet: keep showing the bundled
+            // ArakiW tribute splash (falling back to the host test quad only if
+            // the splash PNG was unavailable).
+            if (!rr3::drawBootSplashQuad(gfxRealSurfaceWidth(),
+                                         gfxRealSurfaceHeight())) {
+                hostDrawMagentaQuad();
+            }
+        } else {
+            static bool s_splashReleased = false;
+            if (!s_splashReleased) {
+                s_splashReleased = true;
+                rr3::releaseBootSplashGl();
+            }
+        }
         if (eglSwapBuffers(display, surface) != EGL_TRUE) {
             recordEglFailure(probe);
             g_frameLoopExitReason = "swap-failed";
             logFrameLoopExit(g_frameLoopExitReason, "primary-swap", frames,
                              probe, renderTarget);
             break;
-        }
-        else if (guestViewGlStats().drawElements == 0 &&
-                 guestViewGlStats().drawArrays == 0) {
-            // Guest never issues any draws. Paint the host quad so the
-            // device screen is a positive GL test (magenta/black) instead of
-            // Mesa's cyan undefined-texture checkerboard.
-            hostDrawMagentaQuad();
-            if (eglSwapBuffers(display, surface) != EGL_TRUE) {
-                recordEglFailure(probe);
-                g_frameLoopExitReason = "host-quad-swap-failed";
-                logFrameLoopExit(g_frameLoopExitReason, "host-quad-swap",
-                                 frames, probe, renderTarget);
-                break;
-            }
         }
         // THE PRESENT, TIMED, AND THE ITERATION CLOSED.
         //
@@ -10084,9 +10492,53 @@ void* frameLoopDriver(void* opaque) {
         // thing a frame can wait on, and the only one the port does not
         // control.
         const uint64_t tickSwap = armGetSystemTick();
+        if (frames == 0) {
+            noteBootTiming("first-loop-swap", frames + 1);
+        }
+        if (!notedLiveMenu && uiControlSample().screensLive > 0) {
+            notedLiveMenu = true;
+            noteBootTiming("first-live-menu-sample", frames + 1);
+            appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+            flushGuestProgramBinaryCache();
+        }
+        {
+            // Keep CPU in FastLoad (1785 MHz) while a track/race loading screen
+            // is decompressing vehicle/track assets and linking race shaders,
+            // then restore Normal clocks as soon as the race opens.
+            static bool s_trackLoadBoosted = false;
+            static unsigned long long s_raceOpensAtBoost = 0;
+            static unsigned long long s_boostStartFrame = 0;
+            const unsigned long long curRaceOpens = guestRaceScreenOpens();
+            if (!s_trackLoadBoosted && guestTrackLoadingActive()) {
+                s_trackLoadBoosted = true;
+                s_raceOpensAtBoost = curRaceOpens;
+                s_boostStartFrame = frames;
+                appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+                noteBootTiming("track-load-boost-enter", frames + 1);
+            } else if (s_trackLoadBoosted) {
+                const bool raceReady =
+                    curRaceOpens > s_raceOpensAtBoost ||
+                    raceStateSample().metricsFound ||
+                    (frames >= s_boostStartFrame + 1800ULL);
+                if (raceReady) {
+                    s_trackLoadBoosted = false;
+                    clearGuestTrackLoading();
+                    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+                    flushGuestProgramBinaryCache();
+                    noteBootTiming("track-load-boost-exit", frames + 1);
+                }
+            }
+        }
+        if (!notedRaceUi && guestRaceScreenOpens() != 0) {
+            notedRaceUi = true;
+            noteBootTiming("first-race-ui-sample", frames + 1);
+        }
         prevTopTick = tickTop;
+        prevRenderStartTick = tickRenderStart;
         prevRenderTick = tickRender;
+        prevSwapStartTick = tickSwapStart;
         prevSwapTick = tickSwap;
+        prevInputTicks = inputTicks;
         prevJniTick = jniGetFrameTicks();
         prevJniTexTick = jniGetFrameTexTicks();
         prevJniStrTick = jniGetFrameStrTicks();
@@ -10098,9 +10550,20 @@ void* frameLoopDriver(void* opaque) {
         prevFsMiss = fsGetFrameMisses();
         havePrevTiming = true;
         ++frames;
-        if ((padGetButtonsDown(&framePad) & HidNpadButton_Plus) != 0) {
-            probe.frameLoopActive = false;
-            g_frameLoopExitReason = "plus-button";
+        // Normal exit uses the Switch HOME menu (handled via appletMainLoop()).
+        // Single-pressing '+' (HidNpadButton_Plus) now pauses the game instead
+        // of quitting; require a deliberate 6-button emergency chord to break
+        // out of the frame loop directly.
+        {
+            constexpr u64 kEmergencyExitChord =
+                HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZL |
+                HidNpadButton_ZR | HidNpadButton_Plus | HidNpadButton_Minus;
+            if ((padGetButtons(&framePad) & kEmergencyExitChord) == kEmergencyExitChord &&
+                (padGetButtonsDown(&framePad) &
+                 (HidNpadButton_Plus | HidNpadButton_Minus)) != 0) {
+                probe.frameLoopActive = false;
+                g_frameLoopExitReason = "emergency-exit-chord";
+            }
         }
         // THE PACE: 60 Hz, AND THE SLEEP IS THE REMAINDER OF THE BUDGET,
         // NOT THE WHOLE PERIOD.
@@ -10124,36 +10587,22 @@ void* frameLoopDriver(void* opaque) {
         // budget 19.2 times too long, so it is converted here.
         {
             constexpr uint64_t kFrameBudgetNs = 16666666ULL;  // 60 Hz
-            //
-            // THE YIELD: 2 ms, EVERY FRAME, HOWEVER LONG THE FRAME WAS.
-            //
-            // MEASURED 2026-11-10 (rounds fps5 and percall1, the same binary):
-            // the port's per-call log used to write 42 lines a frame and every
-            // one of them was a BLOCKING card write -- and the CPU is FREE
-            // while a card write waits, so that wait was how the guest's
-            // other threads got any time at all.  With the log buffered
-            // instead of flushed per line, the port loses that accidental
-            // yield point and the guest starves: that round measured 2,520
-            // frames and never got past the event map, against 1,055 frames
-            // and a race when the log was writing per line.
-            //
-            // ⇒ SO THE YIELD IS EXPLICIT, AND IT IS NOT CONDITIONAL.  It does
-            // not depend on the frame being short, because the frames that
-            // need it are the LONG ones: during the loading phase the guest's
-            // own work is 300-600 ms a frame, and a yield that only happened
-            // in short frames would never fire there.
-            constexpr int64_t kFrameYieldNs = 2000000LL;  // 2 ms
+            // Guest worker threads now run in parallel on cores 1 & 2 via
+            // svcSetThreadCoreMask, so we no longer pay a mandatory 2 ms sleep
+            // tax on every frame. When ahead of the 60 Hz budget, sleep only
+            // the remaining budget; when at or over budget, yield cooperatively
+            // (0 ns) without capping frame rate below 60 FPS.
             const uint64_t tickPaced = armGetSystemTick();
             const uint64_t spent = (tickPaced > tickTop) ? (tickPaced - tickTop) : 0ULL;
             const uint64_t frequency = armGetSystemTickFreq();
             const uint64_t budgetTicks =
                 (frequency != 0ULL) ? (kFrameBudgetNs * frequency) / 1000000000ULL : 0ULL;
-            int64_t sleepNs = kFrameYieldNs;
+            int64_t sleepNs = 0LL;
             if (budgetTicks != 0ULL && spent < budgetTicks) {
                 const uint64_t remainingNs =
                     (budgetTicks - spent) * 1000000000ULL / frequency;
-                if (static_cast<int64_t>(remainingNs) > sleepNs) {
-                    sleepNs = static_cast<int64_t>(remainingNs);
+                if (remainingNs > 1000000ULL) {
+                    sleepNs = static_cast<int64_t>(remainingNs - 1000000ULL);
                 }
             }
             svcSleepThread(sleepNs);
@@ -10169,6 +10618,10 @@ void* frameLoopDriver(void* opaque) {
     // The "loop-condition" line that closes the loop is written by the caller,
     // after it has read frames back, so there is exactly one of it either way.
     stopGuestPcSampler();
+    rr3::releaseGuestMoneyOverlayGl();
+    rr3::shutdownSwitchPlatform();
+    flushGuestProgramBinaryCache();
+    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     context->done.store(true, std::memory_order_release);
     return nullptr;
 }
