@@ -41,3 +41,31 @@ rr3GuestLongjmp:
     csinc w0, w1, wzr, ne
     ret
 .size rr3GuestLongjmp, .-rr3GuestLongjmp
+
+.global rr3MemberGetNameTrampoline
+.type rr3MemberGetNameTrampoline, %function
+rr3MemberGetNameTrampoline:
+    bti c
+    sub sp, sp, #32
+    stp x29, x30, [sp, #0]
+    mov x29, sp
+    stp x0, x8, [sp, #16]
+    mov x0, x8
+    bl rr3TryFillCustomMemberName
+    cbz w0, .Lcall_orig_member_name
+    ldp x29, x30, [sp, #0]
+    add sp, sp, #32
+    ret
+.Lcall_orig_member_name:
+    ldp x0, x8, [sp, #16]
+    ldp x29, x30, [sp, #0]
+    add sp, sp, #32
+    adrp x9, g_rr3OrigMemberGetName
+    ldr x9, [x9, :lo12:g_rr3OrigMemberGetName]
+    cbz x9, .Lret_member_name_zero
+    br x9
+.Lret_member_name_zero:
+    stp xzr, xzr, [x8, #0]
+    str xzr, [x8, #16]
+    ret
+.size rr3MemberGetNameTrampoline, .-rr3MemberGetNameTrampoline

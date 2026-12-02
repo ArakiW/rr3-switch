@@ -6,6 +6,7 @@
 #include "rr3/guest_spline.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/rr3_md5.hpp"
+#include "rr3/switch_platform.hpp"
 #include "bionic_errno.hpp"
 #include "rr3_asset_candidates.hpp"
 
@@ -2537,6 +2538,7 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution);
 // belongs.  See the note at its definition for WHY it is here and not in the
 // reader.
 bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution);
+bool maybeSubstituteShaderFeatures(const char* guestPath, Resolution& resolution);
 
 bool resolvePath(const char* path, bool writing, Resolution& resolution) {
     // THE RESOLUTION, TIMED SEPARATELY FROM THE SERVICE THAT CALLS IT.
@@ -2609,6 +2611,7 @@ bool resolvePath(const char* path, bool writing, Resolution& resolution) {
         // an md5 for it: a substitution anywhere else would make the bytes
         // the guest reads and the digest the list publishes disagree.
         maybeSubstituteDeviceProfile(path, resolution);
+        maybeSubstituteShaderFeatures(path, resolution);
     }
     if (resolved && isAstLeaf(path)) {
         // THE ".ast" RULE: CARD-ONLY, AND IT IS ENFORCED HERE, IN THE ONE
@@ -8807,6 +8810,7 @@ constexpr const char* kProfileCacheRoot =
 // 2099) that tier is "AndroidHigh".  A settings file may name another one
 // with the "perfil" key.
 constexpr const char* kDefaultProfileName = "AndroidHigh.plist";
+constexpr const char* kDefaultFeatsName = "AndroidHigh.feats";
 
 // What the settings layer knows about this run.
 struct ProfileSettingsState {
@@ -8816,6 +8820,9 @@ struct ProfileSettingsState {
     char builtFor[128]{};     // the profile we generated
     char generated[0x600]{};  // the file we generated
     char source[0x600]{};     // where the stock profile came from
+    char featsBuiltFor[128]{};
+    char featsGenerated[0x600]{};
+    char featsSource[0x600]{};
     int changed{0};
     char error[192]{};
 };
@@ -8826,21 +8833,18 @@ ProfileSettingsState gProfileSettings;
 // the profile path ITSELF, and that resolve would come straight back here.
 bool gBuildingProfile = false;
 
-// TRUE for a guest path whose LEAF is a "*.plist" file.
-//
-// The device profile is one of many plists the guest has, so this is only
-// the first half of the test: the parent directory has to be "eds" as well.
-//
-// THE PREDICATE ITSELF LIVES IN THE SETTINGS MODULE, because that one CAN be
-// built and run by a host compiler -- and the version that lived here was
-// off by one byte ("base + length - 5" against a SIX-character suffix), so
-// it was always false and the settings layer never fired.
 bool hasPlistLeaf(const char* guestPath) {
     return rr3::guestProfileLeafIsPlist(guestPath);
 }
 
-// TRUE when the parent directory of the guest path is "eds".
-bool parentDirectoryIsEds(const char* guestPath) {
+bool hasFeatsLeaf(const char* guestPath) {
+    return rr3::guestProfileLeafIsFeats(guestPath);
+}
+
+bool parentDirectoryIsNamed(const char* guestPath, const char* dirName) {
+    if (guestPath == nullptr || dirName == nullptr) {
+        return false;
+    }
     const char* slash = std::strrchr(guestPath, '/');
     if (slash == nullptr || slash == guestPath) {
         return false;
@@ -8853,7 +8857,16 @@ bool parentDirectoryIsEds(const char* guestPath) {
     std::memcpy(parent, guestPath, cut);
     parent[cut] = '\0';
     const char* parentBase = pathBasename(parent);
-    return parentBase != nullptr && std::strcmp(parentBase, "eds") == 0;
+    return parentBase != nullptr && std::strcmp(parentBase, dirName) == 0;
+}
+
+// TRUE when the parent directory of the guest path is "eds".
+bool parentDirectoryIsEds(const char* guestPath) {
+    return parentDirectoryIsNamed(guestPath, "eds");
+}
+
+bool parentDirectoryIsFeats(const char* guestPath) {
+    return parentDirectoryIsNamed(guestPath, "feats");
 }
 
 // TRUE for a guest path that names a DEVICE PROFILE: a "*.plist" file inside
@@ -8884,28 +8897,56 @@ bool replaceBasename(const char* path, const char* newBase, char* out,
     return written > 0 && static_cast<size_t>(written) < outSize;
 }
 
-// Reads the settings file ONCE.
-//
-// They are a file on the card that a user edits BETWEEN runs, and the port
-// must not see them change under it: the guest reads its profile during
-// boot, and a profile that changes mid-boot is a profile the guest mmaps in
-// two halves.
+// Reads the settings file ONCE and merges Switch platform graphics presets
+// when rr3-settings.txt does not explicitly choose a calidad tier.
 bool loadProfileSettings() {
     if (gProfileSettings.loaded) {
         return gProfileSettings.usable;
     }
     gProfileSettings.loaded = true;
+    initSwitchPlatform();
     GuestSettings settings;
     const bool present = guestSettingsLoad(kSettingsFile, settings);
+    const platform::GraphicsPreset swPreset =
+        switchPlatformSettings().graphicsPreset;
+    if (settings.tier[0] == '\0' && settings.profile[0] == '\0') {
+        if (swPreset == platform::GraphicsPreset::SwitchUltra) {
+            std::snprintf(settings.profile, sizeof(settings.profile),
+                          "%s", "SimRigTV");
+            if (settings.shaderFeatures[0] == '\0') {
+                std::snprintf(settings.shaderFeatures,
+                              sizeof(settings.shaderFeatures),
+                              "%s", "AAA-SimRigTV-MaxEffects");
+            }
+            settings.switchUltraMode = true;
+            settings.keepSafeUiLayout = true;
+        } else if (swPreset == platform::GraphicsPreset::IosPro) {
+            std::snprintf(settings.profile, sizeof(settings.profile),
+                          "%s", "iPad6,8");
+            if (settings.shaderFeatures[0] == '\0') {
+                std::snprintf(settings.shaderFeatures,
+                              sizeof(settings.shaderFeatures),
+                              "%s", "iPad6,8");
+            }
+            settings.iosProMode = true;
+            settings.keepSafeUiLayout = true;
+        }
+    }
     gProfileSettings.settings = settings;
     gProfileSettings.usable =
-        present && (settings.count > 0 || settings.profile[0] != '\0');    char diag[640];
+        (present && (settings.count > 0 || settings.profile[0] != '\0' ||
+                     settings.shaderFeatures[0] != '\0')) ||
+        settings.profile[0] != '\0' || settings.shaderFeatures[0] != '\0';
+    char diag[640];
     std::snprintf(diag, sizeof(diag),
-                  "file=%s present=%d settings=%d tier=%s profile=%s target=%s "
-                  "usable=%d error=%s",
+                  "file=%s present=%d settings=%d tier=%s sw_preset=%s "
+                  "profile=%s feats=%s target=%s usable=%d error=%s",
                   kSettingsFile, present ? 1 : 0, settings.count,
                   settings.tier[0] != '\0' ? settings.tier : "-",
+                  platform::graphicsPresetName(swPreset),
                   settings.profile[0] != '\0' ? settings.profile : "-",
+                  settings.shaderFeatures[0] != '\0' ? settings.shaderFeatures
+                                                     : "-",
                   settings.target[0] != '\0' ? settings.target : "-",
                   gProfileSettings.usable ? 1 : 0,
                   settings.error[0] != '\0' ? settings.error : "-");
@@ -8930,6 +8971,117 @@ const char* profileTargetName() {
     return kDefaultProfileName;
 }
 
+const char* featsTargetName() {
+    const char* profile = profileTargetName();
+    if (profile == nullptr || profile[0] == '\0') {
+        return kDefaultFeatsName;
+    }
+    static char name[128]{};
+    const size_t len = std::strlen(profile);
+    if (len >= 6 && std::strcmp(profile + len - 6, ".plist") == 0) {
+        std::snprintf(name, sizeof(name), "%.*s.feats",
+                      static_cast<int>(len - 6), profile);
+        return name;
+    }
+    return kDefaultFeatsName;
+}
+
+bool readStockAndDonorAsset(const char* guestPath, const char* targetName,
+                            const char* donorStem, const char* suffix,
+                            const char* logTag, std::string& original,
+                            std::string& baseBytes, char* sourceOut,
+                            size_t sourceCap, char* baseSourceOut,
+                            size_t baseSourceCap) {
+    Resolution resolution{};
+    gBuildingProfile = true;
+    const bool resolved = resolvePath(guestPath, false, resolution);
+    gBuildingProfile = false;
+    if (!resolved) {
+        char diag[640];
+        std::snprintf(diag, sizeof(diag), "target=%s FAILED resolve", targetName);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            logTag, 0, 0, diag);
+        return false;
+    }
+    if (!readWholeFile(resolution.primary, original)) {
+        if (resolution.fallback[0] == '\0' ||
+            !readWholeFile(resolution.fallback, original)) {
+            char diag[640];
+            std::snprintf(diag, sizeof(diag),
+                          "target=%.195s FAILED no-stock primary=%.195s fallback=%.195s",
+                          targetName, resolution.primary, resolution.fallback);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                logTag, 0, 0, diag);
+            return false;
+        }
+        std::snprintf(sourceOut, sourceCap, "%s", resolution.fallback);
+    } else {
+        std::snprintf(sourceOut, sourceCap, "%s", resolution.primary);
+    }
+    baseBytes = original;
+    std::snprintf(baseSourceOut, baseSourceCap, "%s", sourceOut);
+    if (donorStem != nullptr && donorStem[0] != '\0') {
+        const std::string wanted = std::string(donorStem) + suffix;
+        char candidate[0x600]{};
+        bool got = false;
+        const char* const sources[2] = {resolution.primary, resolution.fallback};
+        for (int i = 0; i < 2 && !got; ++i) {
+            if (sources[i] == nullptr || sources[i][0] == '\0') {
+                continue;
+            }
+            if (!replaceBasename(sources[i], wanted.c_str(), candidate,
+                                 sizeof(candidate))) {
+                continue;
+            }
+            if (readWholeFile(candidate, baseBytes)) {
+                std::snprintf(baseSourceOut, baseSourceCap, "%s", candidate);
+                got = true;
+            }
+        }
+        if (!got) {
+            char diag[640];
+            std::snprintf(diag, sizeof(diag),
+                          "target=%s FAILED donor=%s not found (looked for %s)",
+                          targetName, donorStem, wanted.c_str());
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                logTag, 0, 0, diag);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool writeVerifiedCacheFile(const char* generatedPath, const std::string& bytes,
+                            int& writeErrno) {
+    char tempPath[0x600]{};
+    std::snprintf(tempPath, sizeof(tempPath), "%s.tmp", generatedPath);
+    std::FILE* output = std::fopen(tempPath, "wb");
+    bool written = false;
+    writeErrno = 0;
+    if (output != nullptr) {
+        const size_t n =
+            bytes.empty() ? 0u
+                          : std::fwrite(bytes.data(), 1, bytes.size(), output);
+        const bool flushed = (n == bytes.size());
+        const int closeResult = std::fclose(output);
+        writeErrno = errno;
+        written = flushed && (closeResult == 0);
+        if (written) {
+            std::remove(generatedPath);
+            written = std::rename(tempPath, generatedPath) == 0;
+            if (!written) {
+                writeErrno = errno;
+            } else if (!waitForCardFile(generatedPath, bytes.size(), 30000u)) {
+                writeErrno = ETIMEDOUT;
+                written = false;
+            }
+        }
+    } else {
+        writeErrno = errno;
+    }
+    return written;
+}
+
 // Builds the profile the guest will read, with the settings applied.
 //
 // Returns true when the generated file is on the card and may be served.
@@ -8944,71 +9096,16 @@ bool buildDeviceProfile(const char* profileName) {
     char guestPath[0x600]{};
     std::snprintf(guestPath, sizeof(guestPath),
                   "sdmc:/switch/rr3-native-rehost/.depot/eds/%s", profileName);
-    Resolution resolution{};
-    gBuildingProfile = true;
-    const bool resolved = resolvePath(guestPath, false, resolution);
-    gBuildingProfile = false;
-    if (!resolved) {
-        char diag[640];
-        std::snprintf(diag, sizeof(diag), "profile=%s FAILED resolve", profileName);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "settings-profile", 0, 0, diag);
-        return false;
-    }
-    // THE STOCK PROFILE, read the way the port serves it.
     std::string original;
+    std::string baseBytes;
     char source[0x600]{};
-    if (!readWholeFile(resolution.primary, original)) {
-        if (resolution.fallback[0] == '\0' ||
-            !readWholeFile(resolution.fallback, original)) {
-            char diag[640];
-            std::snprintf(diag, sizeof(diag),
-                          "profile=%.195s FAILED no-stock primary=%.195s fallback=%.195s",
-                          profileName, resolution.primary, resolution.fallback);
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "settings-profile", 0, 0, diag);
-            return false;
-        }
-        std::snprintf(source, sizeof(source), "%s", resolution.fallback);
-    } else {
-        std::snprintf(source, sizeof(source), "%s", resolution.primary);
-    }
-    // THE BASE PROFILE: the one the quality tier selected, when the tier
-    // selected one.  It lives in the same directory, so the path is the
-    // stock path with a different leaf.
-    std::string baseBytes = original;
     char baseSource[0x600]{};
-    std::snprintf(baseSource, sizeof(baseSource), "%s", source);
-    if (gProfileSettings.settings.profile[0] != '\0') {
-        const std::string wanted =
-            std::string(gProfileSettings.settings.profile) + ".plist";
-        char candidate[0x600]{};
-        bool got = false;
-        const char* const sources[2] = {resolution.primary, resolution.fallback};
-        for (int i = 0; i < 2 && !got; ++i) {
-            if (sources[i] == nullptr || sources[i][0] == '\0') {
-                continue;
-            }
-            if (!replaceBasename(sources[i], wanted.c_str(), candidate,
-                                 sizeof(candidate))) {
-                continue;
-            }
-            if (readWholeFile(candidate, baseBytes)) {
-                std::snprintf(baseSource, sizeof(baseSource), "%s", candidate);
-                got = true;
-            }
-        }
-        if (!got) {
-            char diag[640];
-            std::snprintf(diag, sizeof(diag),
-                          "profile=%s FAILED tier=%s names a profile that is not "
-                          "here (looked for %s)",
-                          profileName, gProfileSettings.settings.profile,
-                          wanted.c_str());
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "settings-profile", 0, 0, diag);
-            return false;
-        }
+    if (!readStockAndDonorAsset(guestPath, profileName,
+                                gProfileSettings.settings.profile, ".plist",
+                                "settings-profile", original, baseBytes, source,
+                                sizeof(source), baseSource,
+                                sizeof(baseSource))) {
+        return false;
     }
     // THE TRANSLATION.
     const std::vector<unsigned char> requested(original.begin(), original.end());
@@ -9027,45 +9124,11 @@ bool buildDeviceProfile(const char* profileName) {
                             "settings-profile", 0, 0, diag);
         return false;
     }
-    // WRITE IT.  Through a temporary name, and remove the target first:
-    // libnx's fsdev rename does NOT overwrite an existing file.
     char generated[0x600]{};
     std::snprintf(generated, sizeof(generated), "%s/eds-%s", kProfileCacheRoot,
                   profileName);
-    char tempPath[0x600]{};
-    std::snprintf(tempPath, sizeof(tempPath), "%s.tmp", generated);
-    std::FILE* output = std::fopen(tempPath, "wb");
-    bool written = false;
     int writeErrno = 0;
-    if (output != nullptr) {
-        const size_t bytes =
-            composed.empty() ? 0u
-                             : std::fwrite(composed.data(), 1, composed.size(),
-                                           output);
-        const bool flushed = (bytes == composed.size());
-        const int closeResult = std::fclose(output);
-        writeErrno = errno;
-        written = flushed && (closeResult == 0);
-        if (written) {
-            std::remove(generated);
-            written = std::rename(tempPath, generated) == 0;
-            if (!written) {
-                writeErrno = errno;
-            } else {
-                // THE CARD NEEDS TIME.  See waitForCardFile(): the file lands
-                // on the card long after the write returns, and the guest
-                // reads this profile during boot.
-                const bool landed =
-                    waitForCardFile(generated, composed.size(), 30000u);
-                if (!landed) {
-                    writeErrno = ETIMEDOUT;
-                    written = false;
-                }
-            }
-        }
-    } else {
-        writeErrno = errno;
-    }
+    const bool written = writeVerifiedCacheFile(generated, composed, writeErrno);
     char diag[1400];
     std::snprintf(diag, sizeof(diag),
                   "profile=%s tier=%s base=%s stock=%s out=%s bytes=%zu/%zu "
@@ -9073,7 +9136,7 @@ bool buildDeviceProfile(const char* profileName) {
                   profileName,
                   gProfileSettings.settings.tier[0] != '\0'
                       ? gProfileSettings.settings.tier
-                      : "-",
+                      : result.profile,
                   baseSource, source, generated, composed.size(),
                   requested.size(), result.changed, written ? 1 : 0, writeErrno,
                   result.error[0] != '\0' ? result.error : "-");
@@ -9092,6 +9155,65 @@ bool buildDeviceProfile(const char* profileName) {
     return true;
 }
 
+bool buildShaderFeatures(const char* featsName) {
+    if (featsName == nullptr || featsName[0] == '\0' ||
+        gProfileSettings.settings.shaderFeatures[0] == '\0') {
+        return false;
+    }
+    char guestPath[0x600]{};
+    std::snprintf(guestPath, sizeof(guestPath),
+                  "sdmc:/switch/rr3-native-rehost/.depot/feats/%s", featsName);
+    std::string original;
+    std::string baseBytes;
+    char source[0x600]{};
+    char baseSource[0x600]{};
+    if (!readStockAndDonorAsset(guestPath, featsName,
+                                gProfileSettings.settings.shaderFeatures,
+                                ".feats", "settings-feats", original, baseBytes,
+                                source, sizeof(source), baseSource,
+                                sizeof(baseSource))) {
+        return false;
+    }
+    const std::vector<unsigned char> requested(original.begin(), original.end());
+    const std::vector<unsigned char> base(baseBytes.begin(), baseBytes.end());
+    std::string composed;
+    GuestSettingsResult result;
+    if (!guestSettingsComposeShaderFeatures(
+            gProfileSettings.settings, requested.data(), requested.size(),
+            base.data(), base.size(), composed, result)) {
+        char diag[640];
+        std::snprintf(diag, sizeof(diag),
+                      "feats=%s FAILED compose error=%s", featsName,
+                      result.error);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "settings-feats", 0, 0, diag);
+        return false;
+    }
+    char generated[0x600]{};
+    std::snprintf(generated, sizeof(generated), "%s/feats-%s",
+                  kProfileCacheRoot, featsName);
+    int writeErrno = 0;
+    const bool written = writeVerifiedCacheFile(generated, composed, writeErrno);
+    char diag[1400];
+    std::snprintf(diag, sizeof(diag),
+                  "feats=%s base=%s stock=%s out=%s bytes=%zu/%zu written=%d errno=%d error=%s",
+                  featsName, baseSource, source, generated, composed.size(),
+                  requested.size(), written ? 1 : 0, writeErrno,
+                  result.error[0] != '\0' ? result.error : "-");
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "settings-feats", 0, 0, diag);
+    if (!written) {
+        return false;
+    }
+    std::snprintf(gProfileSettings.featsBuiltFor,
+                  sizeof(gProfileSettings.featsBuiltFor), "%s", featsName);
+    std::snprintf(gProfileSettings.featsGenerated,
+                  sizeof(gProfileSettings.featsGenerated), "%s", generated);
+    std::snprintf(gProfileSettings.featsSource,
+                  sizeof(gProfileSettings.featsSource), "%s", source);
+    return true;
+}
+
 // THE HOOK.  Called from resolvePath(), which is the one place every path
 // takes -- so the guest's read, the guest's stat and the asset list's md5
 // all see the SAME file.
@@ -9100,10 +9222,6 @@ bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution)
         // Not a plist at all: the common case, and quiet.
         return false;
     }
-    // IT IS A PLIST.  From here on every outcome is NAMED and written down,
-    // because a hook that says nothing when it does not fire cannot be told
-    // apart from "the guest never asked for it" -- and that is exactly the
-    // question a failed substitution raises.
     static unsigned s_reported = 0;
     const char* why = "substituted";
     bool substituted = false;
@@ -9117,17 +9235,6 @@ bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution)
     } else {
         const char* base = pathBasename(guestPath);
         const char* target = profileTargetName();
-        // ONLY THE TARGET PROFILE IS SUBSTITUTED.
-        //
-        // The volume carries a profile for EVERY device the guest knows
-        // (AndroidHigh, iPad2,1, iPhone4,1, ...), and the asset list names
-        // all of them with a digest.  A port that rewrote every one of them
-        // would change the bytes behind forty published digests to fix one
-        // device's settings -- and the guest reads the OTHER profiles too.
-        //
-        // So the settings apply to the profile this port builds (the one the
-        // guest asks for by name), and every other profile is served exactly
-        // as it shipped.
         if (base == nullptr || base[0] == '\0') {
             why = "no-leaf-name";
         } else if (std::strcmp(base, target) != 0) {
@@ -9152,19 +9259,53 @@ bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution)
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "settings-substitute", 0, 0, diag);
     }
-    // THE STOCK PROFILE STAYS AS THE FALLBACK.  A card that cannot be
-    // written then costs the settings and nothing else: the guest still
-    // boots with the profile it shipped with.
     return substituted;
 }
 
-// Builds the profile at boot, before the asset lists are rewritten.
-//
-// THE ORDER MATTERS.  The asset lists publish an md5 for every path they
-// name, and the guest checks the bytes it receives against it -- so the
-// profile has to be the GENERATED one BEFORE the lists are built, or the
-// list would publish the digest of the stock profile for a file the port
-// serves differently.
+bool maybeSubstituteShaderFeatures(const char* guestPath,
+                                   Resolution& resolution) {
+    if (!hasFeatsLeaf(guestPath)) {
+        return false;
+    }
+    static unsigned s_reportedFeats = 0;
+    const char* why = "substituted";
+    bool substituted = false;
+    if (gBuildingProfile) {
+        why = "building-the-profile";
+    } else if (!parentDirectoryIsFeats(guestPath)) {
+        why = "parent-is-not-feats";
+    } else if (!loadProfileSettings()) {
+        why = "no-settings";
+    } else {
+        const char* base = pathBasename(guestPath);
+        const char* target = featsTargetName();
+        if (base == nullptr || base[0] == '\0') {
+            why = "no-leaf-name";
+        } else if (std::strcmp(base, target) != 0) {
+            why = "not-the-target-feats";
+        } else if (gProfileSettings.featsGenerated[0] == '\0') {
+            why = "no-generated-file";
+        } else {
+            std::snprintf(resolution.primary, sizeof(resolution.primary),
+                          "%s", gProfileSettings.featsGenerated);
+            substituted = true;
+        }
+    }
+    if (s_reportedFeats < 8) {
+        ++s_reportedFeats;
+        char diag[900];
+        std::snprintf(diag, sizeof(diag),
+                      "why=%.175s substituted=%d guest=%.240s primary=%.240s "
+                      "generated=%.175s",
+                      why, substituted ? 1 : 0,
+                      guestPath != nullptr ? guestPath : "-", resolution.primary,
+                      gProfileSettings.featsGenerated);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "settings-feats-substitute", 0, 0, diag);
+    }
+    return substituted;
+}
+
 void buildDeviceProfileFromSettings() {
     if (!loadProfileSettings()) {
         char diag[256];
@@ -9175,6 +9316,7 @@ void buildDeviceProfileFromSettings() {
         return;
     }
     buildDeviceProfile(profileTargetName());
+    buildShaderFeatures(featsTargetName());
 }
 
 }  // namespace

@@ -311,7 +311,7 @@ bool findKeyElement(const std::string& xml, const char* key, KeyElement* out) {
 // in, and whitespace between elements is the only thing that can give bytes
 // back: XML does not care about it, and it is not inside a text value, so
 // removing it cannot change what the guest reads.
-bool shrinkOneInterElementSpace(std::string& xml) {
+bool shrinkOneInterElementSpace(std::string& xml, size_t minGap) {
     for (size_t i = 0; i + 1 < xml.size(); ++i) {
         if (xml[i] != '>') {
             continue;
@@ -326,8 +326,8 @@ bool shrinkOneInterElementSpace(std::string& xml) {
         if (j >= xml.size() || xml[j] != '<') {
             continue;  // not between two elements
         }
-        if (j - (i + 1) < 2) {
-            continue;  // keep at least one space, so the XML stays readable
+        if (j - (i + 1) < minGap) {
+            continue;
         }
         xml.erase(j - 1, 1);
         return true;
@@ -359,19 +359,29 @@ const char* leafName(const char* path) {
 
 }  // namespace
 
-bool guestProfileLeafIsPlist(const char* path) {
+bool guestProfileLeafHasSuffix(const char* path, const char* suffix,
+                               size_t minLen) {
     const char* base = leafName(path);
     if (base == nullptr || base[0] == '\0') {
         return false;
     }
     const size_t length = std::strlen(base);
-    // ".plist" is SIX bytes, so the slice starts SIX bytes before the end.
-    // The offset is length - 5 and the slice is "plist": the predicate is
-    // then ALWAYS false, and the settings layer never fires.
-    if (length < 6) {
+    const size_t suffixLen = std::strlen(suffix);
+    if (length < minLen || length < suffixLen) {
         return false;
     }
-    return std::strcmp(base + length - 6, ".plist") == 0;
+    return std::strcmp(base + length - suffixLen, suffix) == 0;
+}
+
+bool guestProfileLeafIsPlist(const char* path) {
+    // ".plist" is SIX bytes, so the slice starts SIX bytes before the end.
+    return guestProfileLeafHasSuffix(path, ".plist", 6);
+}
+
+bool guestProfileLeafIsFeats(const char* path) {
+    // Exclude bare ".feats" (handled separately as a missing-id probe); require
+    // at least one stem character before ".feats".
+    return guestProfileLeafHasSuffix(path, ".feats", 7);
 }
 
 // ---------------------------------------------------------------------------
@@ -484,8 +494,51 @@ const char* guestSettingsProfileForTier(const char* tier) {
     if (std::strcmp(lowered, "xtralto") == 0) {
         return "AndroidXtraHigh";
     }
+    if (std::strcmp(lowered, "ios") == 0 ||
+        std::strcmp(lowered, "ipad") == 0 ||
+        std::strcmp(lowered, "ipadpro") == 0) {
+        return "iPad6,8";
+    }
+    if (std::strcmp(lowered, "iphone") == 0) {
+        return "iPhone10,3";
+    }
+    if (std::strcmp(lowered, "simrig") == 0 ||
+        std::strcmp(lowered, "ultra") == 0 ||
+        std::strcmp(lowered, "switchultra") == 0 ||
+        std::strcmp(lowered, "max") == 0) {
+        return "SimRigTV";
+    }
     // "personal" means "the profile the guest asked for, plus the explicit
     // overrides below", which is exactly what an absent tier means too.
+    return "";
+}
+
+const char* guestSettingsShaderFeaturesForTier(const char* tier) {
+    if (tier == nullptr || tier[0] == '\0') {
+        return "";
+    }
+    char lowered[32]{};
+    copyBounded(lowered, sizeof(lowered), tier);
+    toLowerInPlace(lowered);
+    if (std::strcmp(lowered, "ultra") == 0 ||
+        std::strcmp(lowered, "switchultra") == 0 ||
+        std::strcmp(lowered, "max") == 0) {
+        return "AAA-SimRigTV-MaxEffects";
+    }
+    if (std::strcmp(lowered, "simrig") == 0) {
+        return "SimRigTV";
+    }
+    if (std::strcmp(lowered, "ios") == 0 ||
+        std::strcmp(lowered, "ipad") == 0 ||
+        std::strcmp(lowered, "ipadpro") == 0) {
+        return "iPad6,8";
+    }
+    if (std::strcmp(lowered, "iphone") == 0) {
+        return "iPhone10,3";
+    }
+    if (std::strcmp(lowered, "xtralto") == 0) {
+        return "AndroidXtraHigh";
+    }
     return "";
 }
 
@@ -577,6 +630,32 @@ bool guestSettingsLoad(const char* path, GuestSettings& out) {
                     copyBounded(out.tier, sizeof(out.tier), value);
                     const char* profile = guestSettingsProfileForTier(value);
                     copyBounded(out.profile, sizeof(out.profile), profile);
+                    const char* feats = guestSettingsShaderFeaturesForTier(value);
+                    if (out.shaderFeatures[0] == '\0' && feats[0] != '\0') {
+                        copyBounded(out.shaderFeatures,
+                                    sizeof(out.shaderFeatures), feats);
+                    }
+                    char lowered[32]{};
+                    copyBounded(lowered, sizeof(lowered), value);
+                    toLowerInPlace(lowered);
+                    if (std::strcmp(lowered, "ultra") == 0 ||
+                        std::strcmp(lowered, "switchultra") == 0 ||
+                        std::strcmp(lowered, "max") == 0) {
+                        out.switchUltraMode = true;
+                        out.keepSafeUiLayout = true;
+                    } else if (std::strcmp(lowered, "ios") == 0 ||
+                               std::strcmp(lowered, "ipad") == 0 ||
+                               std::strcmp(lowered, "ipadpro") == 0) {
+                        out.iosProMode = true;
+                        out.keepSafeUiLayout = true;
+                    } else if (std::strcmp(lowered, "iphone") == 0 ||
+                               std::strcmp(lowered, "simrig") == 0) {
+                        out.keepSafeUiLayout = true;
+                    }
+                } else if (std::strcmp(key, "shader_features") == 0 ||
+                           std::strcmp(key, "feats") == 0) {
+                    copyBounded(out.shaderFeatures, sizeof(out.shaderFeatures),
+                                value);
                 } else if (std::strcmp(key, "perfil") == 0) {
                     // WHICH PROFILE TO PATCH.  The guest asks for one by name,
                     // and the port measures that name to be AndroidHigh.plist;
@@ -706,8 +785,11 @@ bool guestProfileFitLength(std::string& xml, size_t size, std::string* error) {
         xml.append(size - xml.size(), ' ');
         return true;
     }
+    // Pass 1 keeps one readable space between tags; Pass 2 collapses >< only
+    // when a richer donor profile needs extra room to match the fixed slot.
     while (xml.size() > size) {
-        if (!shrinkOneInterElementSpace(xml)) {
+        if (!shrinkOneInterElementSpace(xml, 2) &&
+            !shrinkOneInterElementSpace(xml, 1)) {
             if (error != nullptr) {
                 *error =
                     "the edited profile is longer than the record it lives in, "
@@ -722,6 +804,140 @@ bool guestProfileFitLength(std::string& xml, size_t size, std::string* error) {
 // ---------------------------------------------------------------------------
 // THE WHOLE TRANSLATION
 // ---------------------------------------------------------------------------
+
+namespace {
+
+struct PresetKeyValue {
+    const char* key;
+    const char* value;
+};
+
+// Switch Signature Ultra: combines SimRigTV high-poly opponent/wheel/cubemap
+// LODs and 1024 cubemaps / AF with AAA 2048 livery / 1024 decal textures and
+// full iOS/Pro HDR, planar reflections, ambient occlusion, realtime & interior
+// shadows, DoF, PBR water, pause blur, and 4x MSAA.
+constexpr PresetKeyValue kSwitchUltraOverrides[] = {
+    {"AA_LEVEL", "4"},
+    {"CUBE_MAP_DIMENSIONS", "1024"},
+    {"CUSTOMISATION_DECAL_TEXTURE_SIZE", "1024"},
+    {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "2048"},
+    {"MIPMAP_BIAS", "-2.0"},
+    {"USE_ANISOTROPIC_FILTERING", "true"},
+    {"USE_PBR_WATER", "true"},
+    {"USE_PAUSE_BLUR", "true"},
+    {"USE_HDR_POST_PROCESS", "true"},
+    {"TONEMAP", "true"},
+    {"GAMMA_CORRECTION", "true"},
+    {"USE_HDR_AUTOMATIC_EXPOSURE", "true"},
+    {"ENV_MAP_HDR", "true"},
+    {"ENV_MAP_DYNAMIC_BLUR", "true"},
+    {"CAR_PLANAR_REFLECTION", "true"},
+    {"DYNAMIC_CAR_REFLECTIONS", "true"},
+    {"RENDER_CARS_IN_CUBEMAP", "true"},
+    {"CAR_AMBIENT_OCCLUSION", "true"},
+    {"CAR_INTERIOR_SHADOW_MAPS", "true"},
+    {"USE_REALTIME_CAR_SHADOW_MAPS", "true"},
+    {"CAR_SHADOW_MAPS", "true"},
+    {"CAR_DASH_SHADOWS", "true"},
+    {"EXTERIOR_SHADOWS_MENU", "true"},
+    {"EXTERIOR_SHADOWS_PLAYER", "true"},
+    {"EXTERIOR_SHADOWS_OPPONENT", "true"},
+    {"PARTICLE_CAST_SHADOW", "true"},
+    {"SKID_MARK_DEFERRED_LIGHTMAP", "true"},
+    {"DEPTH_OF_FIELD_ALLOWED", "true"},
+    {"LENS_FLARE_SCALE", "16.0"},
+    {"PROP_MIN_COVERAGE", "0.001"},
+    {"FULL_OPPONENT_DAMAGE", "true"},
+    {"USE_PARTICLE_EFFECTS", "true"},
+    {"USE_FULL_SCREEN_EFFECTS", "true"},
+    {"USE_HIGH_QUALITY_HEADLIGHT", "true"},
+    {"PARTY_PLAY", "true"},
+    {"PARTY_PLAY_MAX_AI_OPP", "12"},
+    {"PARTY_PLAY_MAX_AI_OPP_NASCAR", "22"},
+    {"ANIMATED_NASCAR_NET", "true"},
+    {"MENU_ANIMATED_SHADOWS", "true"},
+    {"AUDIO_MIX_RATE", "48000"},
+    {"DEVICE_DESCRIPTION", "Switch Ultra"},
+    {"Notes:", "Nintendo Switch Signature Ultra"},
+};
+
+constexpr PresetKeyValue kIosProOverrides[] = {
+    {"AA_LEVEL", "4"},
+    {"MIPMAP_BIAS", "-2.0"},
+    {"USE_ANISOTROPIC_FILTERING", "true"},
+    {"DEVICE_DESCRIPTION", "Switch iOS Pro"},
+};
+
+constexpr const char* kUiLayoutPreservedKeys[] = {
+    "PLIST_IDENTIFIER",
+    "EXPECTED_SCREEN_WIDTH",
+    "EXPECTED_SCREEN_HEIGHT",
+    "GUI_LAYOUT_EXTENSION",
+    "HIGH_RES_MENU",
+    "GUI_IMAGE_AUTO_SCALE",
+    "FONT_PAGE_SIZE",
+    "ALLOW_RETINA",
+    "SAFE_AREA_LEFT",
+    "SAFE_AREA_RIGHT",
+    "SAFE_AREA_TOP",
+    "SAFE_AREA_BOTTOM",
+    "MOBILE_INTERNET_4G_NAME_LIST",
+};
+
+void preserveUiLayoutFromRequested(const std::string& requested,
+                                   std::string& target) {
+    for (const char* key : kUiLayoutPreservedKeys) {
+        KeyElement reqElem{};
+        if (!findKeyElement(requested, key, &reqElem)) {
+            continue;
+        }
+        std::string ignoreErr;
+        guestProfileSetKey(target, key, reqElem.value.c_str(), &ignoreErr);
+    }
+}
+
+void applyPresetOverrideTable(const PresetKeyValue* table, size_t count,
+                              std::string& target, int& changed) {
+    for (size_t i = 0; i < count; ++i) {
+        std::string ignoreErr;
+        if (guestProfileSetKey(target, table[i].key, table[i].value,
+                               &ignoreErr)) {
+            ++changed;
+        }
+    }
+}
+
+bool decryptShaderFeaturesXml(const unsigned char* cipher, size_t length,
+                              std::string& out, std::string* error) {
+    if (cipher == nullptr || length == 0) {
+        if (error != nullptr) {
+            *error = "the shader features file is empty";
+        }
+        return false;
+    }
+    std::vector<unsigned char> plain(cipher, cipher + length);
+    guestProfileTransform(plain.data(), plain.size());
+    out.assign(reinterpret_cast<const char*>(plain.data()), plain.size());
+    size_t start = 0;
+    if (out.size() >= 3 && static_cast<unsigned char>(out[0]) == 0xEF &&
+        static_cast<unsigned char>(out[1]) == 0xBB &&
+        static_cast<unsigned char>(out[2]) == 0xBF) {
+        start = 3;
+    }
+    while (start < out.size() && isSpace(out[start])) {
+        ++start;
+    }
+    if (out.compare(start, 15, "<ShaderFeatures") != 0 &&
+        out.compare(start, 5, "<?xml") != 0) {
+        if (error != nullptr) {
+            *error = "the bytes do not decrypt to shader features XML";
+        }
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
 
 bool guestSettingsComposeProfile(const GuestSettings& settings,
                                   const unsigned char* requestedCipher,
@@ -745,6 +961,21 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
     }
 
     int changed = 0;
+    if (settings.keepSafeUiLayout) {
+        preserveUiLayoutFromRequested(requested, base);
+    }
+    if (settings.switchUltraMode) {
+        applyPresetOverrideTable(
+            kSwitchUltraOverrides,
+            sizeof(kSwitchUltraOverrides) / sizeof(kSwitchUltraOverrides[0]),
+            base, changed);
+    } else if (settings.iosProMode) {
+        applyPresetOverrideTable(
+            kIosProOverrides,
+            sizeof(kIosProOverrides) / sizeof(kIosProOverrides[0]), base,
+            changed);
+    }
+
     bool first = true;
     for (int i = 0; i < settings.count; ++i) {
         const char* key = settings.items[i].key;
@@ -788,7 +1019,47 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
     // the bytes come from; the result says whether that happened.
     result.tierApplied = settings.profile[0] != '\0';
     copyBounded(result.profile, sizeof(result.profile),
-                settings.profile[0] != '\0' ? settings.profile : "requested");
+                settings.switchUltraMode
+                    ? "SwitchUltra"
+                    : (settings.iosProMode
+                           ? "IosPro"
+                           : (settings.profile[0] != '\0' ? settings.profile
+                                                          : "requested")));
+    return true;
+}
+
+bool guestSettingsComposeShaderFeatures(const GuestSettings& settings,
+                                         const unsigned char* requestedCipher,
+                                         size_t requestedLength,
+                                         const unsigned char* baseCipher,
+                                         size_t baseLength,
+                                         std::string& out,
+                                         GuestSettingsResult& result) {
+    result = GuestSettingsResult{};
+    std::string error;
+    std::string base;
+    if (!decryptShaderFeaturesXml(baseCipher, baseLength, base, &error)) {
+        copyBounded(result.error, sizeof(result.error), error.c_str());
+        return false;
+    }
+    std::string requested;
+    if (!decryptShaderFeaturesXml(requestedCipher, requestedLength, requested,
+                                  &error)) {
+        copyBounded(result.error, sizeof(result.error), error.c_str());
+        return false;
+    }
+    if (!guestProfileFitLength(base, requestedLength, &error)) {
+        copyBounded(result.error, sizeof(result.error), error.c_str());
+        return false;
+    }
+    out.assign(base.size(), '\0');
+    std::memcpy(&out[0], base.data(), base.size());
+    guestProfileTransform(reinterpret_cast<unsigned char*>(&out[0]), out.size());
+    result.applied = true;
+    result.tierApplied = settings.shaderFeatures[0] != '\0';
+    copyBounded(result.profile, sizeof(result.profile),
+                settings.shaderFeatures[0] != '\0' ? settings.shaderFeatures
+                                                 : "requested");
     return true;
 }
 

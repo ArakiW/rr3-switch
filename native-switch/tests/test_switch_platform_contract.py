@@ -96,8 +96,30 @@ class SwitchPlatformContractTest(unittest.TestCase):
 
         cur_text = CURRENCY_SRC.read_text(encoding="utf-8", errors="replace")
         self.assertIn("2:SWITCH", cur_text)
+        self.assertIn("GRAPHICS", cur_text)
+        self.assertIn("PLAYER NAME", cur_text)
+        self.assertIn("promptSwitchTextInput(", cur_text)
         self.assertIn("TEST HD RUMBLE PULSE", cur_text)
         self.assertIn("updateSwitchPlatformSettings(", cur_text)
+
+        gfs_text = (REPO / "native-switch" / "source" / "guest_filesystem.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("maybeSubstituteShaderFeatures(", gfs_text)
+        self.assertIn("AAA-SimRigTV-MaxEffects", gfs_text)
+
+        name_patch = (REPO / "native-switch" / "source" / "player_name_patch.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        for token in (
+            "0x1F6D5D0ULL",
+            "0x1F66DF8ULL",
+            "0x1F634B0ULL",
+            "0x1CAF450ULL",
+            "0x1F7E8B0ULL",
+            "rr3MemberGetNameTrampoline",
+        ):
+            self.assertIn(token, name_patch)
 
     def test_host_cpp_switch_platform_math_and_config(self):
         cxx = find_host_cxx()
@@ -127,20 +149,40 @@ int main() {
 
     // 2. Config parse + format roundtrip
     SwitchSettings cfg{};
+    assert(cfg.graphicsPreset == GraphicsPreset::SwitchUltra);
     parseSwitchConfigLine("resolution=1080p", cfg);
     parseSwitchConfigLine("rumble=high", cfg);
     parseSwitchConfigLine("gyro=on", cfg);
     parseSwitchConfigLine("gyro_sensitivity=140", cfg);
     parseSwitchConfigLine("gyro_deadzone=6", cfg);
     parseSwitchConfigLine("gyro_invert=1", cfg);
+    parseSwitchConfigLine("graphics=ios", cfg);
+    parseSwitchConfigLine("player_name=  Araki W 2026  ", cfg);
     assert(cfg.resolutionMode == ResolutionMode::Res1080p);
     assert(cfg.rumbleLevel == RumbleLevel::High);
     assert(cfg.gyroEnabled == true);
     assert(cfg.gyroSensitivityPct == 140);
     assert(cfg.gyroDeadzonePct == 6);
     assert(cfg.gyroInvert == true);
+    assert(cfg.graphicsPreset == GraphicsPreset::IosPro);
+    assert(std::strcmp(cfg.playerName, "Araki W 2026") == 0);
 
-    char buf[512]{};
+    // UTF-8 Chinese name + boundary truncation safety
+    parseSwitchConfigLine("player_name=\"\xE6\x9E\x81\xE9\x80\x9F\xE8\xBD\xA6\xE6\x89\x8B\"", cfg);
+    assert(std::strcmp(cfg.playerName, "\xE6\x9E\x81\xE9\x80\x9F\xE8\xBD\xA6\xE6\x89\x8B") == 0);
+    char trunc[5]{};
+    // 2 Chinese chars = 6 bytes; 5-byte buffer holds 1 complete 3-byte char + NUL
+    const size_t tlen = sanitizePlayerName("\xE8\xBD\xA6\xE6\x89\x8B", trunc, sizeof(trunc));
+    assert(tlen == 3 && std::strcmp(trunc, "\xE8\xBD\xA6") == 0);
+    char prev[32]{};
+    formatPlayerNameAsciiPreview("", prev, sizeof(prev));
+    assert(std::strcmp(prev, "DEFAULT (GUEST)") == 0);
+    formatPlayerNameAsciiPreview("ArakiW", prev, sizeof(prev));
+    assert(std::strcmp(prev, "ArakiW") == 0);
+    formatPlayerNameAsciiPreview(cfg.playerName, prev, sizeof(prev));
+    assert(std::strcmp(prev, "CUSTOM (UTF-8)") == 0);
+
+    char buf[768]{};
     const size_t n = formatSwitchConfig(cfg, buf, sizeof(buf));
     assert(n > 40);
     SwitchSettings rt{};
@@ -162,6 +204,16 @@ int main() {
     assert(rt.gyroSensitivityPct == cfg.gyroSensitivityPct);
     assert(rt.gyroDeadzonePct == cfg.gyroDeadzonePct);
     assert(rt.gyroInvert == cfg.gyroInvert);
+    assert(rt.graphicsPreset == cfg.graphicsPreset);
+    assert(std::strcmp(rt.playerName, cfg.playerName) == 0);
+
+    // Clearing via player_name= restores empty default; graphics=default/ultra parses
+    parseSwitchConfigLine("graphics=default", rt);
+    assert(rt.graphicsPreset == GraphicsPreset::Default);
+    parseSwitchConfigLine("graphics=ultra", rt);
+    assert(rt.graphicsPreset == GraphicsPreset::SwitchUltra);
+    parseSwitchConfigLine("player_name=", rt);
+    assert(rt.playerName[0] == '\0');
 
     // 3. Zero-drift gyro steering math
     GyroSteerInput flat{0.0f, -1.0f, 0.0f, 0.0f};

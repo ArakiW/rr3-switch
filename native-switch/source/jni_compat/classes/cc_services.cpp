@@ -5,6 +5,7 @@
 #include "../jni_internals.h"
 #include "../../eap_port/trace_adapter.h"
 #include "../../../include/rr3/gfx_backend.hpp"
+#include "../../../include/rr3/player_name_patch.hpp"
 #include "cloudcell_defer.h"
 #include "cloudcell_natives.h"
 
@@ -654,6 +655,7 @@ static jstring gp_person_name(JNIEnv *env, jobject) { return env->NewStringUTF("
  * itself declared (()Z), so there is nothing to mis-parse.
  */
 static jboolean gp_initial_phase_complete(JNIEnv *, jobject) {
+    rr3::ensureMemberNameHookInstalled();
     return rr3::gfxCloudcellSocialOk() ? JNI_TRUE : JNI_FALSE;
 }
 static jboolean gp_login_in_progress(JNIEnv *, jobject) { return JNI_FALSE; }

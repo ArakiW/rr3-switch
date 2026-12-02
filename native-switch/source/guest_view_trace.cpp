@@ -534,7 +534,7 @@ struct TrackedShaderEntry {
     uint64_t srcHash;
     uint32_t srcLen;
 };
-constexpr size_t kMaxTrackedShaders = 1024;
+constexpr size_t kMaxTrackedShaders = 2048;
 static TrackedShaderEntry g_trackedShaders[kMaxTrackedShaders]{};
 static size_t g_trackedShaderCount = 0;
 
@@ -636,8 +636,8 @@ constexpr GLenum kGlNumProgramBinaryFormats = 0x87FE;
 constexpr GLenum kGlProgramBinaryRetrievableHint = 0x8257;
 constexpr uint32_t kProgramCacheMagic = 0x31435047u;  // "GPC1"
 constexpr uint32_t kProgramCacheVersion = 1u;
-constexpr size_t kProgramCacheMaxEntries = 1024u;
-constexpr size_t kProgramCacheMaxTotalBytes = 16u * 1024u * 1024u;
+constexpr size_t kProgramCacheMaxEntries = 2048u;
+constexpr size_t kProgramCacheMaxTotalBytes = 32u * 1024u * 1024u;
 constexpr size_t kProgramCacheMaxSingleBytes = 2u * 1024u * 1024u;
 constexpr const char* kProgramCacheDir = "sdmc:/switch/rr3-native-rehost/cache";
 constexpr const char* kProgramCachePath =
@@ -663,7 +663,7 @@ struct TrackedProgramEntry {
     bool uncacheable{};
 };
 
-constexpr size_t kMaxTrackedPrograms = 1024;
+constexpr size_t kMaxTrackedPrograms = 2048;
 TrackedProgramEntry g_trackedPrograms[kMaxTrackedPrograms]{};
 size_t g_trackedProgramCount = 0;
 

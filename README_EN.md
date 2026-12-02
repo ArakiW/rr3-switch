@@ -13,7 +13,7 @@ OS program.
 
 English | [简体中文](README.md)
 
-![Status](https://img.shields.io/badge/status-v0.23.1-brightgreen)
+![Status](https://img.shields.io/badge/status-v0.24.0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch-red)
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -23,16 +23,18 @@ English | [简体中文](README.md)
 
 ## What works right now
 
-**Sub-second boot splash, Simplified Chinese UI and HUD icons, race gameplay with controller/touchscreen/SixAxis gyro, HD Rumble, FMODEx + MP3 `audout` audio, Docked 1080p / Handheld 720p switching, and an in-game currency & Switch settings overlay are ready in `v0.23.1`.**
+**Sub-second boot splash, Simplified Chinese UI and HUD icons, Switch Ultra graphics preset (SimRigTV LODs + 190 shader features + iOS Pro lighting + native 1080p), custom driver profile name patch, controller/touchscreen/SixAxis gyro, HD Rumble, FMODEx + MP3 `audout` audio, and an in-game currency & Switch settings overlay are ready in `v0.24.0`.**
 
 | | |
 |---|---|
 | Tribute boot splash & front end | ✅ (`splash_arakiw.png` presented `< 1 s`; warm-boot cache enabled) |
 | Simplified Chinese UI, fonts & icons | ✅ (JNI refcount / `GlyphVector` pool fix, `r3_symbols.ttf` icon face, Horizon shared font) |
+| Switch Ultra graphics & 1080p view | ✅ (SimRigTV base + `AAA-SimRigTV-MaxEffects.feats` 190 shaders + iOS Pro HDR/Planar/AO/DoF/Shadows; `2:SWITCH` hot-switch) |
+| Custom driver profile name patch | ✅ (`player_name=` in `rr3-switch.conf` or `L + R + -` -> `2:SWITCH` -> `PLAYER NAME` via native `swkbd`) |
 | Car select → multi-series races | ✅ (Le Mans, F1, Formula E, WRC Rally, GT3, NASCAR, Supercars, etc.) |
 | Controller, touchscreen & SixAxis gyro | ✅ (Left stick / gyro tilt steer, `ZR` throttle, `ZL` brake, touchscreen, HD Rumble) |
 | Music and SFX (`FMODEx` + `minimp3` + `audout`) | ✅ (WAV + streaming MP3 mixed into 48 kHz stereo Int16 `audout`; auto-suspends on sleep) |
-| In-game Money Editor & Switch Settings | ✅ (`L + R + -` in main menu: live `R$` / Gold / `M$` edit & save + Switch hardware toggles) |
+| In-game Money Editor & Switch Settings | ✅ (`L + R + -` in main menu: live `R$` / Gold / `M$` edit & save + graphics/profile/hardware toggles) |
 | Resolution & Applet lifecycle | ✅ (Docked `1080p` / Handheld `720p` auto switch, sleep/HOME resume & `swkbd` bridge) |
 | A full lap driven by you, with working lap counter | ✅ |
 
@@ -41,7 +43,7 @@ The feature inventory is recorded in
 
 ## Installing it
 
-1. Download **`rr3-native-rehost.nsp`** (`v0.23.1`: `50,864,344` bytes) from
+1. Download **`rr3-native-rehost.nsp`** (`v0.24.0`: `50,891,480` bytes) from
    [Releases](https://github.com/ArakiW/rr3-switch/releases/latest)
 2. Install it with an NSP installer (DBI / Tinfoil / Awoo / NSz, or hbloader with
    sigpatches). It installs as a title: open it straight from the Home menu
@@ -49,16 +51,16 @@ The feature inventory is recorded in
    volumes (`< 2 GiB` each, FAT32 & exFAT compatible) from your own data pack
    and place them in `/switch/rr3-native-rehost/data/` — see
    **[tools/README-hardware-test.md](tools/README-hardware-test.md)** §10.8
-4. If you prefer NRO over NSP, unpack **`rr3-switch-app-20261130-v0.23.1.zip`**
-   (`99,024,949` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
+4. If you prefer NRO over NSP, unpack **`rr3-switch-app-20261202-v0.24.0.zip`**
+   (`99,075,577` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
    scripts) from the same release over your SD root and launch via Homebrew Launcher
 5. **Controls**:
    - **Driving**: Left Stick (or SixAxis gyro tilt when enabled) to steer, `ZR` throttle, `ZL` brake
    - **Camera / Pause / Popups**: `Y` or `-` cycles camera views, `+` pauses; press `A` / `B` / `ZR` or tap **OK** to dismiss the pre-race Driver Assists dialog
-   - **In-game Switch Menu & Money Editor**: Press **`L + R + -`** on the main menu; use `L` / `R` to switch between **`CURRENCY`** (`R$`, Gold, `M$`, `M$` daily cap reset, `X` max preset, `A` save to profile) and **`SWITCH`** (HD Rumble level & test pulse, gyro steer enable/sensitivity/invert, resolution mode, saved to `rr3-switch.conf`)
+   - **In-game Switch Menu & Money Editor**: Press **`L + R + -`** on the main menu; use `L` / `R` to switch between **`CURRENCY`** (`R$`, Gold, `M$`, `M$` daily cap reset, `X` max preset, `A` save to profile) and **`SWITCH`** (HD Rumble level & test pulse, gyro steer enable/sensitivity/invert, resolution mode, `GRAPHICS` preset, and `PLAYER NAME` `swkbd` editor, saved to `rr3-switch.conf`)
    - **Exiting**: Use the Switch **HOME** button to close normally (`L + R + ZL + ZR + + + -` is emergency exit)
 
-**What the package holds and what it does not** (measured on `v0.23.1` NSP):
+**What the package holds and what it does not** (measured on `v0.24.0` NSP):
 the guest runtime (`libRealRacing3.so`, `libfmodex.so`, `libc++_shared.so`,
 `libNimble.so`), UI fonts, `splash_arakiw.png`, and `.depot` text ARE in
 the package (`36` files over `45,115,260` bytes in RomFS); **the game data (the
@@ -93,8 +95,27 @@ Requires devkitPro devkitA64 and libnx (plus the `Pack-NativeSwitchNsp.ps1` tool
 **Neither build carries the game data**: the seven data volumes are built by the
 user from their own data pack.
 
-## What was fixed recently (`v0.23.1`)
+## What was fixed recently (`v0.24.0`)
 
+- **Signature "Switch Ultra" graphics preset (default on)**: builds on the
+  desktop `SimRigTV.plist` tier, injects the full `190`-entry
+  `AAA-SimRigTV-MaxEffects.feats` shader feature mask (including `SPEC_FLAKES`
+  and `DIRT`), and enables the iOS Pro lighting/material pipeline
+  (`CAR_PLANAR_REFLECTION`, `CAR_AMBIENT_OCCLUSION`, interior + realtime car
+  shadows, HDR post-process & auto-exposure, dynamic env-map blur, depth of
+  field, anisotropic filtering, `2048` livery / `1024` decal & cubemap textures,
+  `AA_LEVEL=4`, `MIPMAP_BIAS=-2.0`, `USE_PBR_WATER`, `USE_PAUSE_BLUR`) while
+  preserving `AndroidHigh`'s safe 2D HUD layout; unlocks native `1920x1080`
+  rendering, adds row 5 `GRAPHICS` (`SWITCH ULTRA` / `IOS PRO` / `STOCK / CFG`)
+  in the `2:SWITCH` menu, and doubles shader/program cache capacity (`2048`
+  entries / `32 MiB`).
+- **Custom driver profile name patch**: intercepts the guest profile name
+  getter and reads UTF-8 `player_name=` from `rr3-switch.conf` (falling back to
+  stock `Guest` when blank), with live editing via row 6 `PLAYER NAME` in the
+  `2:SWITCH` menu using native Horizon `swkbd`.
+- **New Switch Home icon & adaptive NSP WSL packaging**: updates `icon.jpg` /
+  `icon.bmp` with the custom Switch Real Racing 3 artwork and adds automatic
+  runnable WSL distro detection (`-WslDistro`) to `tools/Pack-NativeSwitchNsp.ps1`.
 - **FMODEx audio mixer + streaming MP3 (`minimp3`) -> Horizon `audout`**:
   added WAV mixing and streaming MP3 playback outputting 48 kHz stereo Int16 PCM
   via `0x1000`-aligned `audout` buffers, with automatic suspend/mute on sleep or HOME.
@@ -105,28 +126,25 @@ user from their own data pack.
   `usleep` throttle at `0x12af100`.
 - **Sub-second boot splash, warm-boot cache & stutter cleanup**: `presentEarlyBootSplash()`
   renders `romfs:/ui/splash_arakiw.png` (`< 1 s`), pre-merges local updates with
-  warm-boot stamps and `stat` caches, distributes worker pthreads across CPU cores
-  via `svcSetThreadCoreMask`, stops periodic USB HID rescans and unconditional UI
-  tree scans, and gates verbose per-call logging behind `rr3-gfx.conf`.
-- **Native Switch features & live Money Editor (`L + R + -`)**: added Auto
-  Docked `1080p` / Handheld `720p` resolution switching, telemetry-driven HD Rumble,
-  zero-drift SixAxis gyro steering, `swkbd` keyboard bridge, `Y`/`-` camera &
-  `+` pause HUD shortcuts, Driver Assists dismiss, `R$`/`Gold`/`M$` live profile
-  editor, and `npdmtool`-built CFW `main.npdm` (`0x4b`/`0x4c` CodeMemory SVCs,
-  `0x200000` SdCard FAH, NACP `VideoCapture=Disable`).
+  warm-boot stamps and `stat` caches, distributes worker pthreads across CPU cores,
+  and adds the `L + R + -` currency & Switch hardware settings overlay.
 
 <details>
-<summary>Verification & build measurements for v0.23.1</summary>
+<summary>Verification & build measurements for v0.24.0</summary>
 
 - **NSP & RomFS verification** (`tools/verify-nsp-romfs.py`): `rr3-native-rehost.nsp`
-  is `50,864,344` bytes; Program NCA section 1 holds a `45,118,396`-byte RomFS
+  is `50,891,480` bytes; Program NCA section 1 holds a `45,118,396`-byte RomFS
   image with **`36` files / `45,115,260` bytes**, matching `native-switch/romfs/`
   byte-for-byte.
-- **Host & contract test suite** (`native-switch/tests/test_*.py`): **73 run, 0 failed**
-  (covering mock `audout`, FMOD mixer PCM, streaming `minimp3`, `switch_platform`
-  C++ tests, `guest_currency` C++ parser/clamp tests, JNI/GlyphVector pooling,
-  fast-boot caching, and stutter gates).
+- **Host & contract test suite** (`native-switch/tests/test_*.py` + C++ host tests): **73 run, 0 failed**
+  (covering `Switch Ultra` / `iOS Pro` profile & 190-feature `.feats` composition,
+  `player_name` contract, `switch_platform`, `guest_currency`, mock `audout`, FMOD mixer PCM,
+  streaming `minimp3`, JNI/GlyphVector pooling, fast-boot caching, and stutter gates).
 - **Cloudcell JNI symbols** (`tools/check-cc-symbols.py`): **38 resolved, 16 known-absent, 0 unexpected**.
+- **Eden 1080p `Switch Ultra` smoke run**: verified `1920x1080` docked NWindow view,
+  `SwitchUltra` `.plist` (`6808/6808` B, 42 overrides) and `AAA-SimRigTV-MaxEffects.feats`
+  (`10409/10409` B) substitution, `player_name` hook installation, 2,399 frames / 22,941
+  draws with zero shader compile/link errors or unmapped memory faults.
 - Earlier hardware crash, condition-variable, pursuit, and texture logs remain documented in [docs/OPEN-ISSUES.md](docs/OPEN-ISSUES.md).
 
 </details>
@@ -170,7 +188,7 @@ own data pack. See [NOTICE.md](NOTICE.md).
 
 - **[ArakiW](https://github.com/ArakiW)** — Project creator & maintainer
 - **Claude** (`@claude`) — Early reverse engineering, frame-loop & shim integration
-- **Antigravity / Gemini** (Google DeepMind, `@gemini-code-assist`) — `v0.23.1` audio backend, boot splash, controls & currency overlay, showcase assets & release maintenance
+- **Antigravity / Gemini** (Google DeepMind, `@gemini-code-assist`) — `v0.23.1–v0.24.0` audio backend, boot splash, Switch Ultra graphics & custom profile name, controls & currency overlay, icon/showcase assets & release maintenance
 
 ## Acknowledgements
 

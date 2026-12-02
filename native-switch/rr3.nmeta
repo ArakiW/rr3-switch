@@ -53,7 +53,7 @@
             <Language>AmericanEnglish</Language>
             <IconPath>@SDK_SAMPLE_ICON@</IconPath>
         </Icon>
-        <DisplayVersion>0.23.1</DisplayVersion>
+        <DisplayVersion>0.24.0</DisplayVersion>
         <StartupUserAccount>None</StartupUserAccount>
         <UserAccountSwitchLock>Disable</UserAccountSwitchLock>
         <Screenshot>Allow</Screenshot>

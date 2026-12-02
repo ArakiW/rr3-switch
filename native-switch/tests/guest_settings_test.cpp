@@ -347,6 +347,123 @@ int main(int argc, char** argv) {
               "an empty path is not a plist");
         check(!rr3::guestProfileLeafIsPlist(nullptr),
               "a null path is not a plist");
+        check(rr3::guestProfileLeafIsFeats("AndroidHigh.feats"),
+              "a feats leaf with stem is recognised");
+        check(!rr3::guestProfileLeafIsFeats(".feats"),
+              "bare .feats missing-id probe is excluded");
+    }
+
+    // ---- 10. SwitchUltra preset, UI-layout preservation & .feats ----------
+    {
+        check(std::strcmp(rr3::guestSettingsProfileForTier("ultra"),
+                          "SimRigTV") == 0,
+              "the 'ultra' tier selects SimRigTV base");
+        check(std::strcmp(rr3::guestSettingsShaderFeaturesForTier("ultra"),
+                          "AAA-SimRigTV-MaxEffects") == 0,
+              "the 'ultra' tier selects MaxEffects shader features");
+        check(std::strcmp(rr3::guestSettingsProfileForTier("ios"),
+                          "iPad6,8") == 0,
+              "the 'ios' tier selects iPad6,8 base");
+
+        const char* kDonorProfile =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\">\n"
+            "  <dict>\n"
+            "    <key>PLIST_IDENTIFIER</key><string>SimRigTV</string>\n"
+            "    <key>EXPECTED_SCREEN_WIDTH</key><integer>1920</integer>\n"
+            "    <key>EXPECTED_SCREEN_HEIGHT</key><integer>1080</integer>\n"
+            "    <key>GUI_LAYOUT_EXTENSION</key><string>_1024x768</string>\n"
+            "    <key>HIGH_RES_MENU</key><true/>\n"
+            "    <key>FONT_PAGE_SIZE</key><integer>2048</integer>\n"
+            "    <key>AA_LEVEL</key><integer>0</integer>\n"
+            "    <key>MIPMAP_BIAS</key><real>0.0</real>\n"
+            "    <key>CUBE_MAP_DIMENSIONS</key><integer>512</integer>\n"
+            "    <key>CUSTOMISATION_LIVERY_TEXTURE_SIZE</key><integer>1024</integer>\n"
+            "    <key>USE_ANISOTROPIC_FILTERING</key><false/>\n"
+            "    <key>ENV_MAP_HDR</key><false/>\n"
+            "    <key>CAR_PLANAR_REFLECTION</key><false/>\n"
+            "    <key>USE_HDR_POST_PROCESS</key><false/>\n"
+            "    <key>DEVICE_DESCRIPTION</key><string>Original</string>\n"
+            "  </dict>\n"
+            "</plist>\n";
+
+        const std::string reqXml =
+            std::string(kProfileTemplate) + std::string(420, ' ');
+        const std::vector<unsigned char> reqCipher =
+            encryptString(reqXml);
+        const std::vector<unsigned char> baseCipher =
+            encryptString(kDonorProfile);
+
+        rr3::GuestSettings ultra;
+        ultra.loaded = true;
+        ultra.switchUltraMode = true;
+        ultra.keepSafeUiLayout = true;
+        ultra.count = 1;
+        // User override in rr3-settings.txt applies AFTER SwitchUltra table.
+        std::snprintf(ultra.items[0].key, sizeof(ultra.items[0].key), "%s",
+                      "AA_LEVEL");
+        std::snprintf(ultra.items[0].value, sizeof(ultra.items[0].value), "%s",
+                      "2");
+
+        std::string ultraOut;
+        rr3::GuestSettingsResult ultraRes;
+        check(rr3::guestSettingsComposeProfile(
+                  ultra, reqCipher.data(), reqCipher.size(), baseCipher.data(),
+                  baseCipher.size(), ultraOut, ultraRes),
+              "SwitchUltra compose succeeds across differing donor/req sizes");
+        check(ultraOut.size() == reqCipher.size(),
+              "SwitchUltra keeps exact requested record size");
+
+        const std::string plainUltra = decryptBytes(
+            std::vector<unsigned char>(ultraOut.begin(), ultraOut.end()));
+        rr3::GuestProfileKey parsed[32];
+        const int nParsed = rr3::guestProfileParse(plainUltra, parsed, 32);
+        std::string gotLayout, gotHdr, gotAf, gotAa, gotLivery;
+        for (int i = 0; i < nParsed; ++i) {
+            if (std::strcmp(parsed[i].key, "GUI_LAYOUT_EXTENSION") == 0)
+                gotLayout = parsed[i].value;
+            if (std::strcmp(parsed[i].key, "ENV_MAP_HDR") == 0)
+                gotHdr = parsed[i].value;
+            if (std::strcmp(parsed[i].key, "USE_ANISOTROPIC_FILTERING") == 0)
+                gotAf = parsed[i].value;
+            if (std::strcmp(parsed[i].key, "AA_LEVEL") == 0)
+                gotAa = parsed[i].value;
+            if (std::strcmp(parsed[i].key, "CUSTOMISATION_LIVERY_TEXTURE_SIZE") == 0)
+                gotLivery = parsed[i].value;
+        }
+        check(gotLayout == "_480x320",
+              "SwitchUltra preserves safe UI layout from requested profile");
+        check(gotHdr == "true" && gotAf == "true" && gotLivery == "2048",
+              "SwitchUltra applies HDR, AF, and 2048 livery upgrades");
+        check(gotAa == "2",
+              "explicit rr3-settings.txt override wins over SwitchUltra preset");
+
+        // Shader features (.feats) compose + length fitting
+        const char* kReqFeats =
+            "<ShaderFeatures>\n  <Device name=\"AndroidHigh\">\n"
+            "    <Key>SPEC_FLAKES</Key>\n    <Value>false</Value>\n"
+            "  </Device>\n</ShaderFeatures>\n";
+        const char* kBaseFeats =
+            "<ShaderFeatures>\n<Device name=\"AndroidHigh\">\n"
+            "<Key>SPEC_FLAKES</Key>\n<Value>true</Value>\n"
+            "</Device>\n</ShaderFeatures>\n";
+        const std::vector<unsigned char> reqFeatsCipher = encryptString(kReqFeats);
+        const std::vector<unsigned char> baseFeatsCipher = encryptString(kBaseFeats);
+        std::string featsOut;
+        rr3::GuestSettingsResult featsRes;
+        std::snprintf(ultra.shaderFeatures, sizeof(ultra.shaderFeatures), "%s",
+                      "AAA-SimRigTV-MaxEffects");
+        check(rr3::guestSettingsComposeShaderFeatures(
+                  ultra, reqFeatsCipher.data(), reqFeatsCipher.size(),
+                  baseFeatsCipher.data(), baseFeatsCipher.size(), featsOut,
+                  featsRes),
+              "shader features compose succeeds");
+        check(featsOut.size() == reqFeatsCipher.size(),
+              "shader features preserve requested record size");
+        const std::string plainFeats = decryptBytes(
+            std::vector<unsigned char>(featsOut.begin(), featsOut.end()));
+        check(plainFeats.find("<Value>true</Value>") != std::string::npos,
+              "shader features carry enabled donor values");
     }
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

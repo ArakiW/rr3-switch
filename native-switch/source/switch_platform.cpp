@@ -4,6 +4,7 @@
 #include "rr3/fmod_audout.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/jni_bridge.hpp"
+#include "rr3/player_name_patch.hpp"
 #include "rr3/recovery_guard.hpp"
 
 #include <switch.h>
@@ -80,7 +81,7 @@ void loadSettingsFromDisk() {
 }
 
 void saveSettingsToDisk() {
-    char buf[512];
+    char buf[768];
     const size_t len =
         platform::formatSwitchConfig(g_settings, buf, sizeof(buf));
     if (len == 0) {
@@ -300,6 +301,54 @@ void onAppletHookCallback(AppletHookType hook, void* /*param*/) {
     }
 }
 
+Result runModalSwkbd(const char* headerText, const char* subText,
+                     const char* initialText, int maxLength,
+                     int minLength, bool isPassword,
+                     char* outBuf, size_t outBufSize) {
+    if (outBuf == nullptr || outBufSize == 0) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    std::snprintf(outBuf, outBufSize, "%s",
+                  initialText != nullptr ? initialText : "");
+
+    sendZeroVibrationNow();
+    audout::setSuspended(true);
+
+    SwkbdConfig kbd{};
+    Result rc = swkbdCreate(&kbd, 0);
+    if (R_SUCCEEDED(rc)) {
+        if (isPassword) {
+            swkbdConfigMakePresetPassword(&kbd);
+        } else {
+            swkbdConfigMakePresetDefault(&kbd);
+        }
+        swkbdConfigSetHeaderText(
+            &kbd, (headerText != nullptr && headerText[0] != '\0')
+                      ? headerText
+                      : "Real Racing 3");
+        if (subText != nullptr && subText[0] != '\0') {
+            swkbdConfigSetSubText(&kbd, subText);
+        }
+        swkbdConfigSetOkButtonText(&kbd, "OK");
+        if (initialText != nullptr && initialText[0] != '\0') {
+            swkbdConfigSetInitialText(&kbd, initialText);
+        }
+        if (minLength >= 0) {
+            swkbdConfigSetStringLenMin(&kbd, static_cast<u32>(minLength));
+        }
+        const u32 maxLen =
+            (maxLength > 0 && maxLength < 250)
+                ? static_cast<u32>(maxLength)
+                : 64u;
+        swkbdConfigSetStringLenMax(&kbd, maxLen);
+        rc = swkbdShow(&kbd, outBuf, outBufSize);
+        swkbdClose(&kbd);
+    }
+
+    audout::setSuspended(g_isSuspended.load(std::memory_order_acquire));
+    return rc;
+}
+
 }  // namespace
 
 void initSwitchPlatform() {
@@ -308,6 +357,7 @@ void initSwitchPlatform() {
     }
     g_initialized = true;
     loadSettingsFromDisk();
+    setCustomPlayerName(g_settings.playerName);
 
     const bool docked =
         (appletGetOperationMode() == AppletOperationMode_Console);
@@ -362,6 +412,9 @@ const platform::SwitchSettings& switchPlatformSettings() {
 void updateSwitchPlatformSettings(const platform::SwitchSettings& settings,
                                   bool saveToDisk) {
     g_settings = settings;
+    platform::sanitizePlayerName(settings.playerName, g_settings.playerName,
+                                 sizeof(g_settings.playerName));
+    setCustomPlayerName(g_settings.playerName);
     g_settings.gyroSensitivityPct =
         platform::clampInt(g_settings.gyroSensitivityPct, 40, 200);
     g_settings.gyroDeadzonePct =
@@ -381,20 +434,30 @@ void resolveSwitchStartupSurfaceSize(int* outWidth, int* outHeight) {
     if (!g_initialized) {
         initSwitchPlatform();
     }
-    // Explicit rr3-screen.txt override takes priority when set.
-    const int overrideW = gfxViewWidthOverride();
-    const int overrideH = gfxViewHeightOverride();
-    if (overrideW > 0 && overrideH > 0 && overrideW <= 1920 &&
-        overrideH <= 1080) {
-        if (outWidth != nullptr) *outWidth = overrideW;
-        if (outHeight != nullptr) *outHeight = overrideH;
-        return;
-    }
     const bool docked =
         (appletGetOperationMode() == AppletOperationMode_Console);
     g_isDocked.store(docked, std::memory_order_release);
+    int reqW = 1280;
+    int reqH = 720;
     platform::resolveTargetSurfaceSize(g_settings.resolutionMode, docked,
-                                       outWidth, outHeight);
+                                       &reqW, &reqH);
+    // Only let rr3-screen.txt override when Auto is running handheld without
+    // a TV 1080p switch, or when rr3-screen.txt specifies a custom test size.
+    const int overrideW = gfxViewWidthOverride();
+    const int overrideH = gfxViewHeightOverride();
+    if (overrideW > 0 && overrideH > 0 && overrideW <= 1920 &&
+        overrideH <= 1080 &&
+        ((g_settings.resolutionMode == platform::ResolutionMode::Auto &&
+          !docked) ||
+         overrideW != 1280 || overrideH != 720)) {
+        if (g_settings.resolutionMode != platform::ResolutionMode::Res1080p &&
+            g_settings.resolutionMode != platform::ResolutionMode::Res720p) {
+            reqW = overrideW;
+            reqH = overrideH;
+        }
+    }
+    if (outWidth != nullptr) *outWidth = reqW;
+    if (outHeight != nullptr) *outHeight = reqH;
 }
 
 bool switchPlatformIsDocked() {
@@ -669,35 +732,10 @@ bool serviceSwitchKeyboardRequest(void* jniEnv, void* activityObject,
     g_kbdReq.active = true;
     mutexUnlock(&g_kbdMutex);
 
-    sendZeroVibrationNow();
-    audout::setSuspended(true);
-
     char rawOut[256]{};
-    std::snprintf(rawOut, sizeof(rawOut), "%s", req.initialText);
-
-    SwkbdConfig kbd{};
-    Result rc = swkbdCreate(&kbd, 0);
-    if (R_SUCCEEDED(rc)) {
-        if (req.isPassword) {
-            swkbdConfigMakePresetPassword(&kbd);
-        } else {
-            swkbdConfigMakePresetDefault(&kbd);
-        }
-        swkbdConfigSetHeaderText(&kbd, "Real Racing 3");
-        swkbdConfigSetOkButtonText(&kbd, "OK");
-        if (req.initialText[0] != '\0') {
-            swkbdConfigSetInitialText(&kbd, req.initialText);
-        }
-        const u32 maxLen =
-            (req.maxLength > 0 && req.maxLength < 250)
-                ? static_cast<u32>(req.maxLength)
-                : 64u;
-        swkbdConfigSetStringLenMax(&kbd, maxLen);
-        rc = swkbdShow(&kbd, rawOut, sizeof(rawOut));
-        swkbdClose(&kbd);
-    }
-
-    audout::setSuspended(g_isSuspended.load(std::memory_order_acquire));
+    const Result rc = runModalSwkbd(
+        "Real Racing 3", nullptr, req.initialText, req.maxLength, -1,
+        req.isPassword, rawOut, sizeof(rawOut));
 
     char filtered[256]{};
     const char* src = R_SUCCEEDED(rc) ? rawOut : req.initialText;
@@ -734,6 +772,22 @@ bool serviceSwitchKeyboardRequest(void* jniEnv, void* activityObject,
                   static_cast<unsigned>(std::strlen(filtered)));
     appendGuestBootLine(kSwitchLogPath, "swkbd-done", frame, req.callbackPtr,
                         diag);
+    return true;
+}
+
+bool promptSwitchTextInput(const char* headerText, const char* subText,
+                           char* inOutText, size_t outSize, int maxLength) {
+    if (inOutText == nullptr || outSize == 0) {
+        return false;
+    }
+    char rawOut[256]{};
+    const Result rc = runModalSwkbd(
+        headerText, subText, inOutText, maxLength, 0, false,
+        rawOut, sizeof(rawOut));
+    if (R_FAILED(rc)) {
+        return false;
+    }
+    platform::sanitizePlayerName(rawOut, inOutText, outSize);
     return true;
 }
 

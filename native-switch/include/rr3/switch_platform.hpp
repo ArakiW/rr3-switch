@@ -24,6 +24,12 @@ enum class RumbleLevel : int {
     High = 3,
 };
 
+enum class GraphicsPreset : int {
+    Default = 0,     // Keep stock AndroidHigh + rr3-settings.txt overrides only
+    IosPro = 1,      // iPad6,8 iOS Pro lighting/HDR/planar/shadows + AF + 4x MSAA
+    SwitchUltra = 2, // Signature Switch Ultra: SimRigTV A-LOD + 2048 livery + 190/190 shaders + HDR/Planar/AO/DoF + 4x MSAA
+};
+
 struct SwitchSettings {
     ResolutionMode resolutionMode{ResolutionMode::Auto};
     RumbleLevel rumbleLevel{RumbleLevel::Medium};
@@ -31,7 +37,91 @@ struct SwitchSettings {
     int gyroSensitivityPct{100};  // 40..200
     int gyroDeadzonePct{4};       // 0..20
     bool gyroInvert{false};
+    GraphicsPreset graphicsPreset{GraphicsPreset::SwitchUltra};
+    char playerName[64]{};        // Custom UTF-8 profile name (empty = Guest default)
 };
+
+inline size_t sanitizePlayerName(const char* raw, char* out, size_t outSize) {
+    if (out == nullptr || outSize == 0) return 0;
+    out[0] = '\0';
+    if (raw == nullptr) return 0;
+
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
+        ++raw;
+    }
+    const size_t rawLen = std::strlen(raw);
+    size_t trimEnd = rawLen;
+    while (trimEnd > 0 &&
+           std::isspace(static_cast<unsigned char>(raw[trimEnd - 1]))) {
+        --trimEnd;
+    }
+
+    size_t dst = 0;
+    for (size_t i = 0; i < trimEnd && dst + 1 < outSize; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c < 0x20u || c == 0x7Fu) {
+            continue;
+        }
+        out[dst++] = static_cast<char>(c);
+    }
+    // Avoid truncating mid-UTF-8 codepoint if the buffer filled up.
+    if (dst > 0 && trimEnd > 0 && dst + 1 == outSize) {
+        const unsigned char last = static_cast<unsigned char>(out[dst - 1]);
+        if ((last & 0x80u) != 0u) {
+            size_t seqStart = dst - 1;
+            while (seqStart > 0 &&
+                   (static_cast<unsigned char>(out[seqStart]) & 0xC0u) == 0x80u) {
+                --seqStart;
+            }
+            const unsigned char lead =
+                static_cast<unsigned char>(out[seqStart]);
+            size_t expected = 1;
+            if ((lead & 0xE0u) == 0xC0u) expected = 2;
+            else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+            else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+            if (dst - seqStart < expected) {
+                dst = seqStart;
+            }
+        }
+    }
+    while (dst > 0 &&
+           std::isspace(static_cast<unsigned char>(out[dst - 1]))) {
+        --dst;
+    }
+    out[dst] = '\0';
+    return dst;
+}
+
+inline void formatPlayerNameAsciiPreview(const char* utf8, char* out,
+                                         size_t outSize) {
+    if (out == nullptr || outSize == 0) return;
+    if (utf8 == nullptr || utf8[0] == '\0') {
+        std::snprintf(out, outSize, "%s", "DEFAULT (GUEST)");
+        return;
+    }
+    bool asciiOnly = true;
+    size_t len = 0;
+    for (; utf8[len] != '\0'; ++len) {
+        const unsigned char c = static_cast<unsigned char>(utf8[len]);
+        if (c < 0x20u || c > 0x7Eu) {
+            asciiOnly = false;
+        }
+    }
+    if (!asciiOnly) {
+        std::snprintf(out, outSize, "%s", "CUSTOM (UTF-8)");
+        return;
+    }
+    constexpr size_t kMaxShown = 18;
+    if (len <= kMaxShown || outSize <= 5) {
+        const size_t copyLen = (len < outSize - 1) ? len : (outSize - 1);
+        std::memcpy(out, utf8, copyLen);
+        out[copyLen] = '\0';
+        return;
+    }
+    const size_t keep = (outSize - 4 < 15) ? (outSize - 4) : 15;
+    std::memcpy(out, utf8, keep);
+    std::memcpy(out + keep, "...", 4);
+}
 
 inline int clampInt(int v, int lo, int hi) {
     if (v < lo) return lo;
@@ -80,6 +170,24 @@ inline const char* rumbleLevelDisplayName(RumbleLevel lvl) {
         case RumbleLevel::High: return "HIGH";
         case RumbleLevel::Medium:
         default: return "MEDIUM";
+    }
+}
+
+inline const char* graphicsPresetName(GraphicsPreset preset) {
+    switch (preset) {
+        case GraphicsPreset::Default: return "default";
+        case GraphicsPreset::IosPro: return "ios";
+        case GraphicsPreset::SwitchUltra:
+        default: return "ultra";
+    }
+}
+
+inline const char* graphicsPresetDisplayName(GraphicsPreset preset) {
+    switch (preset) {
+        case GraphicsPreset::Default: return "STOCK / CFG";
+        case GraphicsPreset::IosPro: return "IOS PRO";
+        case GraphicsPreset::SwitchUltra:
+        default: return "SWITCH ULTRA";
     }
 }
 
@@ -143,6 +251,30 @@ inline void parseSwitchConfigLine(const char* line, SwitchSettings& cfg) {
     while (*val != '\0' && std::isspace(static_cast<unsigned char>(*val))) {
         ++val;
     }
+    if (std::strcmp(key, "player_name") == 0 ||
+        std::strcmp(key, "driver_name") == 0 ||
+        std::strcmp(key, "username") == 0 ||
+        std::strcmp(key, "name") == 0) {
+        size_t len = std::strlen(val);
+        while (len > 0 && (val[len - 1] == '\r' || val[len - 1] == '\n' ||
+                           std::isspace(static_cast<unsigned char>(val[len - 1])))) {
+            --len;
+        }
+        if (len >= 2 &&
+            ((val[0] == '"' && val[len - 1] == '"') ||
+             (val[0] == '\'' && val[len - 1] == '\''))) {
+            ++val;
+            len -= 2;
+        }
+        char rawName[128]{};
+        if (len >= sizeof(rawName)) {
+            len = sizeof(rawName) - 1;
+        }
+        std::memcpy(rawName, val, len);
+        rawName[len] = '\0';
+        sanitizePlayerName(rawName, cfg.playerName, sizeof(cfg.playerName));
+        return;
+    }
     char vbuf[48]{};
     size_t vlen = 0;
     while (val[vlen] != '\0' && val[vlen] != '#' && val[vlen] != ';' &&
@@ -194,6 +326,22 @@ inline void parseSwitchConfigLine(const char* line, SwitchSettings& cfg) {
         cfg.gyroDeadzonePct = clampInt(parsed, 0, 20);
     } else if (std::strcmp(key, "gyro_invert") == 0) {
         cfg.gyroInvert = parseSwitchBool(vbuf);
+    } else if (std::strcmp(key, "graphics") == 0 ||
+               std::strcmp(key, "quality") == 0 ||
+               std::strcmp(key, "gfx_preset") == 0) {
+        if (std::strcmp(vbuf, "default") == 0 ||
+            std::strcmp(vbuf, "stock") == 0 ||
+            std::strcmp(vbuf, "auto") == 0 ||
+            std::strcmp(vbuf, "high") == 0) {
+            cfg.graphicsPreset = GraphicsPreset::Default;
+        } else if (std::strcmp(vbuf, "ios") == 0 ||
+                   std::strcmp(vbuf, "ipad") == 0 ||
+                   std::strcmp(vbuf, "iphone") == 0 ||
+                   std::strcmp(vbuf, "pro") == 0) {
+            cfg.graphicsPreset = GraphicsPreset::IosPro;
+        } else {
+            cfg.graphicsPreset = GraphicsPreset::SwitchUltra;
+        }
     }
 }
 
@@ -209,13 +357,17 @@ inline size_t formatSwitchConfig(const SwitchSettings& cfg, char* buf,
         "gyro=%s\n"
         "gyro_sensitivity=%d\n"
         "gyro_deadzone=%d\n"
-        "gyro_invert=%d\n",
+        "gyro_invert=%d\n"
+        "graphics=%s\n"
+        "player_name=%s\n",
         resolutionModeName(cfg.resolutionMode),
         rumbleLevelName(cfg.rumbleLevel),
         cfg.gyroEnabled ? "on" : "off",
         clampInt(cfg.gyroSensitivityPct, 40, 200),
         clampInt(cfg.gyroDeadzonePct, 0, 20),
-        cfg.gyroInvert ? 1 : 0);
+        cfg.gyroInvert ? 1 : 0,
+        graphicsPresetName(cfg.graphicsPreset),
+        cfg.playerName);
     if (n < 0) {
         buf[0] = '\0';
         return 0;
@@ -454,5 +606,7 @@ void cancelSwitchKeyboardRequest();
 bool switchKeyboardActive();
 bool serviceSwitchKeyboardRequest(void* jniEnv, void* activityObject,
                                   unsigned long long frame);
+bool promptSwitchTextInput(const char* headerText, const char* subText,
+                           char* inOutText, size_t outSize, int maxLength);
 
 }  // namespace rr3

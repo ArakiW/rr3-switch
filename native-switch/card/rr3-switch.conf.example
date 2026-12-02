@@ -24,3 +24,13 @@ gyro_deadzone=4
 
 # Invert gyro steering direction (0 or 1)
 gyro_invert=0
+
+# Signature graphics preset (applied on launch):
+#   ultra   = Switch Ultra (SimRigTV A-LOD + 2048 livery + 1024 cubemap + AF +
+#             MIPMAP -2 + 4x MSAA + iOS/Pro HDR/Planar/AO/DoF/Shadows + 190 shaders) [default]
+#   ios     = iOS Pro (iPad6,8 HDR/Planar/AO/DoF/Shadows + AF + 4x MSAA)
+#   default = Stock AndroidHigh (customizable via rr3-settings.txt only)
+graphics=ultra
+
+# Custom driver profile name (UTF-8 supported, leave blank for default Guest)
+player_name=

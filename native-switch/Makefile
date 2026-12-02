@@ -19,7 +19,8 @@ ROMFS_IMAGE := rr3.romfs
 ROMFS_FILES := $(shell find $(ROMFS) -type f)
 APP_TITLE   := RR3 Native Rehost
 APP_AUTHOR  := Native Port Lab
-APP_VERSION := 0.23.1
+APP_VERSION := 0.24.0
+APP_ICON    := $(TOPDIR)/icon.jpg
 
 # THE NSP PACKAGE.
 #
@@ -126,7 +127,7 @@ else
 
 DEPENDS := $(OFILES:.o=.d)
 
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp ../$(ROMFS_IMAGE)
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp ../$(ROMFS_IMAGE) $(APP_ICON)
 $(OUTPUT).elf: $(OFILES)
 
 -include $(DEPENDS)

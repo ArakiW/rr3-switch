@@ -102,6 +102,7 @@ bool guestProfileDecrypt(const unsigned char* cipher, size_t length,
 // The rule the length arithmetic has to keep: the suffix is six bytes, so
 // the offset is length - 6, and the guard is length >= 6.
 bool guestProfileLeafIsPlist(const char* path);
+bool guestProfileLeafIsFeats(const char* path);
 
 // ---------------------------------------------------------------------------
 // THE SETTINGS FILE
@@ -129,6 +130,13 @@ struct GuestSettings {
     // does not name one, which means "the profile the guest asks for", and
     // the port measures that to be AndroidHigh.plist.
     char target[64]{};
+    // Optional shader feature manifest base ("AAA-SimRigTV-MaxEffects",
+    // "iPad6,8", "SimRigTV", ...). Empty leaves the default feats untouched.
+    char shaderFeatures[64]{};
+    // Signature preset flags filled by tier/platform settings.
+    bool switchUltraMode{false};
+    bool iosProMode{false};
+    bool keepSafeUiLayout{false};
     // How many of the settings are explicit overrides of a guest key.
     int overrides{0};
     bool loaded{false};
@@ -158,6 +166,7 @@ bool guestSettingsLoad(const char* path, GuestSettings& out);
 //
 // Returns an empty string when the tier is not one of these.
 const char* guestSettingsProfileForTier(const char* tier);
+const char* guestSettingsShaderFeaturesForTier(const char* tier);
 
 // The guest key a PS Vita spelling stands for, or null when the key is not an
 // alias (in which case the key IS a guest key and is used as it is).
@@ -235,5 +244,16 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
                                   size_t baseLength,
                                   std::string& out,
                                   GuestSettingsResult& result);
+
+// Decrypts/fits/re-encrypts a `<ShaderFeatures>` XML document (`.feats`) using
+// the guest's cipher and fixed record byte length so shader feature tables stay
+// aligned with the active device quality preset.
+bool guestSettingsComposeShaderFeatures(const GuestSettings& settings,
+                                         const unsigned char* requestedCipher,
+                                         size_t requestedLength,
+                                         const unsigned char* baseCipher,
+                                         size_t baseLength,
+                                         std::string& out,
+                                         GuestSettingsResult& result);
 
 }  // namespace rr3

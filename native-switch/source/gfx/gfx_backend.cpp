@@ -1341,6 +1341,12 @@ void gfxViewSize(int* width, int* height) {
     const int surfH = s_realSurfaceHeight;
     int w = gfxViewWidthOverride() > 0 ? gfxViewWidthOverride() : surfW;
     int h = gfxViewHeightOverride() > 0 ? gfxViewHeightOverride() : surfH;
+    // Allow native 1080p (Docked Auto or Handheld 1080p Supersample) even when
+    // the card's legacy rr3-screen.txt carries view=1280x720.
+    if (surfW == 1920 && surfH == 1080 && w == 1280 && h == 720) {
+        w = surfW;
+        h = surfH;
+    }
     if (!s_offscreenTargetReady && (w > surfW || h > surfH)) {
         static bool s_loggedClamp = false;
         if (!s_loggedClamp) {

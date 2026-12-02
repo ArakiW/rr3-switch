@@ -82,7 +82,9 @@ param(
     [string]$SdkRoot = '',
     [string]$Packer = '',
     [string]$Keyset = '',
-    [string]$RomfsDir = ''
+    [string]$RomfsDir = '',
+    [string]$IconPath = '',
+    [string]$WslDistro = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -125,11 +127,21 @@ if ($Keyset -eq '') {
     }
 }
 
+if ($IconPath -eq '') {
+    $repoIcon = Join-Path $native 'icon.bmp'
+    if (Test-Path -LiteralPath $repoIcon -PathType Leaf) {
+        $IconPath = $repoIcon
+    }
+    else {
+        $IconPath = Join-Path $SdkRoot 'Resources\SpecFiles\NintendoSDK_Application.bmp'
+    }
+}
+
 foreach ($required in @(
     (Join-Path $SdkRoot 'Tools\CommandLineTools\AuthoringTool\AuthoringTool.exe'),
     (Join-Path $SdkRoot 'Tools\CommandLineTools\MakeMeta\MakeMeta.exe'),
     (Join-Path $SdkRoot 'Resources\SpecFiles\Desc\NX-NXFP2-a64\Application.autogen.desc'),
-    (Join-Path $SdkRoot 'Resources\SpecFiles\NintendoSDK_Application.bmp'),
+    $IconPath,
     $Packer, $Keyset, (Join-Path $native 'rr3-native-rehost.elf'),
     (Join-Path $native 'rr3.nmeta'),
     (Join-Path $native 'rr3-cfw-npdm.json'))) {
@@ -170,15 +182,13 @@ foreach ($dir in @('meta', 'code', 'out', 'control', 'cfw')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $stage $dir) | Out-Null
 }
 
-# The .nmeta's IconPath is a MARKER here, and it is resolved to the SDK's own
-# sample icon in the staged copy only.  The repository's copy stays
-# machine-independent.
+# The .nmeta's IconPath is a MARKER here, and it is resolved in the staged
+# copy only (defaulting to native-switch\icon.bmp when present, else the SDK's
+# sample icon) so rr3.nmeta stays machine-independent.
 $metaSource = Join-Path $native 'rr3.nmeta'
 $metaStaged = Join-Path $stage 'meta\rr3.nmeta'
 $metaText = [System.IO.File]::ReadAllText($metaSource)
-$metaText = $metaText.Replace(
-    '@SDK_SAMPLE_ICON@',
-    (Join-Path $SdkRoot 'Resources\SpecFiles\NintendoSDK_Application.bmp'))
+$metaText = $metaText.Replace('@SDK_SAMPLE_ICON@', $IconPath)
 [System.IO.File]::WriteAllText($metaStaged, $metaText, (New-Object System.Text.UTF8Encoding($false)))
 
 $env:NINTENDO_SDK_ROOT = $SdkRoot
@@ -314,21 +324,6 @@ function Convert-ToWslPath([string]$windowsPath) {
     return '/mnt/' + $full.Substring(0, 1).ToLower() + '/' + $full.Substring(3).Replace('\', '/')
 }
 
-$argv = @(
-    '-d', 'Ubuntu',
-    '--cd', (Convert-ToWslPath $cfw),
-    '--exec', (Convert-ToWslPath $Packer),
-    '--keyset', (Convert-ToWslPath $Keyset),
-    '--keygeneration', '1',
-    '--tempdir', (Convert-ToWslPath (Join-Path $cfw 'temp')),
-    '--ncadir', (Convert-ToWslPath (Join-Path $cfw 'nca')),
-    '--nspdir', (Convert-ToWslPath (Join-Path $cfw 'nsp')),
-    '--backupdir', (Convert-ToWslPath (Join-Path $cfw 'backup')),
-    '--exefsdir', (Convert-ToWslPath (Join-Path $cfw 'exefs')),
-    '--romfsdir', (Convert-ToWslPath $RomfsDir),
-    '--controldir', (Convert-ToWslPath (Join-Path $cfw 'control')),
-    '--nosignncasig2', '--nopatchnacplogo', '--nologo', '--keepncadir'
-)
 # THE PACKER'S OUTPUT NEVER REACHES THE LOG.
 # hacbrewpack prints key-derived values in its error messages, so stdout and
 # stderr both have to stay out of the console and out of the build log.  They
@@ -354,6 +349,46 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $resolvedDistro = $WslDistro
+        if ($resolvedDistro -eq '') {
+            $candidates = [System.Collections.Generic.List[string]]::new()
+            $candidates.Add('Ubuntu')
+            $rawDistros = & wsl -l -q 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rawDistros) {
+                foreach ($line in $rawDistros) {
+                    $clean = ($line -replace "`0", '').Trim()
+                    if ($clean -and -not $candidates.Contains($clean)) {
+                        $candidates.Add($clean)
+                    }
+                }
+            }
+            foreach ($candidate in $candidates) {
+                & wsl -d $candidate --exec /bin/true 1>$null 2>$stderrFile
+                if ($LASTEXITCODE -eq 0) {
+                    $resolvedDistro = $candidate
+                    break
+                }
+            }
+            if ($resolvedDistro -eq '') {
+                throw 'no runnable WSL distribution found (Ubuntu WSL2 may need Hyper-V / virtualization)'
+            }
+        }
+
+        $argv = @(
+            '-d', $resolvedDistro,
+            '--cd', (Convert-ToWslPath $cfw),
+            '--exec', (Convert-ToWslPath $Packer),
+            '--keyset', (Convert-ToWslPath $Keyset),
+            '--keygeneration', '1',
+            '--tempdir', (Convert-ToWslPath (Join-Path $cfw 'temp')),
+            '--ncadir', (Convert-ToWslPath (Join-Path $cfw 'nca')),
+            '--nspdir', (Convert-ToWslPath (Join-Path $cfw 'nsp')),
+            '--backupdir', (Convert-ToWslPath (Join-Path $cfw 'backup')),
+            '--exefsdir', (Convert-ToWslPath (Join-Path $cfw 'exefs')),
+            '--romfsdir', (Convert-ToWslPath $RomfsDir),
+            '--controldir', (Convert-ToWslPath (Join-Path $cfw 'control')),
+            '--nosignncasig2', '--nopatchnacplogo', '--nologo', '--keepncadir'
+        )
         & wsl @argv 1>$null 2>$stderrFile
         $packerExit = $LASTEXITCODE
     }

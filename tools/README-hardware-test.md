@@ -147,12 +147,14 @@ phase=guest-scanf-bounded ... input=truncated in_len=512 fmt=ok fmt_len=16
 ### 0.4 你要做的
 
 **装 NSP（推荐）**：从 [Release](https://github.com/ArakiW/rr3-switch/releases/latest) 下
-`rr3-native-rehost.nsp`（v0.23.1 是 50,864,344 字节），用 NSP 安装器装上
+`rr3-native-rehost.nsp`（v0.24.0 是 50,891,480 字节），用 NSP 安装器装上
 （DBI / Tinfoil / Awoo / NSz，或 hbloader + sigpatches）。装完它就是一个「游戏」，从主菜单直接点开。
 
-**不想装 NSP**：同一个 Release 里的 `rr3-switch-app-*.zip`（约 94.4 MiB：NSP + NRO + `rr3.romfs` + 卡片脚本），
+**不想装 NSP**：同一个 Release 里的 `rr3-switch-app-20261202-v0.24.0.zip`（约 94.4 MiB：NSP + NRO + `rr3.romfs` + 卡片脚本与示例配置），
 解包，把 `switch\` 里的东西覆盖到卡根即可，再用 Homebrew Launcher 启动。
 **不要删 `switch/rr3-gfx.conf`。**
+
+- **`v0.24.0` 新增画质与个人资料改名入口**：默认启用 `Switch Ultra`（融合 `SimRigTV` 高模 / 190 项全特效与 iOS Pro 光影，底座默认原生 `1080p`）；可在主菜单按 **`L + R + -`** 切到 `2:SWITCH` 页面实时切换 `GRAPHICS`（`SWITCH ULTRA` / `IOS PRO` / `STOCK / CFG`），或选中 `PLAYER NAME` 呼出系统软键盘修改个人资料名称（也可提前写入 `rr3-switch.conf` 的 `player_name=`）。
 
 **包里已经有的**：客机运行时、界面字体、开机封面、`.depot` 文本（NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节）。
 **包里没有的**：**游戏数据**——那 7 个数据卷（单个均 `< 2 GiB`，兼容 FAT32/exFAT）要你自己准备（见 §1.0 与 §10.8）。
@@ -250,7 +252,7 @@ lr=0x87d40de54    ← 宿主：deliverServerTime
 
 **包里没有的是游戏数据**：那 7 个数据卷（贴图、赛道、车、音频）任何发布包里都没有，
 要你自己用数据包做（§10.8）。客机运行时、界面字体和 `.depot` 文本则**随 NSP 一起发布**
-（v0.23.1 NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节，含开机封面）。
+（v0.24.0 NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节，含开机封面）。
 
 **如果你用的是 NRO 变体**（干净构建的 NRO，或者卡上没装 NSP），
 下面这些要**你自己**从你自己的应用副本里取出来，放到卡的 `sdmc:/switch/rr3-native-rehost/` 旁边：

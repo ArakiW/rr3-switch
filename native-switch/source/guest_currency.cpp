@@ -3,6 +3,7 @@
 #include "rr3/elf_preflight.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/guest_view_trace.hpp"
+#include "rr3/player_name_patch.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/switch_platform.hpp"
 
@@ -332,7 +333,7 @@ struct OverlayState {
 
     int activeTab{0};    // 0=Currency Editor, 1=Switch Platform Settings
     int selectedRow{0};  // Currency: 0=R$, 1=Gold, 2=M$, 3=ResetDaily, 4=MaxPreset, 5=ApplySave
-    int switchRow{0};    // Switch: 0=Rumble, 1=Gyro, 2=GyroSens, 3=GyroInvert, 4=Res, 5=TestRumble
+    int switchRow{0};    // Switch: 0=Rumble, 1=Gyro, 2=GyroSens, 3=GyroInvert, 4=Res, 5=PlayerName, 6=TestRumble
     int stepIndex{3};    // default: 1M R$, 10K Gold, 1M M$
 
     int64_t liveRs{0};
@@ -479,11 +480,14 @@ void paintFullPanel() {
 
     if (tabSw) {
         const platform::SwitchSettings& s = switchPlatformSettings();
+        const int swRowY[8] = {62, 100, 138, 176, 214, 252, 290, 328};
+        const int swRowH[8] = {34, 34, 34, 34, 34, 34, 34, 34};
         auto drawSettingRow = [&](int idx, const char* label, const char* val,
-                                  uint32_t valCol, const char* subTag) {
+                                  uint32_t valCol, const char* subTag,
+                                  bool showArrows) {
             const bool sel = (g_ui.switchRow == idx);
-            const int y = rowY[idx];
-            const int h = rowH[idx];
+            const int y = swRowY[idx];
+            const int h = swRowH[idx];
             fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, h,
                      sel ? rowSelBg : rowBg);
             if (sel) {
@@ -494,8 +498,10 @@ void paintFullPanel() {
             const int ty = y + (h - 16) / 2;
             drawText(buf, kPanelW, kPanelH, 32, ty, label, 2, textWhite, shadow);
             char valBuf[64]{};
-            if (sel) {
+            if (sel && showArrows) {
                 std::snprintf(valBuf, sizeof(valBuf), "< %s >", val);
+            } else if (sel) {
+                std::snprintf(valBuf, sizeof(valBuf), "[ %s ]", val);
             } else {
                 std::snprintf(valBuf, sizeof(valBuf), "  %s  ", val);
             }
@@ -512,44 +518,59 @@ void paintFullPanel() {
                        platform::rumbleLevelDisplayName(s.rumbleLevel),
                        s.rumbleLevel == platform::RumbleLevel::Off ? textDim
                                                                    : accentGreen,
-                       "LIVE");
+                       "LIVE", true);
         drawSettingRow(1, "GYRO STEER", s.gyroEnabled ? "ON" : "OFF",
-                       s.gyroEnabled ? accentGreen : textDim, "SIXAXIS");
+                       s.gyroEnabled ? accentGreen : textDim, "SIXAXIS", true);
         char sensBuf[24]{};
         std::snprintf(sensBuf, sizeof(sensBuf), "%d%%", s.gyroSensitivityPct);
-        drawSettingRow(2, "GYRO SENS", sensBuf, accentGold, "40-200%");
+        drawSettingRow(2, "GYRO SENS", sensBuf, accentGold, "40-200%", true);
         drawSettingRow(3, "GYRO INVERT", s.gyroInvert ? "ON" : "OFF",
-                       s.gyroInvert ? accentGold : textDim, nullptr);
+                       s.gyroInvert ? accentGold : textDim, nullptr, true);
         char nowRes[32]{};
         std::snprintf(nowRes, sizeof(nowRes), "%dx%d",
                       gfxRealSurfaceWidth(), gfxRealSurfaceHeight());
         drawSettingRow(4, "RES MODE",
                        platform::resolutionModeDisplayName(s.resolutionMode),
-                       accentCyan, nowRes);
+                       accentCyan, nowRes, true);
+        const uint32_t gfxCol =
+            s.graphicsPreset == platform::GraphicsPreset::SwitchUltra
+                ? accentGold
+                : (s.graphicsPreset == platform::GraphicsPreset::IosPro
+                       ? accentCyan
+                       : textDim);
+        drawSettingRow(5, "GRAPHICS",
+                       platform::graphicsPresetDisplayName(s.graphicsPreset),
+                       gfxCol, "NEXT RUN", true);
+        char namePreview[32]{};
+        platform::formatPlayerNameAsciiPreview(
+            s.playerName, namePreview, sizeof(namePreview));
+        drawSettingRow(6, "PLAYER NAME", namePreview,
+                       s.playerName[0] != '\0' ? accentGold : textDim,
+                       "A:EDIT X:CLR", false);
 
-        // Row 5: Test HD Rumble Pulse button
+        // Row 7: Test HD Rumble Pulse button
         {
-            const bool sel = (g_ui.switchRow == 5);
-            const int y = rowY[5];
+            const bool sel = (g_ui.switchRow == 7);
+            const int y = swRowY[7];
             const uint32_t btnBg = sel ? rgbaPack(28, 128, 152, 250)
                                        : rgbaPack(20, 74, 96, 240);
-            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, rowH[5], btnBg);
-            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, rowH[5],
+            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[7], btnBg);
+            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[7],
                        sel ? 2 : 1, sel ? accentGold : accentCyan);
-            drawText(buf, kPanelW, kPanelH, 160, y + 12,
+            drawText(buf, kPanelW, kPanelH, 160, y + 9,
                      "TEST HD RUMBLE PULSE", 2, textWhite, shadow);
         }
 
         if (g_ui.statusMsg[0] != '\0') {
-            drawText(buf, kPanelW, kPanelH, 22, 364, g_ui.statusMsg, 2,
+            drawText(buf, kPanelW, kPanelH, 22, 368, g_ui.statusMsg, 2,
                      g_ui.statusIsError ? accentRed : accentGreen, shadow);
         } else {
-            drawText(buf, kPanelW, kPanelH, 22, 366,
-                     "AUTO-SAVED TO rr3-switch.conf (RES APPLIES NEXT BOOT)", 1,
+            drawText(buf, kPanelW, kPanelH, 22, 370,
+                     "AUTO-SAVED TO rr3-switch.conf (NAME SAVED ON EDIT)", 1,
                      textDim, shadow);
         }
-        drawText(buf, kPanelW, kPanelH, 22, 392,
-                 "LT/RT:Change  L/R:Tab  B:Close", 2, textDim, shadow);
+        drawText(buf, kPanelW, kPanelH, 22, 396,
+                 "LT/RT:Adj  A:Ok  X:ClrName  B:Close", 2, textDim, shadow);
         return;
     }
 
@@ -997,6 +1018,7 @@ bool guestMoneyOverlayOpen() {
 
 bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                           bool liveMenuReady) {
+    ensureMemberNameHookInstalled();
     if (liveMenuReady) {
         processOneShotSdConfig(frame);
         static bool s_loggedInitialSnap = false;
@@ -1114,9 +1136,47 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
 
     if (g_ui.activeTab == 1) {
         if (stepV) {
-            g_ui.switchRow = (g_ui.switchRow + dirV + 6) % 6;
+            g_ui.switchRow = (g_ui.switchRow + dirV + 8) % 8;
             g_ui.statusMsg[0] = '\0';
             g_ui.dirty = true;
+        }
+        if (g_ui.switchRow == 6) {
+            platform::SwitchSettings s = switchPlatformSettings();
+            if ((pressed & HidNpadButton_A) != 0) {
+                char editBuf[64]{};
+                std::snprintf(editBuf, sizeof(editBuf), "%s", s.playerName);
+                if (promptSwitchTextInput(
+                        "Driver Profile Name",
+                        "Blank + OK restores Guest default",
+                        editBuf, sizeof(editBuf), 32)) {
+                    std::snprintf(s.playerName, sizeof(s.playerName), "%s",
+                                  editBuf);
+                    updateSwitchPlatformSettings(s, true);
+                    std::snprintf(
+                        g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                        s.playerName[0] != '\0'
+                            ? "NAME SAVED (RE-ENTER PROFILE)"
+                            : "NAME RESET TO DEFAULT (GUEST)");
+                    g_ui.statusIsError = false;
+                    g_ui.dirty = true;
+                    char diag[128];
+                    std::snprintf(diag, sizeof(diag), "len=%u source=swkbd",
+                                  static_cast<unsigned>(
+                                      std::strlen(s.playerName)));
+                    appendGuestBootLine(kMoneyLogPath, "player-name-updated",
+                                        frame, 1, diag);
+                }
+            } else if ((pressed & HidNpadButton_X) != 0 &&
+                       s.playerName[0] != '\0') {
+                s.playerName[0] = '\0';
+                updateSwitchPlatformSettings(s, true);
+                std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                              "NAME RESET TO DEFAULT (GUEST)");
+                g_ui.statusIsError = false;
+                g_ui.dirty = true;
+                appendGuestBootLine(kMoneyLogPath, "player-name-updated", frame,
+                                    0, "len=0 source=clear");
+            }
         }
         const int adjustDir = stepH ? dirH : (((pressed & HidNpadButton_A) != 0) ? 1 : 0);
         if (adjustDir != 0) {
@@ -1168,7 +1228,18 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                               platform::resolutionModeDisplayName(s.resolutionMode));
                 g_ui.statusIsError = false;
                 g_ui.dirty = true;
-            } else if (g_ui.switchRow == 5 && (pressed & HidNpadButton_A) != 0) {
+            } else if (g_ui.switchRow == 5) {
+                const int next =
+                    (static_cast<int>(s.graphicsPreset) + adjustDir + 3) % 3;
+                s.graphicsPreset = static_cast<platform::GraphicsPreset>(next);
+                updateSwitchPlatformSettings(s, true);
+                std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                              "GFX: %s (NEXT LAUNCH)",
+                              platform::graphicsPresetDisplayName(
+                                  s.graphicsPreset));
+                g_ui.statusIsError = false;
+                g_ui.dirty = true;
+            } else if (g_ui.switchRow == 7 && (pressed & HidNpadButton_A) != 0) {
                 const float scale =
                     s.rumbleLevel == platform::RumbleLevel::Off
                         ? 0.65f

@@ -45,9 +45,9 @@ guest binary `libRealRacing3.so` and the game data volumes are taken from the
 user's own copy of the application. The port loads them at runtime and
 circumvents no protection, licence check, or DRM.
 
-**WHAT THE PUBLISHED PACKAGE ACTUALLY CARRIES, MEASURED FROM THE `v0.23.1`
-RELEASE ARTIFACTS VERIFIED BEFORE UPLOAD** (`v0.23.1`).  The NSP is
-50,864,344 bytes; its RomFS holds 36 files over 45,115,260 bytes (verified
+**WHAT THE PUBLISHED PACKAGE ACTUALLY CARRIES, MEASURED FROM THE `v0.24.0`
+RELEASE ARTIFACTS VERIFIED BEFORE UPLOAD** (`v0.24.0`).  The NSP is
+50,891,480 bytes; its RomFS holds 36 files over 45,115,260 bytes (verified
 with `tools/verify-nsp-romfs.py`), and those files include the guest's own
 runtime:
 

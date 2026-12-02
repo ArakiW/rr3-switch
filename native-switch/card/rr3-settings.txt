@@ -34,7 +34,19 @@
 #   alto        → AndroidHigh（客机默认挑的那一档）
 #   ultrawide   → AndroidUltraWide
 #   xtralto     → AndroidXtraHigh（客机自带的 HD 档：2048x1536 图集 + AA + 字体页 2048）
+#   ios         → iPad6,8（iOS Pro 档：HDR/平面反射/AO/驾驶舱阴影/景深 + 4x MSAA）
+#   simrig      → SimRigTV（桌面全高车模 A-LOD + 1024 Cubemap + 各向异性过滤）
+#   ultra       → Switch Ultra（独一份超高画质：SimRigTV 全车 A-LOD + 2048 涂装 +
+#                 1024 贴花/反射 + 各向异性 + 4x MSAA + 全套 HDR/AO/实时阴影 +
+#                 AAA-SimRigTV-MaxEffects 全 190 项着色器，含 SPEC_FLAKES/DIRT）
 #   personal    → 保留客机自己选的档案，只应用下面逐项写的覆盖
+#
+#   shader_features = AAA-SimRigTV-MaxEffects
+#     → 单独指定哪一份 feats/<名称>.feats（如 AndroidHigh / iPad6,8 / SimRigTV /
+#       AAA-SimRigTV-MaxEffects），会按相同长度回填并加密。
+#
+#   注：2:SWITCH 菜单中的 GRAPHICS 选项（rr3-switch.conf 的 graphics=ultra|ios|default）
+#   默认启用 Switch Ultra；本文件若显式写入任意键会叠加覆盖在预设之上。
 #
 #   perfil = AndroidHigh.plist
 #     → 改哪一份档案（默认就是它，一般不用写）
