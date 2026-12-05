@@ -608,6 +608,11 @@ inline void guestTeardownRepairOnLog(uintptr_t anchorFp) noexcept {
     guestTeardownRepairAttempt(anchorFp);
 }
 
+// Retires the boot-time Cloudcell Manager teardown stack-walk once the game
+// has finished boot and reached live menus or racing, avoiding thousands of
+// redundant stack walks on runtime Android log lines.
+void retireGuestTeardownRepairAfterBoot() noexcept;
+
 // Positive control + mutation, run on the host against synthetic frames and on
 // target against the real load bias. Returns 1 only if the walk finds the planted
 // frame at the expected depth, computes the three slot addresses correctly, and

@@ -46,7 +46,10 @@ def main() -> int:
     assert "if (!gfxPerCallLog()) {\n        return;\n    }" in rmetrics
 
     gfs = read("guest_filesystem.cpp")
-    assert 'if (!rr3::gfxPerCallLog()) {\n        return;\n    }\n    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",\n                        "assetlist-req"' in gfs
+    assetlist_fn = gfs.split("[[gnu::noinline]] void logAssetListRequest(const char* guestPath")[1].split("\n}\n")[0]
+    guard_token = "if (!rr3::gfxPerCallLog()) {\n        return;\n    }"
+    assert guard_token in assetlist_fn
+    assert assetlist_fn.index(guard_token) < assetlist_fn.index('appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",\n                        "assetlist-req"')
     assert "void logGuiCensusSummary(const char* why) {\n    if (!rr3::gfxPerCallLog())" in gfs
     assert '"opendir-ok"' in gfs and "directory == nullptr || rr3::gfxPerCallLog()" in gfs
 

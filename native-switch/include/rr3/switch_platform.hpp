@@ -27,7 +27,14 @@ enum class RumbleLevel : int {
 enum class GraphicsPreset : int {
     Default = 0,     // Keep stock AndroidHigh + rr3-settings.txt overrides only
     IosPro = 1,      // iPad6,8 iOS Pro lighting/HDR/planar/shadows + AF + 4x MSAA
-    SwitchUltra = 2, // Signature Switch Ultra: SimRigTV A-LOD + 2048 livery + 190/190 shaders + HDR/Planar/AO/DoF + 4x MSAA
+    SwitchUltra = 2, // Signature Switch Ultra: SimRigTV A-LOD + 2048 livery + 190/190 shaders + 16x AF + HDR/Planar/AO/DoF + 4x MSAA
+    UltraExp = 3,    // Ceiling Ultra+: all car/opponent/wheel/mipmap LODs locked to A/0 + 4096 custom livery + host 16x AF + 4x EGL MSAA
+};
+
+enum class CasSharpenLevel : int {
+    Off = 0,
+    Low = 1,
+    High = 2,
 };
 
 struct SwitchSettings {
@@ -38,6 +45,7 @@ struct SwitchSettings {
     int gyroDeadzonePct{4};       // 0..20
     bool gyroInvert{false};
     GraphicsPreset graphicsPreset{GraphicsPreset::SwitchUltra};
+    CasSharpenLevel casSharpen{CasSharpenLevel::Low};
     char playerName[64]{};        // Custom UTF-8 profile name (empty = Guest default)
 };
 
@@ -177,6 +185,7 @@ inline const char* graphicsPresetName(GraphicsPreset preset) {
     switch (preset) {
         case GraphicsPreset::Default: return "default";
         case GraphicsPreset::IosPro: return "ios";
+        case GraphicsPreset::UltraExp: return "ultra_exp";
         case GraphicsPreset::SwitchUltra:
         default: return "ultra";
     }
@@ -186,8 +195,36 @@ inline const char* graphicsPresetDisplayName(GraphicsPreset preset) {
     switch (preset) {
         case GraphicsPreset::Default: return "STOCK / CFG";
         case GraphicsPreset::IosPro: return "IOS PRO";
+        case GraphicsPreset::UltraExp: return "ULTRA+ (EXP)";
         case GraphicsPreset::SwitchUltra:
         default: return "SWITCH ULTRA";
+    }
+}
+
+inline const char* casSharpenName(CasSharpenLevel lvl) {
+    switch (lvl) {
+        case CasSharpenLevel::Off: return "off";
+        case CasSharpenLevel::High: return "high";
+        case CasSharpenLevel::Low:
+        default: return "low";
+    }
+}
+
+inline const char* casSharpenDisplayName(CasSharpenLevel lvl) {
+    switch (lvl) {
+        case CasSharpenLevel::Off: return "OFF";
+        case CasSharpenLevel::High: return "HIGH (CAS)";
+        case CasSharpenLevel::Low:
+        default: return "LOW (CAS)";
+    }
+}
+
+inline float casSharpenStrength(CasSharpenLevel lvl) {
+    switch (lvl) {
+        case CasSharpenLevel::Off: return 0.0f;
+        case CasSharpenLevel::High: return 0.85f;
+        case CasSharpenLevel::Low:
+        default: return 0.45f;
     }
 }
 
@@ -339,8 +376,26 @@ inline void parseSwitchConfigLine(const char* line, SwitchSettings& cfg) {
                    std::strcmp(vbuf, "iphone") == 0 ||
                    std::strcmp(vbuf, "pro") == 0) {
             cfg.graphicsPreset = GraphicsPreset::IosPro;
+        } else if (std::strcmp(vbuf, "ultra_exp") == 0 ||
+                   std::strcmp(vbuf, "ultraexp") == 0 ||
+                   std::strcmp(vbuf, "ultra+") == 0 ||
+                   std::strcmp(vbuf, "extreme") == 0 ||
+                   std::strcmp(vbuf, "exp") == 0) {
+            cfg.graphicsPreset = GraphicsPreset::UltraExp;
         } else {
             cfg.graphicsPreset = GraphicsPreset::SwitchUltra;
+        }
+    } else if (std::strcmp(key, "cas_sharpen") == 0 ||
+               std::strcmp(key, "sharpen") == 0 ||
+               std::strcmp(key, "cas") == 0) {
+        if (std::strcmp(vbuf, "off") == 0 || std::strcmp(vbuf, "0") == 0 ||
+            std::strcmp(vbuf, "none") == 0 || std::strcmp(vbuf, "false") == 0) {
+            cfg.casSharpen = CasSharpenLevel::Off;
+        } else if (std::strcmp(vbuf, "high") == 0 || std::strcmp(vbuf, "2") == 0 ||
+                   std::strcmp(vbuf, "max") == 0 || std::strcmp(vbuf, "strong") == 0) {
+            cfg.casSharpen = CasSharpenLevel::High;
+        } else {
+            cfg.casSharpen = CasSharpenLevel::Low;
         }
     }
 }
@@ -359,6 +414,7 @@ inline size_t formatSwitchConfig(const SwitchSettings& cfg, char* buf,
         "gyro_deadzone=%d\n"
         "gyro_invert=%d\n"
         "graphics=%s\n"
+        "cas_sharpen=%s\n"
         "player_name=%s\n",
         resolutionModeName(cfg.resolutionMode),
         rumbleLevelName(cfg.rumbleLevel),
@@ -367,6 +423,7 @@ inline size_t formatSwitchConfig(const SwitchSettings& cfg, char* buf,
         clampInt(cfg.gyroDeadzonePct, 0, 20),
         cfg.gyroInvert ? 1 : 0,
         graphicsPresetName(cfg.graphicsPreset),
+        casSharpenName(cfg.casSharpen),
         cfg.playerName);
     if (n < 0) {
         buf[0] = '\0';
@@ -582,6 +639,7 @@ void resolveSwitchStartupSurfaceSize(int* outWidth, int* outHeight);
 bool switchPlatformIsDocked();
 bool switchPlatformIsSuspended();
 bool switchPlatformExitRequested();
+void requestSwitchPlatformExit();
 void serviceSwitchPlatformLifecycle(void* jniEnv, void* activityObject,
                                     unsigned long long frame);
 

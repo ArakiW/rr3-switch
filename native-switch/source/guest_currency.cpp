@@ -2,10 +2,12 @@
 
 #include "rr3/elf_preflight.hpp"
 #include "rr3/gfx_backend.hpp"
+#include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_view_trace.hpp"
 #include "rr3/player_name_patch.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/switch_platform.hpp"
+#include "rr3/ui_control_probe.hpp"
 
 #include <GLES2/gl2.h>
 #include <switch.h>
@@ -311,7 +313,7 @@ static const uint8_t kFont8x8[95][8] = {
 // Verify: '1' = {0x0C, 0x0E, 0x0C, ...} -> bits 2,3 and bit 1 (serif on left) => LSB = left!
 
 constexpr int kPanelW = 680;
-constexpr int kPanelH = 420;
+constexpr int kPanelH = 484;
 constexpr int kToastW = 500;
 constexpr int kToastH = 54;
 
@@ -333,8 +335,10 @@ struct OverlayState {
 
     int activeTab{0};    // 0=Currency Editor, 1=Switch Platform Settings
     int selectedRow{0};  // Currency: 0=R$, 1=Gold, 2=M$, 3=ResetDaily, 4=MaxPreset, 5=ApplySave
-    int switchRow{0};    // Switch: 0=Rumble, 1=Gyro, 2=GyroSens, 3=GyroInvert, 4=Res, 5=PlayerName, 6=TestRumble
+    int switchRow{0};    // Switch: 0=Rumble, 1=Gyro, 2=GyroSens, 3=GyroInvert, 4=Res, 5=Graphics, 6=CasSharpen, 7=PlayerName, 8=TestRumble, 9=DismissTutorial, 10=ResetSave
     int stepIndex{3};    // default: 1M R$, 10K Gold, 1M M$
+    bool resetSaveArmed{false};
+    int resetExitCountdown{0};
 
     int64_t liveRs{0};
     int64_t liveGold{0};
@@ -480,8 +484,8 @@ void paintFullPanel() {
 
     if (tabSw) {
         const platform::SwitchSettings& s = switchPlatformSettings();
-        const int swRowY[8] = {62, 100, 138, 176, 214, 252, 290, 328};
-        const int swRowH[8] = {34, 34, 34, 34, 34, 34, 34, 34};
+        const int swRowY[11] = {60, 93, 126, 159, 192, 225, 258, 291, 324, 357, 390};
+        const int swRowH[11] = {30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30};
         auto drawSettingRow = [&](int idx, const char* label, const char* val,
                                   uint32_t valCol, const char* subTag,
                                   bool showArrows) {
@@ -533,44 +537,99 @@ void paintFullPanel() {
                        platform::resolutionModeDisplayName(s.resolutionMode),
                        accentCyan, nowRes, true);
         const uint32_t gfxCol =
-            s.graphicsPreset == platform::GraphicsPreset::SwitchUltra
-                ? accentGold
-                : (s.graphicsPreset == platform::GraphicsPreset::IosPro
-                       ? accentCyan
-                       : textDim);
+            s.graphicsPreset == platform::GraphicsPreset::UltraExp
+                ? accentRed
+                : (s.graphicsPreset == platform::GraphicsPreset::SwitchUltra
+                       ? accentGold
+                       : (s.graphicsPreset == platform::GraphicsPreset::IosPro
+                              ? accentCyan
+                              : textDim));
+        const char* gfxTag =
+            s.graphicsPreset == platform::GraphicsPreset::UltraExp
+                ? "EXP:NEXT RUN"
+                : "NEXT RUN";
         drawSettingRow(5, "GRAPHICS",
                        platform::graphicsPresetDisplayName(s.graphicsPreset),
-                       gfxCol, "NEXT RUN", true);
+                       gfxCol, gfxTag, true);
+        const uint32_t casCol =
+            s.casSharpen == platform::CasSharpenLevel::High
+                ? accentGold
+                : (s.casSharpen == platform::CasSharpenLevel::Low ? accentGreen
+                                                                  : textDim);
+        drawSettingRow(6, "SHARPEN (CAS)",
+                       platform::casSharpenDisplayName(s.casSharpen),
+                       casCol, "LIVE", true);
         char namePreview[32]{};
         platform::formatPlayerNameAsciiPreview(
             s.playerName, namePreview, sizeof(namePreview));
-        drawSettingRow(6, "PLAYER NAME", namePreview,
+        drawSettingRow(7, "PLAYER NAME", namePreview,
                        s.playerName[0] != '\0' ? accentGold : textDim,
                        "A:EDIT X:CLR", false);
 
-        // Row 7: Test HD Rumble Pulse button
+        // Row 8: Test HD Rumble Pulse button
         {
-            const bool sel = (g_ui.switchRow == 7);
-            const int y = swRowY[7];
+            const bool sel = (g_ui.switchRow == 8);
+            const int y = swRowY[8];
             const uint32_t btnBg = sel ? rgbaPack(28, 128, 152, 250)
                                        : rgbaPack(20, 74, 96, 240);
-            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[7], btnBg);
-            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[7],
+            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[8], btnBg);
+            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[8],
                        sel ? 2 : 1, sel ? accentGold : accentCyan);
-            drawText(buf, kPanelW, kPanelH, 160, y + 9,
+            drawText(buf, kPanelW, kPanelH, 160, y + 7,
                      "TEST HD RUMBLE PULSE", 2, textWhite, shadow);
         }
 
+        // Row 9: Dismiss stuck tutorial overlay / red-glove callout (manual unstuck)
+        {
+            const bool sel = (g_ui.switchRow == 9);
+            const int y = swRowY[9];
+            const uint32_t btnBg = sel ? rgbaPack(146, 104, 24, 250)
+                                       : rgbaPack(86, 62, 18, 238);
+            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[9], btnBg);
+            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[9],
+                       sel ? 2 : 1, sel ? accentGold : rgbaPack(220, 170, 56, 255));
+            drawText(buf, kPanelW, kPanelH, 118, y + 7,
+                     "DISMISS TUTORIAL (UNSTUCK)", 2, textWhite, shadow);
+        }
+
+        // Row 10: One-click Save Reset (with auto-backup & 2-step confirmation)
+        {
+            const bool sel = (g_ui.switchRow == 10);
+            const int y = swRowY[10];
+            const bool done = (g_ui.resetExitCountdown > 0);
+            const bool armed = g_ui.resetSaveArmed;
+            const uint32_t btnBg = done
+                                       ? rgbaPack(28, 126, 72, 252)
+                                       : (armed ? rgbaPack(184, 34, 42, 255)
+                                                : (sel ? rgbaPack(126, 36, 44, 248)
+                                                       : rgbaPack(72, 24, 30, 238)));
+            const uint32_t btnBorder = done
+                                           ? accentGreen
+                                           : (armed ? accentGold
+                                                    : (sel ? accentGold : accentRed));
+            fillRect(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[10], btnBg);
+            drawBorder(buf, kPanelW, kPanelH, 16, y, kPanelW - 32, swRowH[10],
+                       (sel || armed) ? 2 : 1, btnBorder);
+            const char* btnLabel =
+                done ? "SAVE RESET DONE - EXITING..."
+                     : (armed ? "PRESS A AGAIN TO WIPE SAVE!"
+                              : "RESET SAVE (NEW GAME + BACKUP)");
+            drawText(buf, kPanelW, kPanelH, armed ? 112 : 96, y + 7,
+                     btnLabel, 2, textWhite, shadow);
+        }
+
         if (g_ui.statusMsg[0] != '\0') {
-            drawText(buf, kPanelW, kPanelH, 22, 368, g_ui.statusMsg, 2,
+            drawText(buf, kPanelW, kPanelH, 22, 426, g_ui.statusMsg, 2,
                      g_ui.statusIsError ? accentRed : accentGreen, shadow);
         } else {
-            drawText(buf, kPanelW, kPanelH, 22, 370,
-                     "AUTO-SAVED TO rr3-switch.conf (NAME SAVED ON EDIT)", 1,
-                     textDim, shadow);
+            drawText(buf, kPanelW, kPanelH, 22, 428,
+                     hdVehiclesPackMounted()
+                         ? "AUTO-SAVED rr3-switch.conf | HD CAR TEXTURE PACK: ACTIVE (rr3hd)"
+                         : "AUTO-SAVED TO rr3-switch.conf (RESET BACKS UP TO save/reset-backup)",
+                     1, hdVehiclesPackMounted() ? accentGreen : textDim, shadow);
         }
-        drawText(buf, kPanelW, kPanelH, 22, 396,
-                 "LT/RT:Adj  A:Ok  X:ClrName  B:Close", 2, textDim, shadow);
+        drawText(buf, kPanelW, kPanelH, 20, 456,
+                 "LT/RT:Adj  A:Confirm  X:ClrName  B:Close", 2, textDim, shadow);
         return;
     }
 
@@ -669,14 +728,14 @@ void paintFullPanel() {
 
     // Status line + controls legend
     if (g_ui.statusMsg[0] != '\0') {
-        drawText(buf, kPanelW, kPanelH, 22, 364, g_ui.statusMsg, 2,
+        drawText(buf, kPanelW, kPanelH, 22, 426, g_ui.statusMsg, 2,
                  g_ui.statusIsError ? accentRed : accentGreen, shadow);
     } else {
-        drawText(buf, kPanelW, kPanelH, 22, 366,
+        drawText(buf, kPanelW, kPanelH, 22, 428,
                  "UP/DN:Row  LT/RT:Edit  ZL/ZR:Step  X:Max  Y:Reset", 1,
                  textDim, shadow);
     }
-    drawText(buf, kPanelW, kPanelH, 22, 392,
+    drawText(buf, kPanelW, kPanelH, 22, 456,
              "A:Apply & Save    B / L+R+MINUS:Close", 2, textDim, shadow);
 }
 
@@ -1019,6 +1078,13 @@ bool guestMoneyOverlayOpen() {
 bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                           bool liveMenuReady) {
     ensureMemberNameHookInstalled();
+    if (g_ui.resetExitCountdown > 0) {
+        --g_ui.resetExitCountdown;
+        if (g_ui.resetExitCountdown == 0) {
+            requestSwitchPlatformExit();
+        }
+        return true;
+    }
     if (liveMenuReady) {
         processOneShotSdConfig(frame);
         static bool s_loggedInitialSnap = false;
@@ -1065,6 +1131,7 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                            (held & HidNpadButton_Plus) == 0;
     if (comboHeld && !g_ui.comboWasHeld && liveMenuReady) {
         g_ui.open = !g_ui.open;
+        g_ui.resetSaveArmed = false;
         if (g_ui.open) {
             syncLiveBalancesIntoEditor();
             appendGuestBootLine(kMoneyLogPath, "money-overlay-open", frame, 0,
@@ -1125,10 +1192,12 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
     if ((held & HidNpadButton_Minus) == 0) {
         if ((pressed & HidNpadButton_L) != 0 && g_ui.activeTab != 0) {
             g_ui.activeTab = 0;
+            g_ui.resetSaveArmed = false;
             g_ui.statusMsg[0] = '\0';
             g_ui.dirty = true;
         } else if ((pressed & HidNpadButton_R) != 0 && g_ui.activeTab != 1) {
             g_ui.activeTab = 1;
+            g_ui.resetSaveArmed = false;
             g_ui.statusMsg[0] = '\0';
             g_ui.dirty = true;
         }
@@ -1136,11 +1205,12 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
 
     if (g_ui.activeTab == 1) {
         if (stepV) {
-            g_ui.switchRow = (g_ui.switchRow + dirV + 8) % 8;
+            g_ui.switchRow = (g_ui.switchRow + dirV + 11) % 11;
+            g_ui.resetSaveArmed = false;
             g_ui.statusMsg[0] = '\0';
             g_ui.dirty = true;
         }
-        if (g_ui.switchRow == 6) {
+        if (g_ui.switchRow == 7) {
             platform::SwitchSettings s = switchPlatformSettings();
             if ((pressed & HidNpadButton_A) != 0) {
                 char editBuf[64]{};
@@ -1230,7 +1300,7 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                 g_ui.dirty = true;
             } else if (g_ui.switchRow == 5) {
                 const int next =
-                    (static_cast<int>(s.graphicsPreset) + adjustDir + 3) % 3;
+                    (static_cast<int>(s.graphicsPreset) + adjustDir + 4) % 4;
                 s.graphicsPreset = static_cast<platform::GraphicsPreset>(next);
                 updateSwitchPlatformSettings(s, true);
                 std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
@@ -1239,7 +1309,17 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                                   s.graphicsPreset));
                 g_ui.statusIsError = false;
                 g_ui.dirty = true;
-            } else if (g_ui.switchRow == 7 && (pressed & HidNpadButton_A) != 0) {
+            } else if (g_ui.switchRow == 6) {
+                const int next =
+                    (static_cast<int>(s.casSharpen) + adjustDir + 3) % 3;
+                s.casSharpen = static_cast<platform::CasSharpenLevel>(next);
+                updateSwitchPlatformSettings(s, true);
+                std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                              "CAS SHARPEN: %s (LIVE)",
+                              platform::casSharpenDisplayName(s.casSharpen));
+                g_ui.statusIsError = false;
+                g_ui.dirty = true;
+            } else if (g_ui.switchRow == 8 && (pressed & HidNpadButton_A) != 0) {
                 const float scale =
                     s.rumbleLevel == platform::RumbleLevel::Off
                         ? 0.65f
@@ -1249,10 +1329,51 @@ bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
                               "HD RUMBLE TEST PULSE SENT!");
                 g_ui.statusIsError = false;
                 g_ui.dirty = true;
+            } else if (g_ui.switchRow == 9 && (pressed & HidNpadButton_A) != 0) {
+                const bool dismissed = dismissGuestTutorialSpotlight("manual-overlay");
+                std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                              dismissed ? "TUTORIAL OVERLAY DISMISSED!"
+                                        : "NO STUCK TUTORIAL OVERLAY ACTIVE");
+                g_ui.statusIsError = false;
+                g_ui.dirty = true;
+                if (dismissed) {
+                    g_ui.open = false;
+                    g_ui.toastFramesRemaining = 120;
+                    std::snprintf(g_ui.toastMsg, sizeof(g_ui.toastMsg),
+                                  "TUTORIAL OVERLAY DISMISSED");
+                }
+            } else if (g_ui.switchRow == 10 && (pressed & HidNpadButton_A) != 0) {
+                if (!g_ui.resetSaveArmed) {
+                    g_ui.resetSaveArmed = true;
+                    if (s.rumbleLevel != platform::RumbleLevel::Off) {
+                        triggerSwitchRumblePulse(pad, 0.45f, 8u);
+                    }
+                    std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                                  "PRESS A AGAIN TO RESET (BACKUP + EXIT)");
+                    g_ui.statusIsError = true;
+                    g_ui.dirty = true;
+                } else {
+                    const SaveResetReport rep = resetGuestSaveData();
+                    g_ui.resetSaveArmed = false;
+                    g_ui.resetExitCountdown = 75;
+                    std::snprintf(g_ui.statusMsg, sizeof(g_ui.statusMsg),
+                                  "SAVE RESET (%u DEL, BACKUP OK) - EXITING",
+                                  rep.removedFiles);
+                    g_ui.statusIsError = !rep.ok;
+                    g_ui.dirty = true;
+                    char diag[128];
+                    std::snprintf(diag, sizeof(diag),
+                                  "removed=%u backed_up=%u",
+                                  rep.removedFiles, rep.backedUpFiles);
+                    appendGuestBootLine(kMoneyLogPath, "save-reset-overlay",
+                                        frame, rep.ok ? 1 : 0, diag);
+                    flushGuestBootLog(kMoneyLogPath);
+                }
             }
         }
         if ((pressed & HidNpadButton_B) != 0) {
             g_ui.open = false;
+            g_ui.resetSaveArmed = false;
             g_ui.dirty = true;
             appendGuestBootLine(kMoneyLogPath, "money-overlay-close", frame, 0,
                                 "source=B tab=switch");

@@ -997,6 +997,15 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     const RaceMetricsValueSample& metricsNow = raceMetricsValueSample();
     const bool inRaceNow = raceNow.metricsCount > 0 || raceNow.activeIndex >= 0 ||
                            (metricsNow.ok && metricsNow.vptrOk);
+    if (!inRaceNow) {
+        pumpTutorialSpotlightGuard(g_frameCounter);
+        if (guestTutorialSpotlightBlocksBack()) {
+            // Suppress Android Back (Switch B) while a mandatory tutorial
+            // spotlight is active so the player cannot accidentally pop the
+            // screen out from under the spotlight and softlock the hub.
+            guest.buttons &= ~(1u << kBtnB);
+        }
+    }
     {
         // Pre-race "Driver Assists / 车手辅助" popup (DriverAssists.gui) is a
         // touch-driven dialog whose orange "OK / 确定" button sits at (633, 578)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <GLES2/gl2.h>
+#include <cstdint>
 
 // ---------------------------------------------------------------------------
 // The text-draw probe.
@@ -47,6 +48,19 @@
 // glyph facade created (gfxTextProbeNoteTexture), so the cost on the other
 // draws is a single glGetIntegerv.
 namespace rr3 {
+
+// Fast-path gate: 0 = uninitialized, 1 = disabled (normal gameplay), 2 = active
+// (rr3-probe.conf or percall=1). Lets hot GL wrappers skip 100M+ cross-TU calls
+// per session when no text/census probe is configured.
+extern uint8_t g_gfxTextProbeState;
+bool gfxTextProbeInitEnabled();
+inline bool gfxTextProbeAnyEnabled() {
+    const uint8_t s = g_gfxTextProbeState;
+    if (__builtin_expect(s == 1u, 1)) {
+        return false;
+    }
+    return s == 2u ? true : gfxTextProbeInitEnabled();
+}
 
 // The glyph facade calls this for every texture it creates, so the probe can
 // tell the label texture apart from the game's own textures.

@@ -64,12 +64,14 @@ def main() -> None:
     )
     assert "eglReleaseThread" not in probe
     assert "eglBindAPI" not in probe
+    boot_splash = (root / "source" / "boot_splash.cpp").read_text(encoding="utf-8")
+    assert "eglChooseConfig" in boot_splash
     ordered(
         view_probe,
         (
             "eglGetDisplay",
             "eglInitialize",
-            "eglChooseConfig",
+            "chooseSwitchEglConfig",
             "eglCreateWindowSurface",
             "eglCreateContext",
             "eglMakeCurrent(display, surface",

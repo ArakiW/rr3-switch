@@ -466,6 +466,11 @@ void logControl(const char* phase, const char* details) {
 // frame it names.
 bool parseLine(const char* line, TouchEvent* event, char* why,
                size_t whyCapacity) {
+    if (static_cast<unsigned char>(line[0]) == 0xEF &&
+        static_cast<unsigned char>(line[1]) == 0xBB &&
+        static_cast<unsigned char>(line[2]) == 0xBF) {
+        line += 3;
+    }
     while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') {
         ++line;
     }

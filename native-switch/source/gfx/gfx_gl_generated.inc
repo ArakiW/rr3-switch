@@ -5,8 +5,8 @@
 // wrapper in gfx_gles.cpp / gfx_egl.cpp that drifts from its header
 // signature fails to compile instead of corrupting the guest's call.
 //
-// 171 wrapped symbols: 89 no-op wrappers
-// defined here, 82 hand-written elsewhere.
+// 171 wrapped symbols: 87 no-op wrappers
+// defined here, 84 hand-written elsewhere.
 
 // ---- __wrap_ declarations for all wrapped symbols ----
 extern "C" EGLDisplay __wrap_eglGetDisplay(EGLNativeDisplayType a0);
@@ -236,9 +236,7 @@ extern "C" void __real_glStencilMask(GLuint a0);
 extern "C" void __real_glStencilMaskSeparate(GLenum a0, GLuint a1);
 extern "C" void __real_glStencilOp(GLenum a0, GLenum a1, GLenum a2);
 extern "C" void __real_glStencilOpSeparate(GLenum a0, GLenum a1, GLenum a2, GLenum a3);
-extern "C" void __real_glTexParameterf(GLenum a0, GLenum a1, GLfloat a2);
 extern "C" void __real_glTexParameterfv(GLenum a0, GLenum a1, const GLfloat * a2);
-extern "C" void __real_glTexParameteri(GLenum a0, GLenum a1, GLint a2);
 extern "C" void __real_glTexParameteriv(GLenum a0, GLenum a1, const GLint * a2);
 extern "C" void __real_glTexSubImage2D(GLenum a0, GLint a1, GLint a2, GLint a3, GLsizei a4, GLsizei a5, GLenum a6, GLenum a7, const void * a8);
 extern "C" void __real_glUniform1f(GLint a0, GLfloat a1);
@@ -596,22 +594,10 @@ extern "C" void __wrap_glStencilOpSeparate(GLenum a0, GLenum a1, GLenum a2, GLen
     __real_glStencilOpSeparate(a0, a1, a2, a3);
 }
 
-// glTexParameterf (3 args)
-extern "C" void __wrap_glTexParameterf(GLenum a0, GLenum a1, GLfloat a2) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glTexParameterf(a0, a1, a2);
-}
-
 // glTexParameterfv (3 args)
 extern "C" void __wrap_glTexParameterfv(GLenum a0, GLenum a1, const GLfloat * a2) {
     if (gfxNullActive()) { gfxNoteVoidCall(); return; }
     __real_glTexParameterfv(a0, a1, a2);
-}
-
-// glTexParameteri (3 args)
-extern "C" void __wrap_glTexParameteri(GLenum a0, GLenum a1, GLint a2) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glTexParameteri(a0, a1, a2);
 }
 
 // glTexParameteriv (3 args)

@@ -26,11 +26,24 @@ gyro_deadzone=4
 gyro_invert=0
 
 # Signature graphics preset (applied on launch):
-#   ultra   = Switch Ultra (SimRigTV A-LOD + 2048 livery + 1024 cubemap + AF +
-#             MIPMAP -2 + 4x MSAA + iOS/Pro HDR/Planar/AO/DoF/Shadows + 190 shaders) [default]
-#   ios     = iOS Pro (iPad6,8 HDR/Planar/AO/DoF/Shadows + AF + 4x MSAA)
-#   default = Stock AndroidHigh (customizable via rr3-settings.txt only)
+#   ultra     = Switch Ultra (SimRigTV A-LOD + Garage A-LOD + Opponent Mip0 +
+#               2048 livery + 1024 cubemap + host 16x AF & trilinear + MIPMAP -2 +
+#               HIGH_RES_MENU + 32-bit color + iOS/Pro HDR/Planar/AO/DoF + 190 shaders) [default]
+#   ultra_exp = [CEILING MAX] Switch Ultra+ (Switch Ultra + ALL car/opponent/wheel/
+#               driver/cubemap/mipmap LODs locked to A/0 at all distances, 4096 custom
+#               livery / 2048 decal, MIPMAP -2.5, 2048x1536 HD UI atlas, PARTICLE_SCALE=1.5,
+#               host 16x AF & trilinear + 4x/2x EGL MSAA)
+#   ios       = iOS Pro (iPad6,8 HDR/Planar/AO/DoF/Shadows + AF)
+#   default   = Stock AndroidHigh (customizable via rr3-settings.txt only)
 graphics=ultra
+
+# Post-process AMD FidelityFX CAS contrast-adaptive sharpening (live in 2:SWITCH menu):
+#   off | low | high (default: low)
+cas_sharpen=low
 
 # Custom driver profile name (UTF-8 supported, leave blank for default Guest)
 player_name=
+
+# Optional AI Super-Resolved HD Vehicle Texture Pack (v0.27.0+):
+# Place hd-vehicles-1.romfs + hd-vehicles-2.romfs (each < 2 GiB, FAT32-safe)
+# in sdmc:/switch/rr3-native-rehost/data/ for automatic rr3hd0:/rr3hd1: mounting.

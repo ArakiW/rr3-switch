@@ -67,6 +67,7 @@ class SwitchPlatformContractTest(unittest.TestCase):
         vp_text = VIEW_PROBE.read_text(encoding="utf-8", errors="replace")
         for token in (
             "rr3::initSwitchPlatform()",
+            "rr3::chooseSwitchEglConfig(",
             "nwindowSetDimensions(",
             "gfxSetRealSurfaceSize(",
             "rr3::serviceSwitchPlatformLifecycle(",
@@ -75,6 +76,64 @@ class SwitchPlatformContractTest(unittest.TestCase):
             "rr3::shutdownSwitchPlatform()",
         ):
             self.assertIn(token, vp_text, f"Missing view probe wiring: {token}")
+
+        splash_text = (REPO / "native-switch" / "source" / "boot_splash.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("rr3::gfxSetExperimentalUltra(", splash_text)
+        self.assertIn("view-egl-exp-msaa", splash_text)
+
+        gles_text = (REPO / "native-switch" / "source" / "gfx" / "gfx_gles.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("gfx-exp-aniso", gles_text)
+        self.assertIn("applyExperimentalAnisoIfEnabled", gles_text)
+        self.assertIn("__wrap_glTexParameteri", gles_text)
+        self.assertIn("kGlLinearMipmapLinear", gles_text)
+
+        pthread_text = (REPO / "native-switch" / "source" / "pthread_bridge.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("kHostMinimumStackSize", pthread_text)
+        self.assertIn("pthread_attr_setstacksize(&hostAttribute, hostStackSize)", pthread_text)
+
+        gfs_text = (REPO / "native-switch" / "source" / "guest_filesystem.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        for token in (
+            "SaveResetReport resetGuestSaveData()",
+            "applyPendingSaveResetOnBoot()",
+            "isLockedSaveWritePath(",
+            "save/reset-pending.flag",
+            "save/reset-backup",
+            "hd-vehicles.romfs",
+            "tryWriteHdVehicleTexturePath(",
+            "hdVehiclesPackMounted()",
+        ):
+            self.assertIn(token, gfs_text, f"Missing fs/HD-pack logic: {token}")
+
+        cas_text = (REPO / "native-switch" / "source" / "gfx" / "cas_sharpen.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertIn("applyCasSharpenPass(", cas_text)
+        self.assertIn("glCopyTexSubImage2D(", cas_text)
+        self.assertIn("applyCasSharpenPass(", vp_text)
+        self.assertIn("gfxSetAnisoTrilinearEnabled(", vp_text)
+
+        curr_text = (REPO / "native-switch" / "source" / "guest_currency.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        for token in (
+            "SHARPEN (CAS)",
+            "HD CAR TEXTURE PACK: ACTIVE",
+            "DISMISS TUTORIAL (UNSTUCK)",
+            "dismissGuestTutorialSpotlight(",
+            "RESET SAVE (NEW GAME + BACKUP)",
+            "PRESS A AGAIN TO WIPE SAVE!",
+            "resetGuestSaveData()",
+            "requestSwitchPlatformExit()",
+        ):
+            self.assertIn(token, curr_text, f"Missing RESET SAVE menu wiring: {token}")
 
         aud_text = FMOD_AUDOUT.read_text(encoding="utf-8", errors="replace")
         self.assertIn("void setSuspended(bool value)", aud_text)
@@ -98,6 +157,10 @@ class SwitchPlatformContractTest(unittest.TestCase):
         self.assertIn("2:SWITCH", cur_text)
         self.assertIn("GRAPHICS", cur_text)
         self.assertIn("PLAYER NAME", cur_text)
+        self.assertIn("EXP:NEXT RUN", cur_text)
+
+        hdr_text = HEADER.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("ULTRA+ (EXP)", hdr_text)
         self.assertIn("promptSwitchTextInput(", cur_text)
         self.assertIn("TEST HD RUMBLE PULSE", cur_text)
         self.assertIn("updateSwitchPlatformSettings(", cur_text)
@@ -107,6 +170,10 @@ class SwitchPlatformContractTest(unittest.TestCase):
         )
         self.assertIn("maybeSubstituteShaderFeatures(", gfs_text)
         self.assertIn("AAA-SimRigTV-MaxEffects", gfs_text)
+        self.assertIn("hd-vehicles-1.romfs", gfs_text)
+        self.assertIn("hd-vehicles-2.romfs", gfs_text)
+        self.assertIn("rr3hd0", gfs_text)
+        self.assertIn("rr3hd1", gfs_text)
 
         name_patch = (REPO / "native-switch" / "source" / "player_name_patch.cpp").read_text(
             encoding="utf-8", errors="replace"
@@ -207,11 +274,17 @@ int main() {
     assert(rt.graphicsPreset == cfg.graphicsPreset);
     assert(std::strcmp(rt.playerName, cfg.playerName) == 0);
 
-    // Clearing via player_name= restores empty default; graphics=default/ultra parses
+    // Clearing via player_name= restores empty default; graphics=default/ultra/ultra_exp parses
     parseSwitchConfigLine("graphics=default", rt);
     assert(rt.graphicsPreset == GraphicsPreset::Default);
     parseSwitchConfigLine("graphics=ultra", rt);
     assert(rt.graphicsPreset == GraphicsPreset::SwitchUltra);
+    parseSwitchConfigLine("graphics=ultra_exp", rt);
+    assert(rt.graphicsPreset == GraphicsPreset::UltraExp);
+    assert(std::strcmp(graphicsPresetName(rt.graphicsPreset), "ultra_exp") == 0);
+    assert(std::strcmp(graphicsPresetDisplayName(rt.graphicsPreset), "ULTRA+ (EXP)") == 0);
+    parseSwitchConfigLine("graphics=extreme", rt);
+    assert(rt.graphicsPreset == GraphicsPreset::UltraExp);
     parseSwitchConfigLine("player_name=", rt);
     assert(rt.playerName[0] == '\0');
 

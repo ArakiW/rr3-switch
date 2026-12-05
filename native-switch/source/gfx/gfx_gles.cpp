@@ -236,6 +236,8 @@ RR3_REAL_GLES_DECL(void, glGetShaderPrecisionFormat, (GLenum shadertype, GLenum 
 RR3_REAL_GLES_DECL(void, glBindBuffer, (GLenum target, GLuint buffer))
 RR3_REAL_GLES_DECL(void, glBufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage))
 RR3_REAL_GLES_DECL(void, glBufferSubData, (GLenum target, GLintptr offset, GLsizeiptr size, const void *data))
+RR3_REAL_GLES_DECL(void, glTexParameterf, (GLenum target, GLenum pname, GLfloat param))
+RR3_REAL_GLES_DECL(void, glTexParameteri, (GLenum target, GLenum pname, GLint param))
 
 namespace rr3 {
 
@@ -811,7 +813,9 @@ extern "C" void __wrap_glGetAttachedShaders(GLuint program, GLsizei maxCount,
 // ---- buffers ---------------------------------------------------------------
 
 extern "C" void __wrap_glBindBuffer(GLenum target, GLuint buffer) {
-    gfxTextProbeBindBuffer(target, buffer);
+    if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
+        gfxTextProbeBindBuffer(target, buffer);
+    }
     if (gfxNullActive()) {
         gfxNoteVoidCall();
         s_bufferBoundSize = s_bufferSize[bufferSlot(target)];
@@ -822,7 +826,9 @@ extern "C" void __wrap_glBindBuffer(GLenum target, GLuint buffer) {
 
 extern "C" void __wrap_glBufferData(GLenum target, GLsizeiptr size,
                                     const void* data, GLenum usage) {
-    gfxTextProbeBufferData(target, size, data);
+    if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
+        gfxTextProbeBufferData(target, size, data);
+    }
     if (gfxNullActive()) {
         gfxNoteVoidCall();
         s_bufferSize[bufferSlot(target)] = size;
@@ -835,7 +841,9 @@ extern "C" void __wrap_glBufferData(GLenum target, GLsizeiptr size,
 
 extern "C" void __wrap_glBufferSubData(GLenum target, GLintptr offset,
                                        GLsizeiptr size, const void* data) {
-    gfxTextProbeBufferSubData(target, offset, size, data);
+    if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
+        gfxTextProbeBufferSubData(target, offset, size, data);
+    }
     if (gfxNullActive()) {
         gfxNoteVoidCall();
         const GLsizeiptr current = s_bufferSize[bufferSlot(target)];
@@ -866,6 +874,99 @@ extern "C" void __wrap_glGetBufferParameteriv(GLenum target, GLenum pname,
 
 // ---- textures and pixels ---------------------------------------------------
 
+namespace {
+
+// Shared host-side 16x anisotropic + trilinear filtering injector used when
+// Switch Ultra or Ultra+ (EXP) is active.
+constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
+constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
+constexpr GLint kGlNearestMipmapNearest = 0x2700;
+constexpr GLint kGlLinearMipmapNearest = 0x2701;
+constexpr GLint kGlNearestMipmapLinear = 0x2702;
+constexpr GLint kGlLinearMipmapLinear = 0x2703;
+
+GLfloat experimentalMaxAniso() {
+    if (!rr3::gfxAnisoTrilinearEnabled()) {
+        return 0.0f;
+    }
+    static bool s_anisoChecked = false;
+    static GLfloat s_anisoLevel = 0.0f;
+    if (!s_anisoChecked && eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        s_anisoChecked = true;
+        const char* exts =
+            reinterpret_cast<const char*>(__real_glGetString(GL_EXTENSIONS));
+        const bool supported =
+            exts != nullptr &&
+            std::strstr(exts, "GL_EXT_texture_filter_anisotropic") != nullptr;
+        GLfloat maxAniso = 1.0f;
+        if (supported) {
+            __real_glGetFloatv(kGlMaxTextureMaxAnisotropyExt, &maxAniso);
+            const GLfloat cap = rr3::gfxExperimentalUltra() ? 16.0f : 8.0f;
+            if (maxAniso >= 2.0f) {
+                s_anisoLevel = maxAniso > cap ? cap : maxAniso;
+            }
+        }
+        char diag[96];
+        std::snprintf(diag, sizeof(diag), "supported=%d max=%.1f applied=%.1f",
+                      supported ? 1 : 0, maxAniso, s_anisoLevel);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "gfx-exp-aniso", 0, 0, diag);
+    }
+    return s_anisoLevel;
+}
+
+void applyExperimentalAnisoIfEnabled(GLenum target, GLint level) {
+    if (target != GL_TEXTURE_2D || level != 0 || !rr3::gfxAnisoTrilinearEnabled()) {
+        return;
+    }
+    const GLfloat aniso = experimentalMaxAniso();
+    if (aniso >= 2.0f) {
+        __real_glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, aniso);
+    }
+}
+
+}  // namespace
+
+extern "C" void __wrap_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    if (target == GL_TEXTURE_2D && pname == kGlTextureMaxAnisotropyExt &&
+        rr3::gfxAnisoTrilinearEnabled()) {
+        const GLfloat aniso = experimentalMaxAniso();
+        if (aniso >= 2.0f && param < aniso) {
+            param = aniso;
+        }
+    }
+    __real_glTexParameterf(target, pname, param);
+}
+
+extern "C" void __wrap_glTexParameteri(GLenum target, GLenum pname, GLint param) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    bool applyAniso = false;
+    if (target == GL_TEXTURE_2D && pname == GL_TEXTURE_MIN_FILTER &&
+        rr3::gfxAnisoTrilinearEnabled()) {
+        if (param == kGlLinearMipmapNearest) {
+            param = kGlLinearMipmapLinear;
+        }
+        applyAniso = (param == kGlNearestMipmapNearest ||
+                      param == kGlLinearMipmapNearest ||
+                      param == kGlNearestMipmapLinear ||
+                      param == kGlLinearMipmapLinear);
+    }
+    __real_glTexParameteri(target, pname, param);
+    if (applyAniso) {
+        const GLfloat aniso = experimentalMaxAniso();
+        if (aniso >= 2.0f) {
+            __real_glTexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, aniso);
+        }
+    }
+}
+
 extern "C" void __wrap_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                                     GLsizei width, GLsizei height, GLint border,
                                     GLenum format, GLenum type, const void* pixels) {
@@ -878,6 +979,11 @@ extern "C" void __wrap_glTexImage2D(GLenum target, GLint level, GLint internalfo
     }
     __real_glTexImage2D(target, level, internalformat, width, height, border, format,
                         type, pixels);
+    // Only apply anisotropy to real sampled textures (skip FBO render targets
+    // with pixels == nullptr and small UI/glyph textures).
+    if (pixels != nullptr && width >= 64 && height >= 64) {
+        applyExperimentalAnisoIfEnabled(target, level);
+    }
 }
 
 // THE READ-BACK: WHAT THE GPU SAYS, NEXT TO WHAT THE BYTES SAY.
@@ -1149,6 +1255,7 @@ extern "C" void __wrap_glCompressedTexImage2D(GLenum target, GLint level,
                                     static_cast<uint32_t>(height), isDxt5, rgba.data())) {
                 __real_glTexImage2D(target, level, GL_RGBA, width, height, border,
                                     GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                applyExperimentalAnisoIfEnabled(target, level);
                 // The read-back runs on this path too, so the same log line
                 // proves the fix: with swdxt=1 it must report match=1 against
                 // the very same bytes that the GPU path got wrong.
@@ -1161,6 +1268,7 @@ extern "C" void __wrap_glCompressedTexImage2D(GLenum target, GLint level,
 
     __real_glCompressedTexImage2D(target, level, internalformat, width, height, border,
                                   imageSize, data);
+    applyExperimentalAnisoIfEnabled(target, level);
     dxtRememberUploadedTexel(target, level, internalformat, width, height, data);
 }
 
@@ -1469,12 +1577,16 @@ extern "C" void __wrap_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         return;
     }
     gfxNoteDrawArrays();
-    gfxTextProbeDraw(mode, first, count);
+    if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
+        gfxTextProbeDraw(mode, first, count);
+        __real_glDrawArrays(mode, first, count);
+        // The text probe reads the quad's own screen rectangle back out of the
+        // framebuffer, and that has to happen AFTER the draw: a readback taken
+        // before it would only show the background the quad was drawn over.
+        gfxTextProbeDrawFinished();
+        return;
+    }
     __real_glDrawArrays(mode, first, count);
-    // The text probe reads the quad's own screen rectangle back out of the
-    // framebuffer, and that has to happen AFTER the draw: a readback taken
-    // before it would only show the background the quad was drawn over.
-    gfxTextProbeDrawFinished();
 }
 
 extern "C" void __wrap_glDrawElements(GLenum mode, GLsizei count, GLenum type,

@@ -1297,6 +1297,25 @@ int gfxRealSurfaceHeight() {
     return s_realSurfaceHeight;
 }
 
+static bool s_experimentalUltra = false;
+static bool s_anisoTrilinear = false;
+
+void gfxSetExperimentalUltra(bool enabled) {
+    s_experimentalUltra = enabled;
+}
+
+bool gfxExperimentalUltra() {
+    return s_experimentalUltra;
+}
+
+void gfxSetAnisoTrilinearEnabled(bool enabled) {
+    s_anisoTrilinear = enabled;
+}
+
+bool gfxAnisoTrilinearEnabled() {
+    return s_anisoTrilinear || s_experimentalUltra;
+}
+
 // Whether the port owns an offscreen target of the view size.  The view probe
 // sets it once the FBO and its blit program are really there.
 static bool s_offscreenTargetReady = false;

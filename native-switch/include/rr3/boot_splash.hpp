@@ -5,6 +5,10 @@
 
 namespace rr3 {
 
+// Chooses an EGLConfig on `display`, requesting 4x MSAA first when the
+// experimental Ultra+ preset is active and falling back to non-MSAA config.
+bool chooseSwitchEglConfig(EGLDisplay display, EGLConfig* outConfig);
+
 // Initializes the switch platform & configures NWindow surface dimensions from
 // docked state / rr3-screen.txt, updating gfxRealSurfaceWidth/Height.
 void configureBootWindowSurface(NWindow* window, bool logDimensions);

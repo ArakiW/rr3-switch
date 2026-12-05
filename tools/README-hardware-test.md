@@ -147,14 +147,19 @@ phase=guest-scanf-bounded ... input=truncated in_len=512 fmt=ok fmt_len=16
 ### 0.4 你要做的
 
 **装 NSP（推荐）**：从 [Release](https://github.com/ArakiW/rr3-switch/releases/latest) 下
-`rr3-native-rehost.nsp`（v0.24.0 是 50,891,480 字节），用 NSP 安装器装上
+`rr3-native-rehost.nsp`（v0.27.1 是 50,902,232 字节），用 NSP 安装器装上
 （DBI / Tinfoil / Awoo / NSz，或 hbloader + sigpatches）。装完它就是一个「游戏」，从主菜单直接点开。
 
-**不想装 NSP**：同一个 Release 里的 `rr3-switch-app-20261202-v0.24.0.zip`（约 94.4 MiB：NSP + NRO + `rr3.romfs` + 卡片脚本与示例配置），
+**不想装 NSP**：同一个 Release 里的 `rr3-switch-app-20261205-v0.27.1.zip`（NSP + NRO + `rr3.romfs` + 卡片脚本与示例配置），
 解包，把 `switch\` 里的东西覆盖到卡根即可，再用 Homebrew Launcher 启动。
 **不要删 `switch/rr3-gfx.conf`。**
 
-- **`v0.24.0` 新增画质与个人资料改名入口**：默认启用 `Switch Ultra`（融合 `SimRigTV` 高模 / 190 项全特效与 iOS Pro 光影，底座默认原生 `1080p`）；可在主菜单按 **`L + R + -`** 切到 `2:SWITCH` 页面实时切换 `GRAPHICS`（`SWITCH ULTRA` / `IOS PRO` / `STOCK / CFG`），或选中 `PLAYER NAME` 呼出系统软键盘修改个人资料名称（也可提前写入 `rr3-switch.conf` 的 `player_name=`）。
+- **`v0.27.1` 真机频率紧急修复**：彻底移除所有 `ApmCpuBoostMode_FastLoad` 调用并全程锁定 `ApmCpuBoostMode_Normal` 标准频率，根治重置存档后直入新手教学赛导致 CPU/内存强拉极限超频、GPU 锁死 `76.8 MHz` 的真机缺陷（超频由玩家通过 `sys-clk` 自主控制）。
+- **`v0.27.0` Switch 封顶画质升级**：
+  - **可选全 547 车 AI 超分高清车辆贴图包（`hd-vehicles-1.romfs` + `hd-vehicles-2.romfs`）**：将独立包内的两卷（分别 `1.83 GiB` / `1.67 GiB`，单卷均 `< 2 GiB`，原生兼容 FAT32/exFAT）复制到 `/switch/rr3-native-rehost/data/` 即可自动热挂载为 `rr3hd0:` / `rr3hd1:`，覆盖全部 547 辆车的 2K 车身涂装与赞助商文字、1K/2K DXT5 独立 Alpha 厂商车标、1K 轮毂与 2K 内饰（不改基础包、0 MD5 冲突；主菜单 `L + R + -` → `2:SWITCH` 底栏显示绿色 `HD CAR TEXTURE PACK: ACTIVE (rr3hd)` 即生效）。
+  - **彻底修复客机 `CAR_LOD_MAPPING` 反转阈值缺陷 + 16x AF 下放默认档**：反汇编 `CarLodMapping::evaluate` 证实低阈值对应高画质（`0` = 全距离锁定 `A / Mip 0`）。默认 `Switch Ultra` 新增车库 A 档、对手高精 Mip 档并同步开放宿主层 `16x` 各向异性 + 三线性过滤；`ULTRA+ (EXP)` 封顶档将全部 10 张 `CAR_LOD_MAPPING_*` 表锁死 `A, 0`，自定义涂装 `4096` / 贴纸 `2048`、`MIPMAP_BIAS=-2.5`。
+  - **实时 AMD FidelityFX CAS 对比度自适应锐化**：在 `2:SWITCH` 第 7 行新增 `SHARPEN (CAS)`（`OFF` / `LOW (CAS)` / `HIGH (CAS)`，默认 `LOW`，无需重启即刻生效，自动写入 `rr3-switch.conf` `cas_sharpen=`）。
+  - **延续 `v0.26.0` 核心功能**：`2:SWITCH` 一键 `RESET SAVE`（自动备份至 `save/reset-backup/`）、`256 KiB` 线程栈防闪退、`PLAYER NAME` 软键盘改名与底座原生 `1080p`。
 
 **包里已经有的**：客机运行时、界面字体、开机封面、`.depot` 文本（NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节）。
 **包里没有的**：**游戏数据**——那 7 个数据卷（单个均 `< 2 GiB`，兼容 FAT32/exFAT）要你自己准备（见 §1.0 与 §10.8）。
@@ -252,7 +257,7 @@ lr=0x87d40de54    ← 宿主：deliverServerTime
 
 **包里没有的是游戏数据**：那 7 个数据卷（贴图、赛道、车、音频）任何发布包里都没有，
 要你自己用数据包做（§10.8）。客机运行时、界面字体和 `.depot` 文本则**随 NSP 一起发布**
-（v0.24.0 NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节，含开机封面）。
+（v0.26.0 NSP 的 RomFS 实测 36 个文件 / 45,115,260 字节，含开机封面）。
 
 **如果你用的是 NRO 变体**（干净构建的 NRO，或者卡上没装 NSP），
 下面这些要**你自己**从你自己的应用副本里取出来，放到卡的 `sdmc:/switch/rr3-native-rehost/` 旁边：

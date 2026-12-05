@@ -736,10 +736,12 @@ int main(int argc, char** argv) {
     // Japanese, Korean, European, and symbol fallback with zero boot I/O.
     glyphvector::initSharedFonts();
 
-    // Boost CPU clock to 1785 MHz during CPU-bound asset mounting, ELF linking,
-    // and guest constructor initialization. Restored to Normal (full GPU clock)
-    // right before 3D rendering begins in the view probe.
-    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+    // Explicitly stay in ApmCpuBoostMode_Normal (stock Horizon clocks, full GPU
+    // frequency). Never invoke ApmCpuBoostMode_FastLoad: it downclocks GPU to
+    // 76.8 MHz (breaking post-reset tutorial races where main menu is skipped)
+    // and triggers extreme CPU/EMC boost tables on OC-patched Switches that can
+    // destabilize hardware. Users who want OC can configure sys-clk freely.
+    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
 
     // Enable Mesa's persistent on-disk GLSL shader cache on SD card so the
     // 1,100+ shaders RR3 compiles on launch are reused on subsequent boots.
@@ -755,6 +757,10 @@ int main(int argc, char** argv) {
                "sdmc:/switch/rr3-native-rehost/cache/mesa_shaders", 1);
         setenv("XDG_CACHE_HOME", "sdmc:/switch/rr3-native-rehost/cache", 1);
     }
+    // Never set MESA_NO_ERROR=1: RR3's HDR post-processing FBO setup probes
+    // texture/attachment formats via glGetError(), so suppressing Mesa GL error
+    // validation breaks on-track HDR rendering (1D vertical-stripe corruption
+    // on ios_pro / Switch Ultra / Ultra+ EXP).
 
     // Present the bundled ArakiW tribute splash right after RomFS/SD mount
     // (before external data, ELF linking, or guest JNI constructor init) so the

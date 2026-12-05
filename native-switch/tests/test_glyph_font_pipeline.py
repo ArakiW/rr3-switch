@@ -85,12 +85,16 @@ def main() -> int:
         'symbol_resolver.cpp must bind usleep to bionicUsleep'
     )
 
-    # 3. Boot CPU boost and restore before GPU rendering.
-    fast_idx = main_src.find('ApmCpuBoostMode_FastLoad')
+    # 3. Never invoke ApmCpuBoostMode_FastLoad (keeps GPU at full clock and
+    #    avoids forced CPU/EMC boost OC crashes, including post-reset tutorial races).
+    main_code = [l for l in main_src.splitlines() if not l.lstrip().startswith('//')]
+    assert not any('ApmCpuBoostMode_FastLoad' in l for l in main_code), (
+        'main.cpp must NOT invoke ApmCpuBoostMode_FastLoad (throttles GPU to 76.8 MHz)'
+    )
     normal_idx = main_src.find('ApmCpuBoostMode_Normal')
     probe_idx = main_src.find('rr3::runGuestViewProbe(')
-    assert fast_idx > 0 and normal_idx > fast_idx and probe_idx > normal_idx, (
-        'main.cpp must enable FastLoad during boot and restore Normal BEFORE runGuestViewProbe'
+    assert normal_idx > 0 and probe_idx > normal_idx, (
+        'main.cpp must explicitly enforce ApmCpuBoostMode_Normal before runGuestViewProbe'
     )
     assert 'glyphvector::initSharedFonts()' in main_src, (
         'main.cpp must initialize Switch shared fonts before guest boot'

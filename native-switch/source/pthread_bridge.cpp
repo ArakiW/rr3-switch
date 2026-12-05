@@ -33,6 +33,10 @@ constexpr size_t kThreadCapacity = 96;
 constexpr int kGuestJoinable = 0;
 constexpr int kGuestDetached = 1;
 constexpr size_t kGuestMinimumStackSize = 0x4000;
+// Host filesystem shims (newlib/romfs/path resolution) run on guest-spawned
+// worker threads. Clamp host stack size so small Android stack requests
+// (16-32 KiB) never hit a guard page during deep native path calls.
+constexpr size_t kHostMinimumStackSize = 256u * 1024u;
 
 enum class ThreadLifecycle {
     Running,
@@ -5651,8 +5655,11 @@ int guestPthreadCreate(GuestThread* thread, const void* attribute,
     int result = ::pthread_attr_init(&hostAttribute);
     if (result != 0) return result;
     result = ::pthread_attr_setdetachstate(&hostAttribute, PTHREAD_CREATE_JOINABLE);
-    if (result == 0 && guestStackSize != 0) {
-        result = ::pthread_attr_setstacksize(&hostAttribute, guestStackSize);
+    if (result == 0) {
+        const size_t hostStackSize =
+            guestStackSize < kHostMinimumStackSize ? kHostMinimumStackSize
+                                                   : guestStackSize;
+        result = ::pthread_attr_setstacksize(&hostAttribute, hostStackSize);
     }
     pthread_t hostThread{};
     if (result == 0) {

@@ -505,6 +505,10 @@ const char* guestSettingsProfileForTier(const char* tier) {
     if (std::strcmp(lowered, "simrig") == 0 ||
         std::strcmp(lowered, "ultra") == 0 ||
         std::strcmp(lowered, "switchultra") == 0 ||
+        std::strcmp(lowered, "ultra_exp") == 0 ||
+        std::strcmp(lowered, "ultraexp") == 0 ||
+        std::strcmp(lowered, "ultra+") == 0 ||
+        std::strcmp(lowered, "extreme") == 0 ||
         std::strcmp(lowered, "max") == 0) {
         return "SimRigTV";
     }
@@ -522,6 +526,10 @@ const char* guestSettingsShaderFeaturesForTier(const char* tier) {
     toLowerInPlace(lowered);
     if (std::strcmp(lowered, "ultra") == 0 ||
         std::strcmp(lowered, "switchultra") == 0 ||
+        std::strcmp(lowered, "ultra_exp") == 0 ||
+        std::strcmp(lowered, "ultraexp") == 0 ||
+        std::strcmp(lowered, "ultra+") == 0 ||
+        std::strcmp(lowered, "extreme") == 0 ||
         std::strcmp(lowered, "max") == 0) {
         return "AAA-SimRigTV-MaxEffects";
     }
@@ -638,9 +646,16 @@ bool guestSettingsLoad(const char* path, GuestSettings& out) {
                     char lowered[32]{};
                     copyBounded(lowered, sizeof(lowered), value);
                     toLowerInPlace(lowered);
-                    if (std::strcmp(lowered, "ultra") == 0 ||
-                        std::strcmp(lowered, "switchultra") == 0 ||
-                        std::strcmp(lowered, "max") == 0) {
+                    if (std::strcmp(lowered, "ultra_exp") == 0 ||
+                        std::strcmp(lowered, "ultraexp") == 0 ||
+                        std::strcmp(lowered, "ultra+") == 0 ||
+                        std::strcmp(lowered, "extreme") == 0) {
+                        out.switchUltraMode = true;
+                        out.experimentalUltraMode = true;
+                        out.keepSafeUiLayout = true;
+                    } else if (std::strcmp(lowered, "ultra") == 0 ||
+                               std::strcmp(lowered, "switchultra") == 0 ||
+                               std::strcmp(lowered, "max") == 0) {
                         out.switchUltraMode = true;
                         out.keepSafeUiLayout = true;
                     } else if (std::strcmp(lowered, "ios") == 0 ||
@@ -812,28 +827,33 @@ struct PresetKeyValue {
     const char* value;
 };
 
-// Switch Signature Ultra: combines SimRigTV high-poly opponent/wheel/cubemap
-// LODs and 1024 cubemaps / AF with AAA 2048 livery / 1024 decal textures and
-// full iOS/Pro HDR, planar reflections, ambient occlusion, realtime & interior
-// shadows, DoF, PBR water, pause blur, and 4x MSAA.
+// Switch Signature Ultra: crisp HD car liveries (2048 livery / 1024 decal,
+// LOD-A player/garage/menu + Mip 0 player textures + 8x AF) with full HDR,
+// realtime car shadows, AO, PBR water, and high-res UI, while trimming hidden
+// Tegra X1 GPU waste (256 cubemap without dynamic blur/cars-in-cubemap, no
+// garage floor planar double-render or fullscreen DoF blur, balanced distant
+// opponent/wheel/driver geometry LODs) for smooth real-Switch framerates.
 constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"AA_LEVEL", "4"},
-    {"CUBE_MAP_DIMENSIONS", "1024"},
+    {"CUBE_MAP_DIMENSIONS", "256"},
     {"CUSTOMISATION_DECAL_TEXTURE_SIZE", "1024"},
     {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "2048"},
-    {"MIPMAP_BIAS", "-2.0"},
+    {"MIPMAP_BIAS", "-1.5"},
     {"USE_ANISOTROPIC_FILTERING", "true"},
     {"USE_PBR_WATER", "true"},
+    // Keep USE_PAUSE_BLUR enabled under AAA-SimRigTV-MaxEffects.feats: RR3's
+    // HDR/post-process pipeline shares its FBO target, and setting it false
+    // causes 1D vertical-stripe corruption during track races.
     {"USE_PAUSE_BLUR", "true"},
     {"USE_HDR_POST_PROCESS", "true"},
     {"TONEMAP", "true"},
     {"GAMMA_CORRECTION", "true"},
     {"USE_HDR_AUTOMATIC_EXPOSURE", "true"},
     {"ENV_MAP_HDR", "true"},
-    {"ENV_MAP_DYNAMIC_BLUR", "true"},
-    {"CAR_PLANAR_REFLECTION", "true"},
+    {"ENV_MAP_DYNAMIC_BLUR", "false"},
+    {"CAR_PLANAR_REFLECTION", "false"},
     {"DYNAMIC_CAR_REFLECTIONS", "true"},
-    {"RENDER_CARS_IN_CUBEMAP", "true"},
+    {"RENDER_CARS_IN_CUBEMAP", "false"},
     {"CAR_AMBIENT_OCCLUSION", "true"},
     {"CAR_INTERIOR_SHADOW_MAPS", "true"},
     {"USE_REALTIME_CAR_SHADOW_MAPS", "true"},
@@ -842,11 +862,11 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"EXTERIOR_SHADOWS_MENU", "true"},
     {"EXTERIOR_SHADOWS_PLAYER", "true"},
     {"EXTERIOR_SHADOWS_OPPONENT", "true"},
-    {"PARTICLE_CAST_SHADOW", "true"},
+    {"PARTICLE_CAST_SHADOW", "false"},
     {"SKID_MARK_DEFERRED_LIGHTMAP", "true"},
-    {"DEPTH_OF_FIELD_ALLOWED", "true"},
-    {"LENS_FLARE_SCALE", "16.0"},
-    {"PROP_MIN_COVERAGE", "0.001"},
+    {"DEPTH_OF_FIELD_ALLOWED", "false"},
+    {"LENS_FLARE_SCALE", "12.0"},
+    {"PROP_MIN_COVERAGE", "0.005"},
     {"FULL_OPPONENT_DAMAGE", "true"},
     {"USE_PARTICLE_EFFECTS", "true"},
     {"USE_FULL_SCREEN_EFFECTS", "true"},
@@ -857,8 +877,60 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"ANIMATED_NASCAR_NET", "true"},
     {"MENU_ANIMATED_SHADOWS", "true"},
     {"AUDIO_MIX_RATE", "48000"},
+    {"HIGH_RES_MENU", "true"},
+    {"FONT_PAGE_SIZE", "2048"},
+    {"REDUCED_PNG_BITDEPTH", "false"},
+    {"USE_32BIT_COLOR_BUFFER", "true"},
+    {"CAR_LOD_MAPPING_PLAYER", "Player ultra\nA, 0"},
+    {"CAR_LOD_MAPPING_MENU", "Menu ultra\nA, 0"},
+    {"CAR_LOD_MAPPING_GARAGE", "Garage ultra\nA, 0"},
+    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap ultra\nA, 0"},
+    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap ultra\nA, 150\nB, 40\nC, 0"},
+    {"CAR_LOD_MAPPING_OPPONENT", "Opponent ultra\nA, 600\nB, 180\nC, 40\nD, 0"},
+    {"CAR_LOD_MAPPING_WHEELS", "Wheels ultra\nA, 300\nB, 80\nC, 0"},
+    {"CAR_LOD_MAPPING_DRIVER", "Driver ultra\nA, 500\nB, 0"},
+    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap ultra\nC, 2000\nD, 0"},
+    {"PIXEL_THRESHOLD_CUBEMAP_HIGH_DETAIL", "48"},
+    {"PIXEL_THRESHOLD_CUBEMAP_NORMAL", "80"},
+    {"PIXEL_THRESHOLD_CUBEMAP_LOW_DETAIL", "160"},
     {"DEVICE_DESCRIPTION", "Switch Ultra"},
     {"Notes:", "Nintendo Switch Signature Ultra"},
+};
+
+// Switch Ceiling Ultra+ (Experimental): keeps player/garage/menu cars and ALL
+// vehicle texture mipmaps permanently at LOD-A / Mip 0 with 4096 livery / 2048
+// decal, 2048x1536 HD UI atlas, planar reflections, cars-in-cubemap, and 16x
+// AF, while trimming purely invisible GPU waste (512 cubemap instead of 1024
+// with dynamic blur & DoF off, sane cubemap prop culling, and far-distance
+// opponent geometry LOD dropoff) for dramatically higher Switch FPS.
+constexpr PresetKeyValue kExperimentalUltraOverrides[] = {
+    {"GUI_ATLAS_OVERRIDE", "2048x1536"},
+    {"CUBE_MAP_DIMENSIONS", "512"},
+    {"CAR_PLANAR_REFLECTION", "true"},
+    {"RENDER_CARS_IN_CUBEMAP", "true"},
+    {"ENV_MAP_DYNAMIC_BLUR", "false"},
+    {"DEPTH_OF_FIELD_ALLOWED", "false"},
+    {"CAR_LOD_MAPPING_PLAYER", "Player max\nA, 0"},
+    {"CAR_LOD_MAPPING_MENU", "Menu max\nA, 0"},
+    {"CAR_LOD_MAPPING_GARAGE", "Garage max\nA, 0"},
+    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap max\nA, 0"},
+    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap max\nA, 0"},
+    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap opt\nB, 2500\nC, 600\nD, 0"},
+    {"CAR_LOD_MAPPING_OPPONENT", "Opponent opt\nA, 250\nB, 60\nC, 15\nD, 0"},
+    {"CAR_LOD_MAPPING_WHEELS", "Wheels opt\nA, 120\nB, 30\nC, 0"},
+    {"CAR_LOD_MAPPING_WHEELS_MENU", "Menu wheels max\nA, 0"},
+    {"CAR_LOD_MAPPING_DRIVER", "Driver opt\nA, 200\nB, 0"},
+    {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "4096"},
+    {"CUSTOMISATION_DECAL_TEXTURE_SIZE", "2048"},
+    {"MIPMAP_BIAS", "-2.0"},
+    {"PIXEL_THRESHOLD_CUBEMAP_HIGH_DETAIL", "24"},
+    {"PIXEL_THRESHOLD_CUBEMAP_NORMAL", "48"},
+    {"PIXEL_THRESHOLD_CUBEMAP_LOW_DETAIL", "96"},
+    {"PIXEL_THRESHOLD_NORMAL", "1"},
+    {"PROP_MIN_COVERAGE", "0.001"},
+    {"PARTICLE_SCALE", "1.0"},
+    {"DEVICE_DESCRIPTION", "Switch Ultra+ MAX"},
+    {"Notes:", "Switch Ceiling Ultra+ Experimental"},
 };
 
 constexpr PresetKeyValue kIosProOverrides[] = {
@@ -964,11 +1036,18 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
     if (settings.keepSafeUiLayout) {
         preserveUiLayoutFromRequested(requested, base);
     }
-    if (settings.switchUltraMode) {
+    if (settings.switchUltraMode || settings.experimentalUltraMode) {
         applyPresetOverrideTable(
             kSwitchUltraOverrides,
             sizeof(kSwitchUltraOverrides) / sizeof(kSwitchUltraOverrides[0]),
             base, changed);
+        if (settings.experimentalUltraMode) {
+            applyPresetOverrideTable(
+                kExperimentalUltraOverrides,
+                sizeof(kExperimentalUltraOverrides) /
+                    sizeof(kExperimentalUltraOverrides[0]),
+                base, changed);
+        }
     } else if (settings.iosProMode) {
         applyPresetOverrideTable(
             kIosProOverrides,
@@ -1019,12 +1098,15 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
     // the bytes come from; the result says whether that happened.
     result.tierApplied = settings.profile[0] != '\0';
     copyBounded(result.profile, sizeof(result.profile),
-                settings.switchUltraMode
-                    ? "SwitchUltra"
-                    : (settings.iosProMode
-                           ? "IosPro"
-                           : (settings.profile[0] != '\0' ? settings.profile
-                                                          : "requested")));
+                settings.experimentalUltraMode
+                    ? "SwitchUltraExp"
+                    : (settings.switchUltraMode
+                           ? "SwitchUltra"
+                           : (settings.iosProMode
+                                  ? "IosPro"
+                                  : (settings.profile[0] != '\0'
+                                         ? settings.profile
+                                         : "requested"))));
     return true;
 }
 

@@ -307,6 +307,69 @@ bool presentBootSplashEgl(EGLDisplay display, EGLSurface surface,
     return true;
 }
 
+bool chooseSwitchEglConfig(EGLDisplay display, EGLConfig* outConfig) {
+    if (display == EGL_NO_DISPLAY || outConfig == nullptr) {
+        return false;
+    }
+    rr3::initSwitchPlatform();
+    const bool expUltra =
+        rr3::switchPlatformSettings().graphicsPreset ==
+        rr3::platform::GraphicsPreset::UltraExp;
+    rr3::gfxSetExperimentalUltra(expUltra);
+
+    EGLint configCount = 0;
+    if (expUltra) {
+        EGLint grantedSamples = 0;
+        for (EGLint samples : {4, 2}) {
+            const EGLint msaaAttributes[] = {
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_ALPHA_SIZE, 8,
+                EGL_DEPTH_SIZE, 24,
+                EGL_STENCIL_SIZE, 8,
+                EGL_SAMPLE_BUFFERS, 1,
+                EGL_SAMPLES, samples,
+                EGL_NONE,
+            };
+            if (eglChooseConfig(display, msaaAttributes, outConfig, 1,
+                                &configCount) == EGL_TRUE &&
+                configCount > 0) {
+                grantedSamples = samples;
+                break;
+            }
+            configCount = 0;
+        }
+        char diag[96];
+        if (configCount > 0) {
+            std::snprintf(diag, sizeof(diag),
+                          "granted=1 samples=%d count=%d", grantedSamples,
+                          configCount);
+        } else {
+            std::snprintf(diag, sizeof(diag),
+                          "granted=0 fallback=1 err=0x%x",
+                          static_cast<unsigned>(eglGetError()));
+        }
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "view-egl-exp-msaa", 251, 0, diag);
+    }
+    if (configCount > 0) {
+        return true;
+    }
+    constexpr EGLint configAttributes[] = {
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24,
+        EGL_STENCIL_SIZE, 8,
+        EGL_NONE,
+    };
+    return eglChooseConfig(display, configAttributes, outConfig, 1,
+                           &configCount) == EGL_TRUE &&
+           configCount > 0;
+}
+
 bool presentEarlyBootSplash() {
     if (g_earlySplashEgl.active || gfxNullActive() || !gfxSkipFramebufferUi()) {
         return g_earlySplashEgl.active;
@@ -325,19 +388,8 @@ bool presentEarlyBootSplash() {
         eglTerminate(display);
         return false;
     }
-    constexpr EGLint configAttributes[] = {
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 24,
-        EGL_STENCIL_SIZE, 8,
-        EGL_NONE,
-    };
     EGLConfig config{};
-    EGLint configCount = 0;
-    if (eglChooseConfig(display, configAttributes, &config, 1, &configCount) != EGL_TRUE ||
-        configCount == 0) {
+    if (!chooseSwitchEglConfig(display, &config)) {
         eglTerminate(display);
         return false;
     }

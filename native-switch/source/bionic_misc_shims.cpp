@@ -11,6 +11,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -351,7 +352,14 @@ void bionicReadThreadSleepStats(uint64_t* usleepUs, uint32_t* usleepCalls,
 }
 
 int bionicUsleep(unsigned int usec) {
-    const uintptr_t bias = resolveMainImageLoadBias();
+    static std::atomic<uintptr_t> s_cachedBias{0};
+    uintptr_t bias = s_cachedBias.load(std::memory_order_relaxed);
+    if (bias == 0) {
+        bias = resolveMainImageLoadBias();
+        if (bias != 0) {
+            s_cachedBias.store(bias, std::memory_order_relaxed);
+        }
+    }
     const uintptr_t caller =
         reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     // Real Racing 3's menu render loop (libRealRacing3.so ELF 0x12af0e8..0x12af100)
@@ -361,7 +369,7 @@ int bionicUsleep(unsigned int usec) {
     // The Switch host frame loop in guest_view_probe.cpp already paces cleanly
     // to 60 Hz (16.67 ms), so skip ONLY that exact battery-saver call site to
     // unlock smooth 60 FPS menus without altering any worker/sync usleep.
-    if (usec > 0 && usec <= 41000u && bias != 0 &&
+    if (usec > 0 && usec <= 60000u && bias != 0 &&
         caller >= bias + 0x12af100ULL &&
         caller <= bias + 0x12af108ULL) {
         return 0;

@@ -600,6 +600,24 @@ constexpr const char* kSaveRoot = "sdmc:/switch/rr3-native-rehost/save";
 constexpr const char* kCacheRoot = "sdmc:/switch/rr3-native-rehost/cache";
 constexpr const char* kLooseDataRoot =
     "sdmc:/switch/rr3-native-rehost/data/loose";
+struct HdVehicleVolumeSpec {
+    const char* path;
+    const char* device;
+    const char* prefix;
+};
+constexpr HdVehicleVolumeSpec kHdVehicleVolumes[] = {
+    {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles.romfs", "rr3hd", "rr3hd:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-1.romfs", "rr3hd0", "rr3hd0:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-2.romfs", "rr3hd1", "rr3hd1:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-3.romfs", "rr3hd2", "rr3hd2:"},
+};
+constexpr size_t kHdVehicleVolumeCount =
+    sizeof(kHdVehicleVolumes) / sizeof(kHdVehicleVolumes[0]);
+constexpr const char* kHdVehiclesLooseRoot =
+    "sdmc:/switch/rr3-native-rehost/data/hd-vehicles";
+bool gHdVehiclesMounted[kHdVehicleVolumeCount]{};
+bool gHdVehiclesAnyMounted = false;
+bool gHdVehiclesLoose = false;
 // Last successfully opened gui directory (for DT_UNKNOWN recovery in readdir).
 const char* g_lastOpendirPath = nullptr;
 // When listing the bare gui_assets folder, synthesize the ONE child the
@@ -900,6 +918,145 @@ bool ensureDirectory(const char* path) {
 #define RR3_TOUCH_STUBS 0
 #endif
 
+constexpr const char* kDocRoot = "sdmc:/switch/rr3-native-rehost/doc";
+constexpr const char* kDepotCardRoot = "sdmc:/switch/rr3-native-rehost/.depot";
+constexpr const char* kSaveResetBackupRoot =
+    "sdmc:/switch/rr3-native-rehost/save/reset-backup";
+constexpr const char* kSaveResetBackupDoc =
+    "sdmc:/switch/rr3-native-rehost/save/reset-backup/doc";
+constexpr const char* kSaveResetBackupDepot =
+    "sdmc:/switch/rr3-native-rehost/save/reset-backup/depot";
+constexpr const char* kSaveResetPendingFlag =
+    "sdmc:/switch/rr3-native-rehost/save/reset-pending.flag";
+
+bool g_saveWritesLocked = false;
+
+[[gnu::noinline]] bool isDepotSaveBackupFile(const char* name) {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(name, "profile.dat") == 0) {
+        return true;
+    }
+    const size_t len = std::strlen(name);
+    if (len >= 4) {
+        const char* tail = name + (len - 4);
+        if ((tail[0] == '.') &&
+            (tail[1] == 'b' || tail[1] == 'B') &&
+            (tail[2] == 'a' || tail[2] == 'A') &&
+            (tail[3] == 'k' || tail[3] == 'K')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[gnu::noinline]] bool isLockedSaveWritePath(const char* primary) {
+    if (primary == nullptr || primary[0] == '\0') {
+        return false;
+    }
+    if (std::strncmp(primary, "sdmc:/switch/rr3-native-rehost/doc/", 35) == 0) {
+        return true;
+    }
+    if (std::strncmp(primary, "sdmc:/switch/rr3-native-rehost/.depot/", 38) == 0) {
+        const char* rel = primary + 38;
+        if (std::strchr(rel, '/') == nullptr && isDepotSaveBackupFile(rel)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[gnu::noinline]] bool copyFileForSaveBackup(const char* srcPath, const char* dstPath) {
+    std::FILE* in = std::fopen(srcPath, "rb");
+    if (in == nullptr) {
+        return false;
+    }
+    std::FILE* out = std::fopen(dstPath, "wb");
+    if (out == nullptr) {
+        std::fclose(in);
+        return false;
+    }
+    char chunk[4096];
+    bool ok = true;
+    while (true) {
+        const size_t got = std::fread(chunk, 1, sizeof(chunk), in);
+        if (got > 0) {
+            if (std::fwrite(chunk, 1, got, out) != got) {
+                ok = false;
+                break;
+            }
+        }
+        if (got < sizeof(chunk)) {
+            if (std::ferror(in) != 0) {
+                ok = false;
+            }
+            break;
+        }
+    }
+    if (std::fclose(out) != 0) {
+        ok = false;
+    }
+    std::fclose(in);
+    return ok;
+}
+
+[[gnu::noinline]] void sweepSaveDirectory(const char* dirPath,
+                                          const char* backupDirPath,
+                                          bool depotBakOnly,
+                                          bool makeBackup,
+                                          unsigned* backedUpOut,
+                                          unsigned* removedOut) {
+    DIR* dir = ::opendir(dirPath);
+    if (dir == nullptr) {
+        return;
+    }
+    char srcPath[512];
+    char dstPath[512];
+    while (struct dirent* entry = ::readdir(dir)) {
+        const char* name = entry->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        if (depotBakOnly && !isDepotSaveBackupFile(name)) {
+            continue;
+        }
+        std::snprintf(srcPath, sizeof(srcPath), "%s/%s", dirPath, name);
+        struct stat st{};
+        if (::stat(srcPath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        if (makeBackup && backupDirPath != nullptr) {
+            std::snprintf(dstPath, sizeof(dstPath), "%s/%s", backupDirPath, name);
+            if (copyFileForSaveBackup(srcPath, dstPath) && backedUpOut != nullptr) {
+                ++(*backedUpOut);
+            }
+        }
+        if (std::remove(srcPath) == 0) {
+            sdStatCacheInvalidate(srcPath);
+            if (removedOut != nullptr) {
+                ++(*removedOut);
+            }
+        }
+    }
+    ::closedir(dir);
+}
+
+[[gnu::noinline]] void applyPendingSaveResetOnBoot() {
+    if (!pathExists(kSaveResetPendingFlag)) {
+        return;
+    }
+    unsigned removed = 0;
+    sweepSaveDirectory(kDocRoot, nullptr, false, false, nullptr, &removed);
+    sweepSaveDirectory(kDepotCardRoot, nullptr, true, false, nullptr, &removed);
+    std::remove(kSaveResetPendingFlag);
+    sdStatCacheInvalidate(kSaveResetPendingFlag);
+    char diag[128];
+    std::snprintf(diag, sizeof(diag), "removed=%u", removed);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-reset-boot-complete", 0, 0, diag);
+}
+
 bool ensureWritableRoots() {
     if (!(ensureDirectory("sdmc:/switch") &&
           ensureDirectory("sdmc:/switch/rr3-native-rehost") &&
@@ -911,6 +1068,7 @@ bool ensureWritableRoots() {
           ensureDirectory(kSaveRoot) && ensureDirectory(kCacheRoot))) {
         return false;
     }
+    applyPendingSaveResetOnBoot();
     // Empty stand-ins so first-boot fopen does not ENOENT. The guest treats
     // missing telemetry/profile as "create later" but the write path also
     // needs the parent directory; creating zero-byte files is enough for read.
@@ -1365,10 +1523,62 @@ bool rewriteGuiResolutionPath(const char* relative, char* out, size_t outSize) {
     return false;
 }
 
-bool writeContentPath(char* output, size_t outputSize, const char* relative) {
+[[gnu::noinline]] bool tryWriteHdVehicleTexturePath(char* output,
+                                                    size_t outputSize,
+                                                    const char* relative) {
+    if (!gHdVehiclesAnyMounted && !gHdVehiclesLoose) {
+        return false;
+    }
+    if (relative == nullptr || !startsWith(relative, "files/.depot/vehicles/")) {
+        return false;
+    }
+    const size_t relLen = std::strlen(relative);
+    constexpr size_t kSuffixLen = 10;  // ".dxt.dds.z"
+    if (relLen <= kSuffixLen ||
+        std::strcmp(relative + relLen - kSuffixLen, ".dxt.dds.z") != 0) {
+        return false;
+    }
+    auto tryRoot = [&](const char* prefix) -> bool {
+        const int written = std::snprintf(output, outputSize, "%s/%s", prefix, relative);
+        if (written > 0 && static_cast<size_t>(written) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
+        // Some vehicles store "/Livery/" instead of "/livery/".
+        const char* liv = std::strstr(relative, "/livery/");
+        if (liv != nullptr) {
+            const size_t headLen = static_cast<size_t>(liv - relative);
+            const int alt = std::snprintf(
+                output, outputSize, "%s/%.*s/Livery/%s", prefix,
+                static_cast<int>(headLen), relative, liv + 8);
+            if (alt > 0 && static_cast<size_t>(alt) < outputSize &&
+                pathExists(output)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (gHdVehiclesAnyMounted) {
+        for (size_t i = 0; i < kHdVehicleVolumeCount; ++i) {
+            if (gHdVehiclesMounted[i] && tryRoot(kHdVehicleVolumes[i].prefix)) {
+                return true;
+            }
+        }
+    }
+    if (gHdVehiclesLoose && tryRoot(kHdVehiclesLooseRoot)) {
+        return true;
+    }
+    output[0] = '\0';
+    return false;
+}
+
+[[gnu::noinline]] bool writeContentPath(char* output, size_t outputSize, const char* relative) {
     if (containsTraversal(relative)) {
         errno = kGuestErrnoEACCES;
         return false;
+    }
+    if (tryWriteHdVehicleTexturePath(output, outputSize, relative)) {
+        return true;
     }
     char rewritten[0x500]{};
     if (rewriteGuiResolutionPath(relative, rewritten, sizeof(rewritten))) {
@@ -1908,7 +2118,7 @@ bool ensureParentDirectories(const char* path) {
 // The card is the app's own writable area, and the path used here is the
 // SAME appLocalPath() the read fallback uses, so the guest's later read of
 // the file it just wrote finds it again.
-void redirectWriteToAppLocal(Resolution& resolution) {
+[[gnu::noinline]] void redirectWriteToAppLocal(Resolution& resolution) {
     char local[0x600]{};
     if (!appLocalPath(resolution.primary, local, sizeof(local))) {
         return;
@@ -1938,7 +2148,7 @@ void redirectWriteToAppLocal(Resolution& resolution) {
 // absolute sdmc: paths under it. isDevicePath used to pass those straight to
 // FAT, so files/.depot/gui_assets/** never reached the seven romfs volumes.
 // Save trees (doc/, cache/, .depot/CC_Data, *.dat) stay on SD.
-bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
+[[gnu::noinline]] bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
                           Resolution& resolution) {
     if (path == nullptr || !startsWith(path, kAppRoot)) {
         return false;
@@ -2113,13 +2323,11 @@ bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
     //     (card candidate was sdmc:/.../.depot/gui/processed/GlobalStyles.gui)
     // The gui_assets branch above is still live and still rewrites, so this
     // plumbing still earns its keep.
-    char effectiveRelative[0x500]{};
-    char guiRewritten[0x500]{};
-    if (rewriteGuiResolutionPath(contentRelative, guiRewritten, sizeof(guiRewritten))) {
-        std::snprintf(effectiveRelative, sizeof(effectiveRelative), "%s", guiRewritten);
-    } else {
-        std::snprintf(effectiveRelative, sizeof(effectiveRelative), "%.1265s", contentRelative);
+    char scratch[0x500]{};
+    if (rewriteGuiResolutionPath(contentRelative, scratch, sizeof(scratch))) {
+        std::snprintf(contentRelative, sizeof(contentRelative), "%s", scratch);
     }
+    const char* effectiveRelative = contentRelative;
     const bool ok = writeContentPath(resolution.primary, sizeof(resolution.primary),
                                      effectiveRelative);
     // THE APP-ROOT FORM IS NOT ALIASED, AND THAT IS DELIBERATE.
@@ -2172,10 +2380,9 @@ bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
         if (appResLeaf != nullptr && !hdToSdFallback) {
             // The legacy .depot target becomes the second candidate, not the
             // only one, so no name that resolved before stops resolving.
-            char alias[0x500]{};
-            std::snprintf(alias, sizeof(alias), "files/.depot/%.1264s", appResLeaf);
+            std::snprintf(scratch, sizeof(scratch), "files/.depot/%.1264s", appResLeaf);
             writeContentPath(resolution.fallback, sizeof(resolution.fallback),
-                             alias);
+                             scratch);
         }
         else if (startsWith(rest, ".depot/") && !hdToSdFallback) {
             // THE REVERSE ALIAS, and it was missing.
@@ -2201,10 +2408,9 @@ bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
             //
             // (asset_list_updates.txt is in NONE of the three packs, so its
             // ENOENT is correct: the shipping game does not have it either.)
-            char alias[0x500]{};
-            std::snprintf(alias, sizeof(alias), "files/apk/res/%.1200s", rest + 7);
+            std::snprintf(scratch, sizeof(scratch), "files/apk/res/%.1200s", rest + 7);
             writeContentPath(resolution.fallback, sizeof(resolution.fallback),
-                             alias);
+                             scratch);
         }
         // THE 2048x1536 -> 960x640 FALLBACK ITSELF.
         //
@@ -2212,13 +2418,12 @@ bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
         // that slot is still empty, so it never displaces the apk/res alias
         // (which resolves names that exist only under files/apk/res/).
         if (hdToSdFallback) {
-            char alias[0x500]{};
             const char* const kHd = "files/.depot/gui_assets/2048x1536";
             const char* const kSd = "files/.depot/gui_assets/960x640";
-            std::snprintf(alias, sizeof(alias), "%s%s", kSd,
+            std::snprintf(scratch, sizeof(scratch), "%s%s", kSd,
                           effectiveRelative + std::strlen(kHd));
             writeContentPath(resolution.fallback, sizeof(resolution.fallback),
-                             alias);
+                             scratch);
         }
         // THE SD CARD IS THE THIRD CANDIDATE, for EVERY path.
         //
@@ -2242,15 +2447,14 @@ bool mapAppRootToContent(const char* path, [[maybe_unused]] bool writing,
         if (std::strncmp(onCard, "files/", 6) == 0) {
             onCard += 6;
         }
-        char cardPath[0x500]{};
         const int cardWritten = std::snprintf(
-            cardPath, sizeof(cardPath), "sdmc:/switch/rr3-native-rehost/%s", onCard);
-        if (cardWritten > 0 && static_cast<size_t>(cardWritten) < sizeof(cardPath)) {
+            scratch, sizeof(scratch), "sdmc:/switch/rr3-native-rehost/%s", onCard);
+        if (cardWritten > 0 && static_cast<size_t>(cardWritten) < sizeof(scratch)) {
             // Only when there is no volume alias already occupying the slot:
             // overwriting it would drop names that resolve inside the volume.
             if (resolution.fallback[0] == '\0') {
                 std::snprintf(resolution.fallback, sizeof(resolution.fallback),
-                              "%s", cardPath);
+                              "%s", scratch);
             }
         }
         logResolvedPathOnce(resolution.primary);
@@ -2537,10 +2741,82 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution);
 // of the profile work; declared here because resolvePath() is where it
 // belongs.  See the note at its definition for WHY it is here and not in the
 // reader.
-bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution);
-bool maybeSubstituteShaderFeatures(const char* guestPath, Resolution& resolution);
+[[gnu::noinline]] bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution);
+[[gnu::noinline]] bool maybeSubstituteShaderFeatures(const char* guestPath, Resolution& resolution);
 
-bool resolvePath(const char* path, bool writing, Resolution& resolution) {
+[[gnu::noinline]] void rewriteAstCardPath(Resolution& resolution) {
+    char card[0x600]{};
+    if (appLocalPath(resolution.primary, card, sizeof(card))) {
+        std::snprintf(resolution.primary, sizeof(resolution.primary), "%s", card);
+        // A ".ast" has exactly one home: no alias, no second candidate.
+        resolution.fallback[0] = '\0';
+        resolution.readOnly = false;
+        if (rr3::gfxPerCallLog()) {
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "map-ast", 0, 0, resolution.primary);
+        }
+    }
+}
+
+[[gnu::noinline]] void traceResolvePathImpl(const char* path, bool writing) {
+    // Item 4: one bounded line, emitted from the first resolvePath of the run,
+    // so the next run can prove items 1-3 are compiled in without re-deriving
+    // anything. Placed here rather than behind the watched-path gate on
+    // purpose: this still fires when NO watched path is ever touched, and that
+    // absence is itself the finding. appendGuestBootLine is fsync-free.
+    {
+        static bool s_announced = false;
+        if (!s_announced) {
+            s_announced = true;
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "cloudcell-visibility", 1, 2,
+                                "phases=rr3api-touch,rr3cloudcell-probe,rr3open-ok,rr3guest-log,rr3guest-log-any "
+                                "caps=hbn4,sidecar40,ccdata16,android_any200 "
+                                "stat_reports=st_size,errno; open_reports=fd,size,head16");
+        }
+    }
+    if (path == nullptr || *path == '\0') {
+        return;
+    }
+    // Demand trace: first 120 paths that mention depot/gui/apk/Tracks so the
+    // next device log shows what the resource manager actually asks for.
+    {
+        static unsigned s_pathLog = 0;
+        if (s_pathLog < 120 &&
+            (std::strstr(path, ".depot") != nullptr ||
+             std::strstr(path, "gui") != nullptr ||
+             std::strstr(path, "apk") != nullptr ||
+             std::strstr(path, "Tracks") != nullptr ||
+             std::strstr(path, "vehicles") != nullptr ||
+             std::strstr(path, "Shaders") != nullptr ||
+             std::strstr(path, ".vsh") != nullptr ||
+             std::strstr(path, ".fsh") != nullptr)) {
+            ++s_pathLog;
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "path-req", s_pathLog, writing ? 1 : 0, path);
+        }
+    }
+    // Item 1: the hbn-touch gate, widened to the Cloudcell sidecar family and
+    // renamed api-touch because it is no longer hbn-specific. gResolveApi was
+    // already populated by all 19 path-taking entry points; the old condition
+    // fired only for hbn, which is why ctd.dat never named itself. Now bounded
+    // per class (kHbnLines / kSidecarLines / kCcDataLines).
+    {
+        const int index = watchedPathClass(path);
+        const unsigned ordinal = claimWatchedLine(index);
+        if (ordinal != 0) {
+            char details[384];
+            std::snprintf(details, sizeof(details),
+                          "class=%s ordinal=%u cap=%u api=%s guest_path=%s writing=%d",
+                          watchedClassName(index), ordinal, watchedCap(index),
+                          gResolveApi, path, writing ? 1 : 0);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "api-touch", ordinal, 0, details);
+        }
+    }
+}
+
+[[gnu::noinline]] bool resolvePath(const char* path, bool writing, Resolution& resolution) {
     // THE RESOLUTION, TIMED SEPARATELY FROM THE SERVICE THAT CALLS IT.
     // See ScopedFsResolveTimer for why: the filesystem service costs a
     // quarter of the round and the resolution cache's counters never move,
@@ -2628,17 +2904,7 @@ bool resolvePath(const char* path, bool writing, Resolution& resolution) {
         // guest writes, the ".ast" it reads back and the ".ast" guestRename()
         // moves are one file by construction, and none of them is ever a
         // read-only volume path.
-        char card[0x600]{};
-        if (appLocalPath(resolution.primary, card, sizeof(card))) {
-            std::snprintf(resolution.primary, sizeof(resolution.primary), "%s", card);
-            // A ".ast" has exactly one home: no alias, no second candidate.
-            resolution.fallback[0] = '\0';
-            resolution.readOnly = false;
-            if (rr3::gfxPerCallLog()) {
-                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                    "map-ast", 0, 0, resolution.primary);
-            }
-        }
+        rewriteAstCardPath(resolution);
     }
     if (resolved && writing) {
         // EVERY write goes through here, so this is the one place that has to
@@ -2646,6 +2912,11 @@ bool resolvePath(const char* path, bool writing, Resolution& resolution) {
         // path it lands on is the app-local one the read fallback also uses,
         // so the guest finds the file again when it reads it back.
         redirectWriteToAppLocal(resolution);
+        if (__atomic_load_n(&g_saveWritesLocked, __ATOMIC_ACQUIRE) &&
+            isLockedSaveWritePath(resolution.primary)) {
+            errno = EROFS;
+            return false;
+        }
     }
     if (!resolved && isAssetListPath(path)) {
         // The request never got as far as an attempt: the resolver refused
@@ -2656,62 +2927,11 @@ bool resolvePath(const char* path, bool writing, Resolution& resolution) {
     return resolved;
 }
 
-bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
-    // Item 4: one bounded line, emitted from the first resolvePath of the run,
-    // so the next run can prove items 1-3 are compiled in without re-deriving
-    // anything. Placed here rather than behind the watched-path gate on
-    // purpose: this still fires when NO watched path is ever touched, and that
-    // absence is itself the finding. appendGuestBootLine is fsync-free.
-    {
-        static bool s_announced = false;
-        if (!s_announced) {
-            s_announced = true;
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "cloudcell-visibility", 1, 2,
-                                "phases=rr3api-touch,rr3cloudcell-probe,rr3open-ok,rr3guest-log,rr3guest-log-any "
-                                "caps=hbn4,sidecar40,ccdata16,android_any200 "
-                                "stat_reports=st_size,errno; open_reports=fd,size,head16");
-        }
-    }
+[[gnu::noinline]] bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
+    traceResolvePathImpl(path, writing);
     if (path == nullptr || *path == '\0') {
         errno = kGuestErrnoENOENT;
         return false;
-    }
-    // Demand trace: first 60 paths that mention depot/gui/apk/Tracks so the
-    // next device log shows what the resource manager actually asks for.
-    {
-        static unsigned s_pathLog = 0;
-        if (s_pathLog < 120 &&
-            (std::strstr(path, ".depot") != nullptr ||
-             std::strstr(path, "gui") != nullptr ||
-             std::strstr(path, "apk") != nullptr ||
-             std::strstr(path, "Tracks") != nullptr ||
-             std::strstr(path, "vehicles") != nullptr ||
-             std::strstr(path, "Shaders") != nullptr ||
-             std::strstr(path, ".vsh") != nullptr ||
-             std::strstr(path, ".fsh") != nullptr)) {
-            ++s_pathLog;
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "path-req", s_pathLog, writing ? 1 : 0, path);
-        }
-    }
-    // Item 1: the hbn-touch gate, widened to the Cloudcell sidecar family and
-    // renamed api-touch because it is no longer hbn-specific. gResolveApi was
-    // already populated by all 19 path-taking entry points; the old condition
-    // fired only for hbn, which is why ctd.dat never named itself. Now bounded
-    // per class (kHbnLines / kSidecarLines / kCcDataLines).
-    {
-        const int index = watchedPathClass(path);
-        const unsigned ordinal = claimWatchedLine(index);
-        if (ordinal != 0) {
-            char details[384];
-            std::snprintf(details, sizeof(details),
-                          "class=%s ordinal=%u cap=%u api=%s guest_path=%s writing=%d",
-                          watchedClassName(index), ordinal, watchedCap(index),
-                          gResolveApi, path, writing ? 1 : 0);
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "api-touch", ordinal, 0, details);
-        }
     }
     if (containsTraversal(path)) {
         errno = kGuestErrnoEACCES;
@@ -2727,19 +2947,25 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
     }
     // Virtual /proc and /sys/devices/system/cpu on SD so guest cpu/feature probes succeed offline.
     if (startsWith(path, "/proc/")) {
-        char mapped[0x200]{};
-        std::snprintf(mapped, sizeof(mapped),
-                      "sdmc:/switch/rr3-native-rehost/proc/%s", path + 6);
-        std::snprintf(resolution.primary, sizeof(resolution.primary), "%s", mapped);
+        const int n = std::snprintf(resolution.primary, sizeof(resolution.primary),
+                                    "sdmc:/switch/rr3-native-rehost/proc/%s", path + 6);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(resolution.primary)) {
+            resolution.primary[0] = '\0';
+            errno = kGuestErrnoENAMETOOLONG;
+            return false;
+        }
         resolution.readOnly = true;
         resolution.mapped = true;
         return true;
     }
     if (startsWith(path, "/sys/devices/system/cpu/")) {
-        char mapped[0x200]{};
-        std::snprintf(mapped, sizeof(mapped),
-                      "sdmc:/switch/rr3-native-rehost/proc/cpu_%s", path + 24);
-        std::snprintf(resolution.primary, sizeof(resolution.primary), "%s", mapped);
+        const int n = std::snprintf(resolution.primary, sizeof(resolution.primary),
+                                    "sdmc:/switch/rr3-native-rehost/proc/cpu_%s", path + 24);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(resolution.primary)) {
+            resolution.primary[0] = '\0';
+            errno = kGuestErrnoENAMETOOLONG;
+            return false;
+        }
         resolution.readOnly = true;
         resolution.mapped = true;
         return true;
@@ -2770,37 +2996,37 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
         return true;
     }
 
+    // Shared scratch buffers across the mutually exclusive relative-path
+    // branches below so stack usage stays compact on guest worker threads.
+    char bufA[0x500]{};
+    char bufB[0x500]{};
+
     if (const char* relative = afterPackageFiles(path)) {
-        char contentRelative[0x500]{};
         // The same doubled separator the app-root path can carry. The guest
         // builds it by joining a directory that ends in "/" with an asset name
         // that starts with "/", and a ROMFS lookup with "//" in it misses a
         // file the volume ships. Compact before anything is built from it.
-        char relativeCompact[0x500]{};
-        compactSlashes(relative, relativeCompact, sizeof(relativeCompact));
-        relative = relativeCompact;
+        compactSlashes(relative, bufA, sizeof(bufA));
+        relative = bufA;
         // Android unpacks the depot under files/. Guest code sometimes asks
         // for files/gui/... or files/gui_assets/... without the .depot/ level.
         // The seven volumes store everything under files/.depot/.
         if (isAssetRelative(relative) && !startsWith(relative, ".depot/") &&
             !startsWith(relative, "files/")) {
-            std::snprintf(contentRelative, sizeof(contentRelative),
-                          "files/.depot/%s", relative);
+            std::snprintf(bufB, sizeof(bufB), "files/.depot/%s", relative);
         }
         else {
-            std::snprintf(contentRelative, sizeof(contentRelative), "files/%s", relative);
+            std::snprintf(bufB, sizeof(bufB), "files/%s", relative);
         }
         resolution.readOnly = true;
         resolution.mapped = true;
-        return writeContentPath(resolution.primary, sizeof(resolution.primary), contentRelative);
+        return writeContentPath(resolution.primary, sizeof(resolution.primary), bufB);
     }
     if (const char* relative = afterPackageRootDepot(path)) {
-        char contentRelative[0x500]{};
-        std::snprintf(contentRelative, sizeof(contentRelative),
-                      "files/.depot/%s", relative);
+        std::snprintf(bufA, sizeof(bufA), "files/.depot/%s", relative);
         resolution.readOnly = true;
         resolution.mapped = true;
-        return writeContentPath(resolution.primary, sizeof(resolution.primary), contentRelative);
+        return writeContentPath(resolution.primary, sizeof(resolution.primary), bufA);
     }
     if (const char* relative = afterInternalCache(path)) {
         resolution.mapped = true;
@@ -2811,15 +3037,13 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
         return writePath(resolution.primary, sizeof(resolution.primary), kSaveRoot, relative);
     }
 
-    char relative[0x500]{};
-    cleanRelative(path, relative, sizeof(relative));
+    cleanRelative(path, bufA, sizeof(bufA));
+    const char* relative = bufA;
     if (startsWith(relative, ".depot/")) {
-        char prefixed[0x500]{};
-        std::snprintf(prefixed, sizeof(prefixed), "files/%s", relative);
+        std::snprintf(bufB, sizeof(bufB), "files/%s", relative);
         resolution.readOnly = true;
         resolution.mapped = true;
-        if (!writeContentPath(resolution.primary, sizeof(resolution.primary),
-                              prefixed)) {
+        if (!writeContentPath(resolution.primary, sizeof(resolution.primary), bufB)) {
             return false;
         }
         // THE CARD-FIRST ORDER, ON THE ASSET PATH SPACE ONLY.
@@ -2846,37 +3070,30 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
         // So: the asset path space gets the card's copy, the runtime path
         // space keeps the volume's, and the two lists and the endpoint all
         // name the same bytes because they all live in the asset path space.
-        applyVolumeFirstAssetOrder(resolution, prefixed);
+        applyVolumeFirstAssetOrder(resolution, bufB);
         return true;
     }
     if (startsWith(relative, "res/")) {
-        char prefixed[0x500]{};
-        std::snprintf(prefixed, sizeof(prefixed), "files/apk/%s", relative);
+        std::snprintf(bufB, sizeof(bufB), "files/apk/%s", relative);
         resolution.readOnly = true;
         resolution.mapped = true;
-        return writeContentPath(resolution.primary, sizeof(resolution.primary), prefixed);
+        return writeContentPath(resolution.primary, sizeof(resolution.primary), bufB);
     }
     if (isAssetRelative(relative)) {
-        char contentRelative[0x500]{};
-        if (startsWith(relative, "files/.depot/")) {
-            std::snprintf(contentRelative, sizeof(contentRelative), "%s", relative);
-        }
-        else if (startsWith(relative, "files/")) {
-            std::snprintf(contentRelative, sizeof(contentRelative), "%s", relative);
+        if (startsWith(relative, "files/.depot/") || startsWith(relative, "files/")) {
+            std::snprintf(bufB, sizeof(bufB), "%s", relative);
         }
         else if (startsWith(relative, ".depot/")) {
-            std::snprintf(contentRelative, sizeof(contentRelative), "files/%s", relative);
+            std::snprintf(bufB, sizeof(bufB), "files/%s", relative);
         }
         else {
             // gui/, Tracks/, vehicles/, audio/, … live under files/.depot/ in
             // the seven volumes; Android asked for them without that prefix.
-            std::snprintf(contentRelative, sizeof(contentRelative),
-                          "files/.depot/%s", relative);
+            std::snprintf(bufB, sizeof(bufB), "files/.depot/%s", relative);
         }
         resolution.readOnly = true;
         resolution.mapped = true;
-        if (!writeContentPath(resolution.primary, sizeof(resolution.primary),
-                              contentRelative)) {
+        if (!writeContentPath(resolution.primary, sizeof(resolution.primary), bufB)) {
             return false;
         }
         // NO CARD-FIRST ORDER HERE. This branch serves the guest's own
@@ -2896,15 +3113,12 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
         // the manifest's md5s describe -- and the 960x640 copy on the SD volume
         // answers when the HD tree does not have the file. See the long note
         // in mapAppRootToContent() and in rewriteGuiResolutionPath().
-        if (startsWith(contentRelative, "files/.depot/gui_assets/2048x1536") &&
+        if (startsWith(bufB, "files/.depot/gui_assets/2048x1536") &&
             resolution.fallback[0] == '\0') {
-            char alias[0x500]{};
             const char* const kHd = "files/.depot/gui_assets/2048x1536";
             const char* const kSd = "files/.depot/gui_assets/960x640";
-            std::snprintf(alias, sizeof(alias), "%s%s", kSd,
-                          contentRelative + std::strlen(kHd));
-            writeContentPath(resolution.fallback, sizeof(resolution.fallback),
-                             alias);
+            std::snprintf(bufA, sizeof(bufA), "%s%s", kSd, bufB + std::strlen(kHd));
+            writeContentPath(resolution.fallback, sizeof(resolution.fallback), bufA);
         }
         return true;
     }
@@ -2918,10 +3132,8 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution) {
         return false;
     }
     if (!writing) {
-        char contentRelative[0x500]{};
-        std::snprintf(contentRelative, sizeof(contentRelative),
-                      "files/.depot/%s", relative);
-        writeContentPath(resolution.fallback, sizeof(resolution.fallback), contentRelative);
+        std::snprintf(bufB, sizeof(bufB), "files/.depot/%s", relative);
+        writeContentPath(resolution.fallback, sizeof(resolution.fallback), bufB);
     }
     return true;
 }
@@ -2977,13 +3189,16 @@ constexpr const char* kProbeSubtree = "vehicles/shaders";
 // guest thread's stack (the bridge allows a 16 KiB one) and a guest path
 // that long does not occur -- the longest one seen is an apk/res path of
 // about 90 characters.
-void logAssetListRequest(const char* guestPath, const Resolution& resolution,
+[[gnu::noinline]] void logAssetListRequest(const char* guestPath, const Resolution& resolution,
                          bool writing, int rc, int lastErrno) {
     static unsigned s_lines = 0;
     if (s_lines >= kAssetListLines) {
         return;
     }
     ++s_lines;
+    if (!rr3::gfxPerCallLog()) {
+        return;
+    }
     char details[0x600];
     __builtin_snprintf(details, sizeof(details),
                        "api=%s writing=%d rc=%d last_errno=%d"
@@ -2993,9 +3208,6 @@ void logAssetListRequest(const char* guestPath, const Resolution& resolution,
                        guestPath != nullptr ? guestPath : "-",
                        resolution.primary[0] != '\0' ? resolution.primary : "-",
                        resolution.fallback[0] != '\0' ? resolution.fallback : "-");
-    if (!rr3::gfxPerCallLog()) {
-        return;
-    }
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "assetlist-req", s_lines, 0, details);
 }
@@ -5786,6 +5998,25 @@ void censusGuiAssetRequest(const char* guestPath, int rc, bool isOpen) {
         if (rr3::gfxPerCallLog()) {
             appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                                 "gui-asset-census-new", 0, 0, details);
+        }
+    }
+    if (isOpen && rc == 0 && std::strcmp(entry->res, "other") != 0) {
+        static bool s_logged2048 = false;
+        static bool s_logged960 = false;
+        bool* flag = nullptr;
+        if (std::strcmp(entry->res, "2048x1536") == 0 && !s_logged2048) {
+            flag = &s_logged2048;
+        } else if (std::strcmp(entry->res, "960x640") == 0 && !s_logged960) {
+            flag = &s_logged960;
+        }
+        if (flag != nullptr) {
+            *flag = true;
+            char atlasDiag[256];
+            std::snprintf(atlasDiag, sizeof(atlasDiag), "res=%s fmt=%s path=%.180s",
+                          entry->res, entry->fmt,
+                          guestPath != nullptr ? guestPath : "-");
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "gui-atlas-open", 0, 0, atlasDiag);
         }
     }
     if (gGuiCensusRequests % kGuiCensusSummaryEvery == 0) {
@@ -8910,7 +9141,8 @@ bool loadProfileSettings() {
     const platform::GraphicsPreset swPreset =
         switchPlatformSettings().graphicsPreset;
     if (settings.tier[0] == '\0' && settings.profile[0] == '\0') {
-        if (swPreset == platform::GraphicsPreset::SwitchUltra) {
+        if (swPreset == platform::GraphicsPreset::UltraExp ||
+            swPreset == platform::GraphicsPreset::SwitchUltra) {
             std::snprintf(settings.profile, sizeof(settings.profile),
                           "%s", "SimRigTV");
             if (settings.shaderFeatures[0] == '\0') {
@@ -8919,6 +9151,8 @@ bool loadProfileSettings() {
                               "%s", "AAA-SimRigTV-MaxEffects");
             }
             settings.switchUltraMode = true;
+            settings.experimentalUltraMode =
+                (swPreset == platform::GraphicsPreset::UltraExp);
             settings.keepSafeUiLayout = true;
         } else if (swPreset == platform::GraphicsPreset::IosPro) {
             std::snprintf(settings.profile, sizeof(settings.profile),
@@ -9217,7 +9451,22 @@ bool buildShaderFeatures(const char* featsName) {
 // THE HOOK.  Called from resolvePath(), which is the one place every path
 // takes -- so the guest's read, the guest's stat and the asset list's md5
 // all see the SAME file.
-bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution) {
+[[gnu::noinline]] void logSettingsSubstituteDiag(const char* phase,
+                                              const char* why, bool substituted,
+                                              const char* guestPath,
+                                              const char* primary,
+                                              const char* generated) {
+    char diag[900];
+    std::snprintf(diag, sizeof(diag),
+                  "why=%.175s substituted=%d guest=%.240s primary=%.240s "
+                  "generated=%.175s",
+                  why, substituted ? 1 : 0,
+                  guestPath != nullptr ? guestPath : "-", primary, generated);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", phase,
+                        0, 0, diag);
+}
+
+[[gnu::noinline]] bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution) {
     if (!hasPlistLeaf(guestPath)) {
         // Not a plist at all: the common case, and quiet.
         return false;
@@ -9249,20 +9498,14 @@ bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution)
     }
     if (s_reported < 12) {
         ++s_reported;
-        char diag[900];
-        std::snprintf(diag, sizeof(diag),
-                      "why=%.175s substituted=%d guest=%.240s primary=%.240s "
-                      "generated=%.175s",
-                      why, substituted ? 1 : 0,
-                      guestPath != nullptr ? guestPath : "-", resolution.primary,
-                      gProfileSettings.generated);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "settings-substitute", 0, 0, diag);
+        logSettingsSubstituteDiag("settings-substitute", why, substituted,
+                                  guestPath, resolution.primary,
+                                  gProfileSettings.generated);
     }
     return substituted;
 }
 
-bool maybeSubstituteShaderFeatures(const char* guestPath,
+[[gnu::noinline]] bool maybeSubstituteShaderFeatures(const char* guestPath,
                                    Resolution& resolution) {
     if (!hasFeatsLeaf(guestPath)) {
         return false;
@@ -9293,15 +9536,9 @@ bool maybeSubstituteShaderFeatures(const char* guestPath,
     }
     if (s_reportedFeats < 8) {
         ++s_reportedFeats;
-        char diag[900];
-        std::snprintf(diag, sizeof(diag),
-                      "why=%.175s substituted=%d guest=%.240s primary=%.240s "
-                      "generated=%.175s",
-                      why, substituted ? 1 : 0,
-                      guestPath != nullptr ? guestPath : "-", resolution.primary,
-                      gProfileSettings.featsGenerated);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "settings-feats-substitute", 0, 0, diag);
+        logSettingsSubstituteDiag("settings-feats-substitute", why, substituted,
+                                  guestPath, resolution.primary,
+                                  gProfileSettings.featsGenerated);
     }
     return substituted;
 }
@@ -9784,6 +10021,41 @@ bool bionicDirentLayoutSelfTest() {
     return true;
 }
 
+[[gnu::noinline]] void mountOptionalHdVehiclesPack() {
+    for (size_t i = 0; i < kHdVehicleVolumeCount; ++i) {
+        gHdVehiclesMounted[i] = false;
+    }
+    gHdVehiclesAnyMounted = false;
+    gHdVehiclesLoose = false;
+    for (size_t i = 0; i < kHdVehicleVolumeCount; ++i) {
+        const auto& spec = kHdVehicleVolumes[i];
+        if (!pathExists(spec.path)) {
+            continue;
+        }
+        const Result rc = romfsMountFromFsdev(spec.path, 0, spec.device);
+        if (R_SUCCEEDED(rc)) {
+            gHdVehiclesMounted[i] = true;
+            gHdVehiclesAnyMounted = true;
+        }
+        char diag[192];
+        std::snprintf(diag, sizeof(diag),
+                      "dev=%s romfs=%d rc=0x%08x path=%s", spec.device,
+                      gHdVehiclesMounted[i] ? 1 : 0, static_cast<unsigned>(rc),
+                      spec.path);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-vehicles-pack", static_cast<uint32_t>(i),
+                            gHdVehiclesMounted[i] ? 1 : 0, diag);
+    }
+    char looseDir[0x300]{};
+    std::snprintf(looseDir, sizeof(looseDir), "%s/files/.depot/vehicles",
+                  kHdVehiclesLooseRoot);
+    if (pathExists(looseDir)) {
+        gHdVehiclesLoose = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-vehicles-pack", 0, 2, "loose=1");
+    }
+}
+
 ExternalDataStatus mountExternalData() {
     fsTrace("[rr3fs] enter\n");
     unmountExternalData();
@@ -9805,6 +10077,7 @@ ExternalDataStatus mountExternalData() {
         gStatus.mountedVolumes = kExternalDataVolumeCount;
         gStatus.ready = gStatus.saveReady && gStatus.cacheReady;
         fsTrace("[rr3fs] forced loose ready\n");
+        mountOptionalHdVehiclesPack();
         return gStatus;
     }
     if (pathExists(looseSentinel)) {
@@ -9833,6 +10106,7 @@ ExternalDataStatus mountExternalData() {
                           static_cast<unsigned>(kExternalDataVolumeCount));
         }
         fsTrace("[rr3fs] loose scan end\n");
+        mountOptionalHdVehiclesPack();
         return gStatus;
     }
 
@@ -9862,6 +10136,7 @@ ExternalDataStatus mountExternalData() {
     gStatus.ready = gStatus.mountedVolumes == kExternalDataVolumeCount &&
         gStatus.saveReady && gStatus.cacheReady;
     if (gStatus.ready) gStatus.error[0] = '\0';
+    mountOptionalHdVehiclesPack();
     // Volumes are mounted, so the resolver can now be exercised for real.
     // One bounded line, once per process. Loose mode returns above and skips it.
     logApkResReachabilityOnce();
@@ -10010,12 +10285,24 @@ ExternalDataStatus mountExternalData() {
 }
 
 void unmountExternalData() {
+    for (size_t i = kHdVehicleVolumeCount; i-- > 0;) {
+        if (gHdVehiclesMounted[i]) {
+            romfsUnmount(kHdVehicleVolumes[i].device);
+            gHdVehiclesMounted[i] = false;
+        }
+    }
+    gHdVehiclesAnyMounted = false;
+    gHdVehiclesLoose = false;
     for (size_t index = kExternalDataVolumeCount; index-- > 0;) {
         if (gMounted[index]) {
             romfsUnmount(kVolumes[index].device);
             gMounted[index] = false;
         }
     }
+}
+
+bool hdVehiclesPackMounted() {
+    return gHdVehiclesAnyMounted || gHdVehiclesLoose;
 }
 
 const ExternalDataStatus& externalDataStatus() { return gStatus; }
@@ -10334,6 +10621,19 @@ bool getRecentServedTexture(size_t indexFromLatest, ServedTextureRecord* outReco
 // consult it are all above that point in the file.
 bool stubSuppressed(const char* path);
 
+[[gnu::noinline]] void logServedDigestForOpen(const char* primary, const char* served) {
+    char streamDigest[33]{};
+    if (!digestOfLocalFile(served, streamDigest)) {
+        return;
+    }
+    char details[900];
+    std::snprintf(details, sizeof(details),
+                  "primary=%.238s served=%.238s stream_md5=%.32s",
+                  primary, served, streamDigest);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "served-digest", 0, 0, details);
+}
+
 std::FILE* guestFopen(const char* path, const char* mode) {
     ScopedFsTimer fsTimer;
     gResolveApi = "guestFopen";
@@ -10463,17 +10763,7 @@ std::FILE* guestFopen(const char* path, const char* mode) {
         if (rr3::gfxPerCallLog() && file != nullptr && mode != nullptr &&
             std::strchr(mode, 'w') == nullptr && std::strchr(mode, 'a') == nullptr &&
             served != nullptr) {
-            char streamDigest[33]{};
-            if (digestOfLocalFile(served, streamDigest)) {
-                char details[900];
-                std::snprintf(details, sizeof(details),
-                              "primary=%.238s served=%.238s stream_md5=%.32s",
-                              resolution.primary,
-                              served,
-                              streamDigest);
-                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                    "served-digest", 0, 0, details);
-            }
+            logServedDigestForOpen(resolution.primary, served);
         }
         if (file != nullptr && served != nullptr) {
             // EVERY texture is remembered, not just the .dds ones: the software
@@ -11593,6 +11883,54 @@ int guestBionicStatfs(const char* path, void* output) {
     Resolution resolution{};
     if (!resolvePath(path, false, resolution)) return -1;
     return bionicStatfs(resolution.primary, output);
+}
+
+bool guestSaveWritesLocked() {
+    return __atomic_load_n(&g_saveWritesLocked, __ATOMIC_ACQUIRE);
+}
+
+SaveResetReport resetGuestSaveData() {
+    SaveResetReport report{};
+    std::snprintf(report.backupDir, sizeof(report.backupDir), "%s",
+                  kSaveResetBackupRoot);
+
+    // Block concurrent guest SaveManager writes immediately before wiping.
+    __atomic_store_n(&g_saveWritesLocked, true, __ATOMIC_RELEASE);
+
+    const bool dirsOk = ensureDirectory(kSaveRoot) &&
+                        ensureDirectory(kSaveResetBackupRoot) &&
+                        ensureDirectory(kSaveResetBackupDoc) &&
+                        ensureDirectory(kSaveResetBackupDepot);
+
+    // Clear stale backup copies so reset-backup/ reflects this exact reset.
+    if (dirsOk) {
+        sweepSaveDirectory(kSaveResetBackupDoc, nullptr, false, false, nullptr,
+                           nullptr);
+        sweepSaveDirectory(kSaveResetBackupDepot, nullptr, false, false,
+                           nullptr, nullptr);
+    }
+
+    sweepSaveDirectory(kDocRoot, dirsOk ? kSaveResetBackupDoc : nullptr, false,
+                       dirsOk, &report.backedUpFiles, &report.removedFiles);
+    sweepSaveDirectory(kDepotCardRoot, dirsOk ? kSaveResetBackupDepot : nullptr,
+                       true, dirsOk, &report.backedUpFiles,
+                       &report.removedFiles);
+
+    if (std::FILE* flag = std::fopen(kSaveResetPendingFlag, "wb")) {
+        std::fputs("reset-v1\n", flag);
+        std::fclose(flag);
+        sdStatCacheInvalidate(kSaveResetPendingFlag);
+    }
+
+    report.ok = true;
+    char diag[224];
+    std::snprintf(diag, sizeof(diag),
+                  "backed_up=%u removed=%u backup=%s",
+                  report.backedUpFiles, report.removedFiles, report.backupDir);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-reset", 0, 0, diag);
+    flushGuestBootLog("sdmc:/switch/rr3-native-rehost.guest-view.log");
+    return report;
 }
 
 } // namespace rr3

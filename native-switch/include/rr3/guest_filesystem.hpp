@@ -205,4 +205,18 @@ uint64_t fsGetFrameMisses();
 // See ScopedFsResolveTimer in guest_filesystem.cpp for why the split exists.
 uint64_t fsGetFrameResolveTicks();
 
+struct SaveResetReport {
+    bool ok{};
+    unsigned backedUpFiles{};
+    unsigned removedFiles{};
+    char backupDir[192]{};
+};
+
+// Back up active save payloads from doc/ and .depot/*.bak to save/reset-backup/,
+// remove them, lock further guest save writes in this session, and arm a
+// one-shot boot sweep so the next launch starts cleanly with a brand-new save.
+SaveResetReport resetGuestSaveData();
+bool guestSaveWritesLocked();
+bool hdVehiclesPackMounted();
+
 } // namespace rr3

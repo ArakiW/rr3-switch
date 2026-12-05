@@ -1153,6 +1153,16 @@ void captureSameInstantPng() {
 }
 }  // namespace
 
+uint8_t g_gfxTextProbeState = 0u;
+
+bool gfxTextProbeInitEnabled() {
+    const ProbeConfig& config = probeConfig();
+    const bool active = config.census || config.detail || config.pngWindow ||
+                        gfxPerCallLog();
+    g_gfxTextProbeState = active ? 2u : 1u;
+    return active;
+}
+
 void gfxTextProbeNoteTexture(GLuint id, int width, int height) {
     if (id == 0) {
         return;

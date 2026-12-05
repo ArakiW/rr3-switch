@@ -383,12 +383,16 @@ int main(int argc, char** argv) {
             "    <key>ENV_MAP_HDR</key><false/>\n"
             "    <key>CAR_PLANAR_REFLECTION</key><false/>\n"
             "    <key>USE_HDR_POST_PROCESS</key><false/>\n"
+            "    <key>GUI_ATLAS_OVERRIDE</key><string></string>\n"
+            "    <key>CAR_LOD_MAPPING_GARAGE</key><string>Garage mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>PIXEL_THRESHOLD_NORMAL</key><integer>8</integer>\n"
+            "    <key>PROP_MIN_COVERAGE</key><real>0.01</real>\n"
             "    <key>DEVICE_DESCRIPTION</key><string>Original</string>\n"
             "  </dict>\n"
             "</plist>\n";
 
         const std::string reqXml =
-            std::string(kProfileTemplate) + std::string(420, ' ');
+            std::string(kProfileTemplate) + std::string(480, ' ');
         const std::vector<unsigned char> reqCipher =
             encryptString(reqXml);
         const std::vector<unsigned char> baseCipher =
@@ -435,8 +439,66 @@ int main(int argc, char** argv) {
               "SwitchUltra preserves safe UI layout from requested profile");
         check(gotHdr == "true" && gotAf == "true" && gotLivery == "2048",
               "SwitchUltra applies HDR, AF, and 2048 livery upgrades");
+        {
+            std::string gotMenu, gotFont;
+            for (int i = 0; i < nParsed; ++i) {
+                if (std::strcmp(parsed[i].key, "HIGH_RES_MENU") == 0)
+                    gotMenu = parsed[i].value;
+                if (std::strcmp(parsed[i].key, "FONT_PAGE_SIZE") == 0)
+                    gotFont = parsed[i].value;
+            }
+            check(gotMenu == "true" && gotFont == "2048",
+                  "SwitchUltra restores HIGH_RES_MENU and FONT_PAGE_SIZE");
+        }
         check(gotAa == "2",
               "explicit rr3-settings.txt override wins over SwitchUltra preset");
+
+        // Experimental Ultra+ preset chains SwitchUltra + Experimental overrides
+        check(std::strcmp(rr3::guestSettingsProfileForTier("ultra_exp"),
+                          "SimRigTV") == 0,
+              "the 'ultra_exp' tier selects SimRigTV base");
+        check(std::strcmp(rr3::guestSettingsShaderFeaturesForTier("ultra_exp"),
+                          "AAA-SimRigTV-MaxEffects") == 0,
+              "the 'ultra_exp' tier selects MaxEffects shader features");
+        rr3::GuestSettings expUltra;
+        expUltra.loaded = true;
+        expUltra.switchUltraMode = true;
+        expUltra.experimentalUltraMode = true;
+        expUltra.keepSafeUiLayout = true;
+        std::string expOut;
+        rr3::GuestSettingsResult expRes;
+        check(rr3::guestSettingsComposeProfile(
+                  expUltra, reqCipher.data(), reqCipher.size(),
+                  baseCipher.data(), baseCipher.size(), expOut, expRes),
+              "SwitchUltraExp compose succeeds within fixed record length");
+        check(expOut.size() == reqCipher.size(),
+              "SwitchUltraExp preserves requested record size");
+        check(std::strcmp(expRes.profile, "SwitchUltraExp") == 0,
+              "SwitchUltraExp reports SwitchUltraExp profile name");
+        const std::string plainExp = decryptBytes(
+            std::vector<unsigned char>(expOut.begin(), expOut.end()));
+        rr3::GuestProfileKey expParsed[32];
+        const int nExpParsed = rr3::guestProfileParse(plainExp, expParsed, 32);
+        std::string expAtlas, expGarage, expNorm, expProp, expHdr, expLivery;
+        for (int i = 0; i < nExpParsed; ++i) {
+            if (std::strcmp(expParsed[i].key, "GUI_ATLAS_OVERRIDE") == 0)
+                expAtlas = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "CAR_LOD_MAPPING_GARAGE") == 0)
+                expGarage = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "PIXEL_THRESHOLD_NORMAL") == 0)
+                expNorm = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "PROP_MIN_COVERAGE") == 0)
+                expProp = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "ENV_MAP_HDR") == 0)
+                expHdr = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "CUSTOMISATION_LIVERY_TEXTURE_SIZE") == 0)
+                expLivery = expParsed[i].value;
+        }
+        check(expAtlas == "2048x1536",
+              "SwitchUltraExp injects 2048x1536 HD UI atlas override");
+        check(expGarage.find("A, 0") != std::string::npos && expNorm == "1" &&
+                  expProp == "0.001" && expHdr == "true" && expLivery == "4096",
+              "SwitchUltraExp chains SwitchUltra + ceiling A,0 LOD/pixel/4096 livery overrides");
 
         // Shader features (.feats) compose + length fitting
         const char* kReqFeats =

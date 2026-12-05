@@ -1,6 +1,7 @@
 #include "rr3/jni_bridge.hpp"
 #include "rr3/bionic_misc_shims.hpp"
 #include "rr3/guest_filesystem.hpp"
+#include "rr3/guest_teardown_repair.hpp"
 #include "rr3/fmod_shim.hpp"
 #include "rr3/fmod_audio_stub.hpp"
 #include "rr3/symbol_resolver.hpp"
@@ -16,6 +17,7 @@
 
 #include "rr3/elf_preflight.hpp"
 #include "rr3/boot_splash.hpp"
+#include "rr3/cas_sharpen.hpp"
 #include "rr3/guest_currency.hpp"
 #include "rr3/switch_platform.hpp"
 #include "rr3/guest_res_probe.hpp"
@@ -2465,6 +2467,12 @@ void* frameLoopDriver(void* opaque);
 
 void configureBootWindowSurface(NWindow* window, bool logDimensions) {
     rr3::initSwitchPlatform();
+    const auto bootGfxPreset = rr3::switchPlatformSettings().graphicsPreset;
+    rr3::gfxSetExperimentalUltra(
+        bootGfxPreset == rr3::platform::GraphicsPreset::UltraExp);
+    rr3::gfxSetAnisoTrilinearEnabled(
+        bootGfxPreset == rr3::platform::GraphicsPreset::SwitchUltra ||
+        bootGfxPreset == rr3::platform::GraphicsPreset::UltraExp);
     int reqW = 1280;
     int reqH = 720;
     rr3::resolveSwitchStartupSurfaceSize(&reqW, &reqH);
@@ -2648,18 +2656,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         probe.initialized = true;
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-init-ok", 250, 0);
 
-        constexpr EGLint configAttributes[] = {
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_DEPTH_SIZE, 24,
-            EGL_STENCIL_SIZE, 8,
-            EGL_NONE,
-        };
-        EGLint configCount = 0;
-        if (eglChooseConfig(display, configAttributes, &config, 1, &configCount) != EGL_TRUE ||
-            configCount == 0) {
+        if (!rr3::chooseSwitchEglConfig(display, &config)) {
             probe.failureCode = 5;
             recordEglFailure(probe);
             eglTerminate(display);
@@ -2992,9 +2989,8 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
     reinterpret_cast<void (*)(void*, void*, int, int, int, int)>(changedTarget)(
         jniEnvironment, activityObject, viewWidth, viewHeight, 0, 0);
     noteBootTiming("view-changed-return");
-    // Keep ApmCpuBoostMode_FastLoad active past onViewChangedJNI through initial
-    // asset parsing and main-menu shader linking; clocks drop back to Normal as
-    // soon as the live menu renders (or on frame-loop exit).
+    // Keep Horizon OS in ApmCpuBoostMode_Normal (full GPU clock, stock-safe
+    // CPU/RAM clocks) throughout initialization, menus, and tutorial/track races.
     probe.changedReturned = true;
     cloudcell_pump("after-changed");
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-changed-ret", 264, 0);
@@ -10447,6 +10443,25 @@ void* frameLoopDriver(void* opaque) {
                          (s_index - (sizeof(kScheduleHead) / sizeof(kScheduleHead[0]))) *
                              kScheduleStep;
             }
+            {
+                // Only apply CAS sharpening on frames that actually rendered 3D
+                // geometry (glDrawElements delta > 0); pure 2D menu frames skip
+                // the full-screen glCopyTexSubImage2D + 5-tap pass completely.
+                static uint32_t s_prevCasDrawElements = 0;
+                const uint32_t curDrawElements = guestViewGlStats().drawElements;
+                const bool drew3dThisFrame =
+                    (curDrawElements != s_prevCasDrawElements);
+                s_prevCasDrawElements = curDrawElements;
+                if (drew3dThisFrame) {
+                    const float casStrength = rr3::platform::casSharpenStrength(
+                        rr3::switchPlatformSettings().casSharpen);
+                    if (casStrength > 0.0f) {
+                        rr3::applyCasSharpenPass(gfxRealSurfaceWidth(),
+                                                 gfxRealSurfaceHeight(),
+                                                 casStrength);
+                    }
+                }
+            }
             rr3::renderGuestMoneyOverlay(gfxRealSurfaceWidth(),
                                          gfxRealSurfaceHeight());
 
@@ -10498,39 +10513,40 @@ void* frameLoopDriver(void* opaque) {
         if (!notedLiveMenu && uiControlSample().screensLive > 0) {
             notedLiveMenu = true;
             noteBootTiming("first-live-menu-sample", frames + 1);
+            retireGuestTeardownRepairAfterBoot();
             appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
             flushGuestProgramBinaryCache();
         }
         {
-            // Keep CPU in FastLoad (1785 MHz) while a track/race loading screen
-            // is decompressing vehicle/track assets and linking race shaders,
-            // then restore Normal clocks as soon as the race opens.
-            static bool s_trackLoadBoosted = false;
-            static unsigned long long s_raceOpensAtBoost = 0;
-            static unsigned long long s_boostStartFrame = 0;
+            // Track loading lifecycle: flush the persistent shader binary cache
+            // once a race opens without ever calling ApmCpuBoostMode_FastLoad
+            // (which throttles GPU to 76.8 MHz and forces extreme CPU/EMC OC).
+            static bool s_trackLoadPending = false;
+            static unsigned long long s_raceOpensAtLoad = 0;
+            static unsigned long long s_loadStartFrame = 0;
             const unsigned long long curRaceOpens = guestRaceScreenOpens();
-            if (!s_trackLoadBoosted && guestTrackLoadingActive()) {
-                s_trackLoadBoosted = true;
-                s_raceOpensAtBoost = curRaceOpens;
-                s_boostStartFrame = frames;
-                appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-                noteBootTiming("track-load-boost-enter", frames + 1);
-            } else if (s_trackLoadBoosted) {
+            if (!s_trackLoadPending && guestTrackLoadingActive()) {
+                s_trackLoadPending = true;
+                s_raceOpensAtLoad = curRaceOpens;
+                s_loadStartFrame = frames;
+                noteBootTiming("track-load-enter", frames + 1);
+            } else if (s_trackLoadPending) {
                 const bool raceReady =
-                    curRaceOpens > s_raceOpensAtBoost ||
+                    curRaceOpens > s_raceOpensAtLoad ||
                     raceStateSample().metricsFound ||
-                    (frames >= s_boostStartFrame + 1800ULL);
+                    (frames >= s_loadStartFrame + 1800ULL);
                 if (raceReady) {
-                    s_trackLoadBoosted = false;
+                    s_trackLoadPending = false;
                     clearGuestTrackLoading();
-                    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
                     flushGuestProgramBinaryCache();
-                    noteBootTiming("track-load-boost-exit", frames + 1);
+                    noteBootTiming("track-load-exit", frames + 1);
                 }
             }
         }
         if (!notedRaceUi && guestRaceScreenOpens() != 0) {
             notedRaceUi = true;
+            retireGuestTeardownRepairAfterBoot();
+            flushGuestProgramBinaryCache();
             noteBootTiming("first-race-ui-sample", frames + 1);
         }
         prevTopTick = tickTop;
@@ -10619,6 +10635,7 @@ void* frameLoopDriver(void* opaque) {
     // after it has read frames back, so there is exactly one of it either way.
     stopGuestPcSampler();
     rr3::releaseGuestMoneyOverlayGl();
+    rr3::releaseCasSharpenGl();
     rr3::shutdownSwitchPlatform();
     flushGuestProgramBinaryCache();
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);

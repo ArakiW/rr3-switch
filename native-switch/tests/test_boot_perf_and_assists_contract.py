@@ -32,9 +32,13 @@ def main() -> None:
 
     assert "guestTrackLoadingActive" in gfs_hpp
     assert "clearGuestTrackLoading" in gfs_hpp
-    assert "ApmCpuBoostMode_FastLoad" in gprobe
-    assert "track-load-boost-enter" in gprobe
-    assert "track-load-boost-exit" in gprobe
+    gprobe_code = [l for l in gprobe.splitlines() if not l.lstrip().startswith("//")]
+    assert not any("ApmCpuBoostMode_FastLoad" in l for l in gprobe_code), (
+        "guest_view_probe.cpp must never invoke ApmCpuBoostMode_FastLoad "
+        "(throttles GPU to 76.8 MHz and forces unstable boost OC)"
+    )
+    assert "track-load-enter" in gprobe
+    assert "track-load-exit" in gprobe
 
     # 2. Pre-race DriverAssists popup dismiss: latch ONLY DriverAssists.gui
     #    (not the non-blocking AssistsPopupper.gui HUD tooltip).
@@ -68,7 +72,32 @@ def main() -> None:
     assert "kMaximumMappings = 512" in bmisc
     assert "Mutex gMappingMutex" in bmisc
 
-    print("PASS: boot performance, DriverAssists popup, and GL diagnostic contracts")
+    # 5. Tutorial spotlight softlock guard (CALLOUT_F1_GROUP orphan auto-dismiss,
+    #    BTN_B suppression during mandatory spotlight, and manual unstuck button).
+    ui_probe = (root / "source" / "ui_control_probe.cpp").read_text(encoding="utf-8")
+    assert "kRookieMgrGotVa" in ui_probe and "0x1F6D840ULL" in ui_probe
+    assert "kHideSpotlightVa" in ui_probe and "0x1384A94ULL" in ui_probe
+    assert "kGuiSetVisibleVa" in ui_probe and "0x10BD714ULL" in ui_probe
+    assert "pumpTutorialSpotlightGuard(" in ginput
+    assert "guestTutorialSpotlightBlocksBack()" in ginput
+    assert '"auto-orphan-f1-callout"' in ui_probe
+    assert '"tutorial-spotlight-dismissed"' in ui_probe
+
+    # 6. Real-Switch FPS optimizations: CAS 3D-frame-only gate, teardown boot
+    #    retirement, text-probe fast path, cached usleep bias, and regression
+    #    guards (never enable MESA_NO_ERROR=1; never disable USE_PAUSE_BLUR under
+    #    AAA-SimRigTV-MaxEffects HDR which causes 1D vertical-stripe track render).
+    main_cpp = (root / "source" / "main.cpp").read_text(encoding="utf-8")
+    gset_cpp = (root / "source" / "guest_settings.cpp").read_text(encoding="utf-8")
+    assert 'setenv("MESA_NO_ERROR", "1"' not in main_cpp
+    assert '{"USE_PAUSE_BLUR", "true"}' in gset_cpp
+    assert '{"USE_PAUSE_BLUR", "false"}' not in gset_cpp
+    assert "drew3dThisFrame" in gprobe
+    assert "retireGuestTeardownRepairAfterBoot()" in gprobe
+    assert "gfxTextProbeAnyEnabled()" in gtrace
+    assert "static std::atomic<uintptr_t> s_cachedBias" in bmisc
+
+    print("PASS: boot performance, DriverAssists popup, tutorial guard, and FPS contracts")
 
 
 if __name__ == "__main__":

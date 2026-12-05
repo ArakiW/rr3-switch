@@ -1619,4 +1619,365 @@ void pumpUiScreenOpen(unsigned long long frame) {
     }
 }
 
+namespace {
+
+// Verified ELF addresses & object offsets in libRealRacing3.so (AArch64):
+//   GOT 0x1f6d840  -> &g_RookieChampionshipManager (.bss 0x1f95cd8)
+//   mgr + 0x28     -> TutorialSpotlightOverlay*
+//   comp + 0x150   -> GuiComponent* parent (cleared to 0 by RemoveAllChildren)
+//   comp + 0x208   -> flags word (bit 15 = 0x8000 is visible)
+//   overlay + 0x260 -> targetComponent
+//   overlay + 0x268 -> bubbleComponent (e.g. CALLOUT_F1_GROUP)
+//   overlay + 0x270 -> uint8_t tapToDismiss
+//   ELF 0x1384a94  -> RookieChampionshipManager::HideSpotlight(void* mgr)
+//   ELF 0x10bd714  -> GuiComponent::SetVisible(void* comp, bool visible)
+constexpr uintptr_t kRookieMgrGotVa         = 0x1F6D840ULL;
+constexpr uintptr_t kHideSpotlightVa        = 0x1384A94ULL;
+constexpr uintptr_t kGuiSetVisibleVa        = 0x10BD714ULL;
+constexpr uintptr_t kMgrOverlayOff          = 0x28ULL;
+constexpr uintptr_t kCompParentOff          = 0x150ULL;
+constexpr uintptr_t kCompFlagsOff           = 0x208ULL;
+constexpr uint32_t  kCompVisibleBit         = 0x8000u;
+constexpr uintptr_t kOverlayTargetOff       = 0x260ULL;
+constexpr uintptr_t kOverlayBubbleOff       = 0x268ULL;
+constexpr uintptr_t kOverlayTapToDismissOff = 0x270ULL;
+
+bool g_spotlightBlocksBack = false;
+unsigned long long g_lastSpotlightPollFrame = 0;
+unsigned g_orphanConsecutiveHits = 0;
+
+bool resolveSpotlightOverlay(uintptr_t* outBias, uintptr_t* outMgr,
+                             uintptr_t* outOverlay) {
+    if (outBias != nullptr) *outBias = 0;
+    if (outMgr != nullptr) *outMgr = 0;
+    if (outOverlay != nullptr) *outOverlay = 0;
+
+    const uintptr_t bias = resolveMainImageLoadBias();
+    if (bias == 0) {
+        return false;
+    }
+    uint64_t mgrSlot = 0;
+    if (!readU64(bias + kRookieMgrGotVa, &mgrSlot) ||
+        !pointerSane(static_cast<uintptr_t>(mgrSlot))) {
+        return false;
+    }
+    uint64_t mgr = 0;
+    if (!readU64(static_cast<uintptr_t>(mgrSlot), &mgr) ||
+        !pointerSane(static_cast<uintptr_t>(mgr))) {
+        return false;
+    }
+    uint64_t overlay = 0;
+    if (!readU64(static_cast<uintptr_t>(mgr) + kMgrOverlayOff, &overlay) ||
+        !pointerSane(static_cast<uintptr_t>(overlay))) {
+        return false;
+    }
+    uint64_t ovVptr = 0;
+    if (!readU64(static_cast<uintptr_t>(overlay), &ovVptr) ||
+        static_cast<uintptr_t>(ovVptr) < bias + kVtableSectionLo ||
+        static_cast<uintptr_t>(ovVptr) >= bias + kVtableSectionHi) {
+        return false;
+    }
+    if (outBias != nullptr) *outBias = bias;
+    if (outMgr != nullptr) *outMgr = static_cast<uintptr_t>(mgr);
+    if (outOverlay != nullptr) *outOverlay = static_cast<uintptr_t>(overlay);
+    return true;
+}
+
+bool isComponentVisible(uintptr_t comp) {
+    uint32_t flags = 0;
+    return pointerSane(comp) &&
+           readU32(comp + kCompFlagsOff, &flags) &&
+           (flags & kCompVisibleBit) != 0u;
+}
+
+bool isSpotlightTargetHealthy(uintptr_t bias, uintptr_t target) {
+    if (!pointerSane(target)) {
+        return false;
+    }
+    uint64_t vptr = 0;
+    if (!readU64(target, &vptr) ||
+        static_cast<uintptr_t>(vptr) < bias + kVtableSectionLo ||
+        static_cast<uintptr_t>(vptr) >= bias + kVtableSectionHi) {
+        return false;
+    }
+    if (!isComponentVisible(target)) {
+        return false;
+    }
+    uint64_t parent = 0;
+    if (!readU64(target + kCompParentOff, &parent) ||
+        !pointerSane(static_cast<uintptr_t>(parent))) {
+        return false;
+    }
+    // Walk up the parent chain: if the target's owning screen or container was
+    // detached or hidden (e.g. CareerGroupScreen::onExit() ran while the global
+    // spotlight overlay stayed visible), the target can no longer receive taps.
+    uintptr_t cur = static_cast<uintptr_t>(parent);
+    for (int hop = 0; hop < 16 && pointerSane(cur); ++hop) {
+        uint64_t curVptr = 0;
+        if (!readU64(cur, &curVptr) ||
+            static_cast<uintptr_t>(curVptr) < bias + kVtableSectionLo ||
+            static_cast<uintptr_t>(curVptr) >= bias + kVtableSectionHi) {
+            return false;
+        }
+        if (!isComponentVisible(cur)) {
+            return false;
+        }
+        uint64_t nextParent = 0;
+        if (!readU64(cur + kCompParentOff, &nextParent) || nextParent == 0) {
+            break;
+        }
+        cur = static_cast<uintptr_t>(nextParent);
+    }
+    return true;
+}
+
+void findComponentByNameWalk(uintptr_t comp, const char* wanted, int depth,
+                             int* visited, uintptr_t* foundComp) {
+    if (comp == 0 || depth > kMaxDepth || *visited >= kMaxNodes) {
+        return;
+    }
+    ++(*visited);
+    if (*foundComp == 0) {
+        char name[64] = {0};
+        if (readGuestString(comp + kCompNameOff, name, sizeof(name)) &&
+            std::strcmp(name, wanted) == 0) {
+            *foundComp = comp;
+        }
+    }
+    uintptr_t children = 0;
+    int childCount = 0;
+    if (!readChildren(comp, &children, &childCount)) {
+        return;
+    }
+    for (int i = 0; i < childCount && *visited < kMaxNodes; ++i) {
+        uint64_t child = 0;
+        if (!readU64(children + static_cast<uintptr_t>(i) * 8, &child) ||
+            !pointerSane(static_cast<uintptr_t>(child))) {
+            continue;
+        }
+        findComponentByNameWalk(static_cast<uintptr_t>(child), wanted,
+                                depth + 1, visited, foundComp);
+    }
+}
+
+bool inspectCareerGroupCalloutOrphan(uintptr_t* outCalloutComp,
+                                     int* outCareerNodes,
+                                     int* outEventMapNodes) {
+    if (outCalloutComp != nullptr) *outCalloutComp = 0;
+    if (outCareerNodes != nullptr) *outCareerNodes = 0;
+    if (outEventMapNodes != nullptr) *outEventMapNodes = 0;
+
+    const uintptr_t g = raceStateResolveGlobal();
+    if (g == 0) {
+        return false;
+    }
+    uint64_t manager = 0;
+    if (!readU64(g + kManagerOff, &manager) ||
+        !pointerSane(static_cast<uintptr_t>(manager))) {
+        return false;
+    }
+    uint64_t root = 0;
+    if (!readU64(static_cast<uintptr_t>(manager) + kRegistryRootOff, &root) ||
+        root == 0) {
+        return false;
+    }
+    ScreenEntry screens[kMaxScreens];
+    int screenCount = 0;
+    collectRegistry(static_cast<uintptr_t>(root), screens, &screenCount, 0);
+
+    uintptr_t careerInst = 0;
+    uintptr_t eventMapInst = 0;
+    for (int i = 0; i < screenCount; ++i) {
+        if (std::strcmp(screens[i].name, "CareerGroupScreen") == 0) {
+            careerInst = screens[i].instance;
+        } else if (std::strcmp(screens[i].name, "EventMapScreen") == 0) {
+            eventMapInst = screens[i].instance;
+        }
+    }
+    if (careerInst == 0) {
+        return false;
+    }
+    int careerVisited = 0;
+    uintptr_t calloutComp = 0;
+    findComponentByNameWalk(careerInst, "CALLOUT_F1_GROUP", 0, &careerVisited,
+                            &calloutComp);
+    if (outCalloutComp != nullptr) *outCalloutComp = calloutComp;
+    if (outCareerNodes != nullptr) *outCareerNodes = careerVisited;
+
+    int eventMapChildren = 0;
+    uintptr_t eventMapChildBuf = 0;
+    if (eventMapInst != 0 &&
+        readChildren(eventMapInst, &eventMapChildBuf, &eventMapChildren) &&
+        eventMapChildren > 0) {
+        if (outEventMapNodes != nullptr) *outEventMapNodes = eventMapChildren;
+    }
+
+    // CareerGroupScreen::onExit() clears all 200+ group cards out of SCROLLER,
+    // collapsing CareerGroupScreen to [FRAME, SCROLLER, CALLOUT_F1_GROUP] (<= 8
+    // nodes) while EventMapScreen is live behind the orphaned spotlight.
+    return calloutComp != 0 && careerVisited > 0 && careerVisited <= 8 &&
+           eventMapChildren > 0;
+}
+
+}  // namespace
+
+bool guestTutorialSpotlightBlocksBack() {
+    return g_spotlightBlocksBack;
+}
+
+bool dismissGuestTutorialSpotlight(const char* reason) {
+    uintptr_t bias = 0;
+    uintptr_t mgr = 0;
+    uintptr_t overlay = 0;
+    const bool hasOverlay = resolveSpotlightOverlay(&bias, &mgr, &overlay);
+    const bool overlayVisible = hasOverlay && isComponentVisible(overlay);
+
+    uintptr_t target = 0;
+    uintptr_t bubble = 0;
+    if (hasOverlay) {
+        uint64_t t = 0;
+        uint64_t b = 0;
+        if (readU64(overlay + kOverlayTargetOff, &t)) {
+            target = static_cast<uintptr_t>(t);
+        }
+        if (readU64(overlay + kOverlayBubbleOff, &b)) {
+            bubble = static_cast<uintptr_t>(b);
+        }
+    }
+
+    uintptr_t calloutComp = 0;
+    int careerNodes = 0;
+    int eventMapChildren = 0;
+    inspectCareerGroupCalloutOrphan(&calloutComp, &careerNodes, &eventMapChildren);
+    const bool calloutVisible = calloutComp != 0 && isComponentVisible(calloutComp);
+
+    if (!overlayVisible && !calloutVisible) {
+        g_spotlightBlocksBack = false;
+        g_orphanConsecutiveHits = 0;
+        return false;
+    }
+
+    if (bias == 0) {
+        bias = resolveMainImageLoadBias();
+    }
+    if (bias == 0) {
+        return false;
+    }
+    const uintptr_t hideFn = bias + kHideSpotlightVa;
+    const uintptr_t setVisFn = bias + kGuiSetVisibleVa;
+    if (hideFn >= bias + kGuestTextEndVa || setVisFn >= bias + kGuestTextEndVa) {
+        return false;
+    }
+
+    bool cleared = false;
+    {
+        GuestTlsScope tls;
+        if (overlayVisible && mgr != 0) {
+            using HideSpotlightFn = void (*)(void*);
+            reinterpret_cast<HideSpotlightFn>(hideFn)(reinterpret_cast<void*>(mgr));
+            cleared = true;
+        }
+        using SetVisibleFn = void (*)(void*, int);
+        if (bubble != 0 && pointerSane(bubble)) {
+            uint64_t bv = 0;
+            if (readU64(bubble, &bv) &&
+                static_cast<uintptr_t>(bv) >= bias + kVtableSectionLo &&
+                static_cast<uintptr_t>(bv) < bias + kVtableSectionHi) {
+                reinterpret_cast<SetVisibleFn>(setVisFn)(
+                    reinterpret_cast<void*>(bubble), 0);
+                cleared = true;
+            }
+        }
+        if (calloutVisible && calloutComp != bubble) {
+            uint64_t cv = 0;
+            if (readU64(calloutComp, &cv) &&
+                static_cast<uintptr_t>(cv) >= bias + kVtableSectionLo &&
+                static_cast<uintptr_t>(cv) < bias + kVtableSectionHi) {
+                reinterpret_cast<SetVisibleFn>(setVisFn)(
+                    reinterpret_cast<void*>(calloutComp), 0);
+                cleared = true;
+            }
+        }
+    }
+
+    g_spotlightBlocksBack = false;
+    g_orphanConsecutiveHits = 0;
+
+    char diag[320];
+    std::snprintf(diag, sizeof(diag),
+                  "reason=%s cleared=%d ov_vis=%d callout_vis=%d mgr=0x%llx "
+                  "overlay=0x%llx target=0x%llx bubble=0x%llx callout=0x%llx "
+                  "career_nodes=%d event_children=%d",
+                  reason != nullptr ? reason : "manual",
+                  cleared ? 1 : 0, overlayVisible ? 1 : 0,
+                  calloutVisible ? 1 : 0,
+                  static_cast<unsigned long long>(mgr),
+                  static_cast<unsigned long long>(overlay),
+                  static_cast<unsigned long long>(target),
+                  static_cast<unsigned long long>(bubble),
+                  static_cast<unsigned long long>(calloutComp),
+                  careerNodes, eventMapChildren);
+    appendGuestBootLine(kGuestViewLogPath, "tutorial-spotlight-dismissed",
+                        145, cleared ? 1ULL : 0ULL, diag);
+    return cleared;
+}
+
+void pumpTutorialSpotlightGuard(unsigned long long frame) {
+    constexpr unsigned long long kPollPeriodFrames = 15ULL;
+    if (frame < g_lastSpotlightPollFrame + kPollPeriodFrames) {
+        return;
+    }
+    g_lastSpotlightPollFrame = frame;
+
+    uintptr_t bias = 0;
+    uintptr_t mgr = 0;
+    uintptr_t overlay = 0;
+    if (!resolveSpotlightOverlay(&bias, &mgr, &overlay)) {
+        g_spotlightBlocksBack = false;
+        g_orphanConsecutiveHits = 0;
+        return;
+    }
+    if (!isComponentVisible(overlay)) {
+        g_spotlightBlocksBack = false;
+        g_orphanConsecutiveHits = 0;
+        return;
+    }
+
+    uint32_t tapWord = 0;
+    const bool tapToDismiss =
+        readU32(overlay + kOverlayTapToDismissOff, &tapWord) &&
+        ((tapWord & 0xFFu) != 0u);
+
+    uint64_t targetVal = 0;
+    readU64(overlay + kOverlayTargetOff, &targetVal);
+    const uintptr_t target = static_cast<uintptr_t>(targetVal);
+
+    bool orphaned = false;
+    const char* orphanReason = nullptr;
+
+    if (target != 0 && !isSpotlightTargetHealthy(bias, target)) {
+        orphaned = true;
+        orphanReason = "auto-orphan-target-detached";
+    } else if (inspectCareerGroupCalloutOrphan(nullptr, nullptr, nullptr)) {
+        orphaned = true;
+        orphanReason = "auto-orphan-f1-callout";
+    }
+
+    if (orphaned) {
+        ++g_orphanConsecutiveHits;
+        // Require 2 consecutive polls (~30 frames / 0.5-1s) so transient screen
+        // enter/exit animations are never interrupted prematurely.
+        if (g_orphanConsecutiveHits >= 2u) {
+            dismissGuestTutorialSpotlight(orphanReason);
+            return;
+        }
+    } else {
+        g_orphanConsecutiveHits = 0;
+    }
+
+    // While a healthy, non-dismissible tutorial spotlight is active, block
+    // Switch B (Android Back) so the player cannot pop the screen underneath it.
+    g_spotlightBlocksBack = !tapToDismiss && !orphaned;
+}
+
 }  // namespace rr3

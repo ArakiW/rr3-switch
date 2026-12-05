@@ -256,6 +256,17 @@ void gfxSetRealSurfaceSize(int width, int height);
 int gfxRealSurfaceWidth();
 int gfxRealSurfaceHeight();
 
+// Experimental Ultra+ preset flag (opt-in only: GraphicsPreset::UltraExp).
+// Enables 4x EGL MSAA config preference with clean fallback.
+void gfxSetExperimentalUltra(bool enabled);
+bool gfxExperimentalUltra();
+
+// Host-side 16x anisotropic + trilinear filtering injector.
+// Active in both SwitchUltra and UltraExp so angled car liveries, badges, and
+// track asphalt stay crisp without extra VRAM cost.
+void gfxSetAnisoTrilinearEnabled(bool enabled);
+bool gfxAnisoTrilinearEnabled();
+
 // The view size with the port's live surface default applied (1280x720 in
 // Handheld, 1920x1080 in Docked).
 int gfxViewWidth();

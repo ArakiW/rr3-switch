@@ -67,11 +67,10 @@ foreach ($name in @('rr3-action.txt', 'rr3-drive.txt', 'rr3-gamepad.txt', 'rr3-o
     Copy-Item -LiteralPath (Join-Path $card $name) -Destination (Join-Path $appOut $name) -Force
 }
 # Console shipping package keeps rr3-touch.txt clean (no automated Eden touch
-# script) so the Switch hardware touchscreen is immediately active.
-@(
-    '# Hardware touchscreen is active by default on Nintendo Switch.'
-    '# Leave this file comment-only for normal touch play.'
-) | Set-Content -LiteralPath (Join-Path $appOut 'rr3-touch.txt') -Encoding UTF8
+# script) so the Switch hardware touchscreen is immediately active. Write UTF-8
+# without BOM so parsers never see a leading U+FEFF on line 1.
+$touchClean = "# Hardware touchscreen is active by default on Nintendo Switch.`n# Leave this file comment-only for normal touch play.`n"
+[System.IO.File]::WriteAllText((Join-Path $appOut 'rr3-touch.txt'), $touchClean, (New-Object System.Text.UTF8Encoding($false)))
 
 # Use the checked-in console defaults so replay logging stays on the test card.
 Copy-Item -LiteralPath (Join-Path $tools 'rr3-gfx.conf') -Destination (Join-Path $stage 'switch\rr3-gfx.conf') -Force

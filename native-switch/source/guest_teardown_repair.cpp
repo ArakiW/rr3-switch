@@ -1511,4 +1511,8 @@ int guestTeardownRepairSelfTest() {
     return failed == 0 ? 1 : 0;
 }
 
+void retireGuestTeardownRepairAfterBoot() noexcept {
+    __atomic_store_n(&g_guestTeardownRepairSettled, 1u, __ATOMIC_RELAXED);
+}
+
 } // namespace rr3

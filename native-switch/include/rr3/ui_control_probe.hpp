@@ -204,4 +204,21 @@ bool uiScreenOpen(const char* name, bool allowOpen = false);
 // comments.
 void pumpUiScreenOpen(unsigned long long frame);
 
+// Watches RR3's RookieChampionshipManager tutorial spotlight overlay
+// (GOT 0x1f6d840 -> mgr+0x28) on the guest thread:
+//  1) Records whether a healthy non-dismissible spotlight is active so physical
+//     Switch B (Android Back) can be suppressed while a tutorial forces a tap.
+//  2) Automatically clears orphaned spotlights (e.g. CareerGroupScreen's
+//     CALLOUT_F1_GROUP staying modal over EventMapScreen after onExit()
+//     destroys the highlighted F1 card) via HideSpotlight (ELF 0x1384a94).
+void pumpTutorialSpotlightGuard(unsigned long long frame);
+
+// True while a healthy, non-dismissible tutorial spotlight overlay is active.
+bool guestTutorialSpotlightBlocksBack();
+
+// Dismisses an active tutorial spotlight overlay and any lingering
+// CALLOUT_F1_GROUP component. Must be called on the guest render thread.
+// Returns true if an active spotlight or callout was cleared.
+bool dismissGuestTutorialSpotlight(const char* reason);
+
 }  // namespace rr3

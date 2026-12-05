@@ -472,6 +472,10 @@ bool switchPlatformExitRequested() {
     return g_exitRequested.load(std::memory_order_acquire);
 }
 
+void requestSwitchPlatformExit() {
+    g_exitRequested.store(true, std::memory_order_release);
+}
+
 void serviceSwitchPlatformLifecycle(void* jniEnv, void* activityObject,
                                     unsigned long long frame) {
     if (g_pendingPauseGuest.exchange(false, std::memory_order_acq_rel)) {
