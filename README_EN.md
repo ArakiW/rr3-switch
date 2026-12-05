@@ -2,6 +2,8 @@
 
 # Real Racing 3 — Nintendo Switch Native Port
 
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cold%20Cola-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
+
 Reverse-engineering the Android build of Real Racing 3 into a native Horizon
 OS program.
 
@@ -18,7 +20,6 @@ English | [简体中文](README.md)
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Repo](https://img.shields.io/badge/repo-source%20only-brightgreen)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cola-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
 
 ---
 

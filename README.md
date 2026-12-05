@@ -1,5 +1,7 @@
 # Real Racing 3 → Nintendo Switch
 
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-请我喝冰可乐%20%7C%20Buy%20me%20a%20Cold%20Cola-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
+
 把 Android 版 Real Racing 3 逆向移植成 Switch 原生程序。
 
 > 仓库里只有移植层的源码。游戏本身的代码和数据来自你自己的那份应用。详见 [NOTICE.md](NOTICE.md)。
@@ -11,7 +13,6 @@
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Repo](https://img.shields.io/badge/repo-source%20only-brightgreen)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cola-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
 
 ---
 
