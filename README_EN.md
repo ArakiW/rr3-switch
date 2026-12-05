@@ -43,7 +43,7 @@ The feature inventory is recorded in
 
 ## Installing it
 
-1. Download **`rr3-native-rehost.nsp`** (`v0.27.2`: `50,907,864` bytes) from
+1. Download **`rr3-native-rehost.nsp`** (`v0.27.2`: `50,907,352` bytes) from
    [Releases](https://github.com/ArakiW/rr3-switch/releases/latest)
 2. Install it with an NSP installer (DBI / Tinfoil / Awoo / NSz, or hbloader with
    sigpatches). It installs as a title: open it straight from the Home menu
@@ -55,7 +55,7 @@ The feature inventory is recorded in
    (`< 2 GiB` each, see `tools/build_hd_vehicles_romfs.py`) into the same `data/`
    folder for automatic `rr3hd0:`/`rr3hd1:` 2K vehicle liveries and 1K/2K badges
 4. If you prefer NRO over NSP, unpack **`rr3-switch-app-20261205-v0.27.2.zip`**
-   (`99,104,193` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
+   (`98,502,896` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
    scripts) from the same release over your SD root and launch via Homebrew Launcher
 5. **Controls**:
    - **Driving**: Left Stick (or SixAxis gyro tilt when enabled) to steer, `ZR` throttle, `ZL` brake
@@ -100,6 +100,7 @@ user from their own data pack.
 
 ## What was fixed recently (`v0.27.2`)
 
+- **Post-race Cloudcell callback stack overflow crash fix (`v0.27.2` hotfix)**: diagnosed real-hardware crash on `ResultsContainer.gui` after finishing a race — `alertPumpWorker` still carried a legacy `16 KiB` (`0x4000`) stack and overflowed by 464 B into the unmapped guard page (`data-abort`) when a deferred guest callback invoked `guestMkdir` → `resolvePathImpl` (whose prologue had grown to `8,272 B` because GCC inlined `applyVolumeFirstAssetOrder`'s 5.5 KiB path buffers). Raised both `kAlertPumpStackSize` and `kJavaSideThreadStackSize` to **`256 KiB` (`0x40000`)** and marked `applyVolumeFirstAssetOrder` `[[gnu::noinline]]`, cutting `resolvePathImpl`'s frame from `8,272 B` to **`2,640 B`** (`0xa50`).
 - **Fresh-career F1 tutorial spotlight (`CALLOUT_F1_GROUP`) softlock fix (`v0.27.2`)**: disassembling `CareerGroupScreen::populate`/`onExit` and `RookieChampionshipManager::ShowSpotlight`/`HideSpotlight` (`0x1384a94`) proved that leaving `CareerGroupScreen` clears all 200 group cards (including the highlighted F1 card) without hiding the global spotlight overlay, leaving `EventMapScreen` permanently dimmed and touch-locked behind the red glove. Implemented a 3-layer fix: (1) suppress Switch `B` (Android Back) while a healthy mandatory tutorial spotlight is active; (2) automatically detect orphaned spotlights / detached targets and invoke `HideSpotlight` + `SetVisible(0)`; (3) add a manual **`DISMISS TUTORIAL (UNSTUCK)`** button in `L + R + -` → `2:SWITCH`.
 - **Real-Switch FPS optimization without sacrificing crisp car liveries (`v0.27.2`)**:
   - **Eliminated hidden Tegra X1 GPU waste**: `Switch Ultra` keeps player/garage/menu LOD-A + Mip-0 car badges/liveries, HDR, shadows, AO, and PBR water while cutting expensive invisible passes (`CUBE_MAP_DIMENSIONS` `1024→256`, `ENV_MAP_DYNAMIC_BLUR=false`, `RENDER_CARS_IN_CUBEMAP=false`, `CAR_PLANAR_REFLECTION=false`, `DEPTH_OF_FIELD_ALLOWED=false`, `PARTICLE_CAST_SHADOW=false`, smart distant opponent/wheel/driver geometry LODs, and `8x` AF skipping FBO/small textures). `ULTRA+ (EXP)` keeps `4096` livery/`2048` decal, `2048x1536` UI atlas, planar reflections, and `16x` AF while optimizing cubemaps (`1024→512`, dynamic blur & DoF off) and far-distance cubemap/opponent geometry LODs.
@@ -133,15 +134,15 @@ user from their own data pack.
 <summary>Verification & build measurements for v0.27.2</summary>
 
 - **NSP & RomFS verification** (`tools/verify-nsp-romfs.py`): `rr3-native-rehost.nsp`
-  is `50,907,864` bytes (SHA256 `40612E698EEA1454...`); Program NCA section 1 holds a `45,118,396`-byte RomFS
+  is `50,907,352` bytes (SHA256 `4A05E0B51BD6415C...`); Program NCA section 1 holds a `45,118,396`-byte RomFS
   image with **`36` files / `45,115,260` bytes**, matching `native-switch/romfs/`
   byte-for-byte.
 - **Host & contract test suite** (`native-switch/tests/test_*.py` + C++ host tests): **73 / 73 passed (0 failed)**,
-  covering `CALLOUT_F1_GROUP` 3-layer tutorial guard, `USE_PAUSE_BLUR=true` track-HDR regression guard, `A, 0` LOD overrides, dual-tier `8x`/`16x` AF/trilinear, `cas_sharpen=` config roundtrip,
+  covering `kAlertPumpStackSize`/`kJavaSideThreadStackSize` `256 KiB` stack safety & `applyVolumeFirstAssetOrder` `noinline`, `CALLOUT_F1_GROUP` 3-layer tutorial guard, `USE_PAUSE_BLUR=true` track-HDR regression guard, `A, 0` LOD overrides, dual-tier `8x`/`16x` AF/trilinear, `cas_sharpen=` config roundtrip,
   split `hd-vehicles-1.romfs`/`hd-vehicles-2.romfs` mounts, `RESET SAVE` auto-backup & write-lock,
   `Switch Ultra` / `ULTRA+ (EXP)` / `iOS Pro` profile & 190-feature `.feats` composition,
   `kHostMinimumStackSize`, `player_name`, `switch_platform`, `guest_currency`, and audio/stutter gates.
-- **Cloudcell JNI symbols & stack frames** (`tools/check-cc-symbols.py` + `objdump`): **38 resolved, 16 known-absent, 0 unexpected**; `resolvePath` = `96 B`, `tryWriteHdVehicleTexturePath` = `96 B`.
+- **Cloudcell JNI symbols & stack frames** (`tools/check-cc-symbols.py` + `objdump`): **38 resolved, 16 known-absent, 0 unexpected**; `resolvePath` = `96 B`, `resolvePathImpl` = `2,640 B` (`0xa50`), `tryWriteHdVehicleTexturePath` = `96 B`.
 - **Live Eden 1080p `v0.27.2` full 547-car split HD pack + `ULTRA+ (EXP)` + `CAS HIGH` verification**:
   mounted both `< 2 GiB` volumes `hd-vehicles-1.romfs` (`1,965,275,108` B, `rr3hd0:` `rc=0x00000000`)
   and `hd-vehicles-2.romfs` (`1,788,129,372` B, `rr3hd1:` `rc=0x00000000`), verified `fsTest=1fff`,

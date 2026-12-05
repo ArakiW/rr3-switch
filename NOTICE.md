@@ -47,7 +47,7 @@ circumvents no protection, licence check, or DRM.
 
 **WHAT THE PUBLISHED PACKAGE ACTUALLY CARRIES, MEASURED FROM THE `v0.27.2`
 RELEASE ARTIFACTS VERIFIED BEFORE UPLOAD** (`v0.27.2`).  The NSP is
-50,905,816 bytes; its RomFS holds 36 files over 45,115,260 bytes (verified
+50,907,352 bytes; its RomFS holds 36 files over 45,115,260 bytes (verified
 with `tools/verify-nsp-romfs.py`), and those files include the guest's own
 runtime:
 

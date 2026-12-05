@@ -35,10 +35,10 @@
 
 ## 怎么装
 
-1. 去 [Releases](https://github.com/ArakiW/rr3-switch/releases/latest) 下载 **`rr3-native-rehost.nsp`**（`v0.27.2` 为 `50,907,864` 字节）
+1. 去 [Releases](https://github.com/ArakiW/rr3-switch/releases/latest) 下载 **`rr3-native-rehost.nsp`**（`v0.27.2` 为 `50,907,352` 字节）
 2. 用 NSP 安装器装上（DBI / Tinfoil / Awoo / NSz，或 hbloader + sigpatches）。装完它就是一个「游戏」，从主菜单直接点开
 3. **游戏的数据不在包里**——7 个基础数据卷（单个均 `< 2 GiB`，原生兼容 FAT32 与 exFAT）需要用你自己的数据包制作并放到 TF 卡 `/switch/rr3-native-rehost/data/`，见**[tools/README-hardware-test.md](tools/README-hardware-test.md)** §10.8；如需全 547 车 2K 车身涂装/1K 车标 AI 超分，可按需在同一目录放置 `hd-vehicles-1.romfs` 与 `hd-vehicles-2.romfs`（单卷 `< 2 GiB`，自动挂载为 `rr3hd0:`/`rr3hd1:`，详见 `tools/build_hd_vehicles_romfs.py`）
-4. 不想装 NSP 就用同一个 Release 里的 **`rr3-switch-app-20261205-v0.27.2.zip`**（`99,104,193` 字节：NSP + NRO + `rr3.romfs` + 卡片控制脚本与安装说明），解压覆盖到 TF 卡根目录，再用 Homebrew Launcher 启动
+4. 不想装 NSP 就用同一个 Release 里的 **`rr3-switch-app-20261205-v0.27.2.zip`**（`98,502,896` 字节：NSP + NRO + `rr3.romfs` + 卡片控制脚本与安装说明），解压覆盖到 TF 卡根目录，再用 Homebrew Launcher 启动
 5. **基本操作**：
    - **驾驶**：左摇杆（或开启体感后倾斜机身）转向，`ZR` 油门，`ZL` 刹车
    - **视角 / 暂停 / 提示框**：`Y` 或 `-` 切换视角，`+` 暂停比赛；赛前「车手辅助」弹窗按 `A` / `B` / `ZR` 或触屏点「确定」
@@ -70,6 +70,7 @@ powershell -File .build\gate.ps1                           # 构建 + 自检
 
 ## 最近修好了什么（v0.27.2）
 
+- **完赛结算后台 Cloudcell 回调栈溢出闪退根治（`v0.27.2` 热修）**：定位真机跑完赛事进入结算界面（`ResultsContainer.gui`）闪退的根因——`alertPumpWorker` 后台线程沿用了早期调试遗留的 `16 KiB`（`0x4000`）栈，在执行游戏 Cloudcell 回调触发 `guestMkdir` → `resolvePathImpl`（GCC 将 `applyVolumeFirstAssetOrder` 的 5.5 KiB 局部缓冲区内联进栈帧导致单帧高达 `8,272 B`）时合计超栈 464 B 撞上保护页（`data-abort`）。现已将 `kAlertPumpStackSize` 与 `kJavaSideThreadStackSize` 统一提升至 **`256 KiB`（`0x40000`）**，并为 `applyVolumeFirstAssetOrder` 标记 `[[gnu::noinline]]`，将 `resolvePathImpl` 单帧栈占用从 `8,272 B` 降至 **`2,640 B`**。
 - **新手 F1 引导弹窗（`CALLOUT_F1_GROUP`）卡死主界面三层根治（`v0.27.2`）**：逆向 `CareerGroupScreen::populate`/`onExit` 与 `RookieChampionshipManager::ShowSpotlight/HideSpotlight`（`0x1384a94`）定位到真机从头开始卡在「让我们带着你的新 F1® 首秀赛车在 Formula 1® 组试驾」红手套暗屏的根因——退出选组页时所有卡片已被销毁，但全局聚光灯蒙版未隐藏导致全屏触控锁死。现已加入三层防护：① 强制教学蒙版激活期间屏蔽实体 `B` 键误退；② 后台自动检测孤儿教学蒙版/已脱离目标并自动调用 `HideSpotlight` + `SetVisible(0)` 解除；③ 在 `L + R + -` → `2:SWITCH` 新增 **`DISMISS TUTORIAL (UNSTUCK)`** 一键手动脱困按钮。
 - **真机帧率深度优化（画质不缩水的前提下显著降低 Tegra X1 GPU/CPU 浪费，`v0.27.2`）**：
   - **GPU 无效开销削减**：在保留玩家车/车库/菜单全距 `LOD-A` + `Mip 0` 清晰车标涂装与全特效的前提下，为默认 **`Switch Ultra`** 砍掉高耗时不可见开销（动态环境球 `1024→256`、关闭每帧环境球动态模糊/环境球内重绘 22 车/车库地面平面二次渲染/全屏景深模糊/粒子投影，远距对手几何分级降档、宿主各向异性设为 `8x` 且跳过 FBO/小贴图）；为 **`ULTRA+ (EXP)`** 同步优化环境球 `1024→512`、关闭环境球模糊与景深、优化环境球与超远距对手几何 LOD，保留 `4K` 涂装/`2K` 贴纸、`2048x1536` UI 图集与 `16x` AF。
@@ -89,9 +90,9 @@ powershell -File .build\gate.ps1                           # 构建 + 自检
 <details>
 <summary>当前版本自检与实测明细</summary>
 
-- **NSP 封装与 RomFS 校验**（`tools/verify-nsp-romfs.py`）：`rr3-native-rehost.nsp` 共 `50,907,864` 字节（SHA256 `40612E698EEA1454...`），Program NCA Section 1 RomFS 镜像 `45,118,396` 字节，内含 **`36` 个文件 / `45,115,260` 字节** 与 `native-switch/romfs/` 逐字节一致。
-- **主机与契约测试套件**（`native-switch/tests/test_*.py` + 宿主 C++ 自测）：**73 / 73 全部通过（0 失败）**，覆盖 `CALLOUT_F1_GROUP` 引导卡死三层防护、`USE_PAUSE_BLUR=true` 赛道 HDR 防回归、`CAR_LOD_MAPPING` `A, 0` 锁定、双档 `8x/16x` AF/三线性开关、`cas_sharpen=` 往返、双卷 `hd-vehicles-*.romfs` 挂载、`RESET SAVE` 自动备份/写入锁、`Switch Ultra` / `ULTRA+ (EXP)` / `iOS Pro` 配置合成与 190 项 `.feats` 特性写入、`kHostMinimumStackSize`、`player_name`、`switch_platform`、`guest_currency` 与音频/防卡顿门控。
-- **Cloudcell JNI 符号核验**（`tools/check-cc-symbols.py`）：**38 个已解析、16 个已知可缺失、0 个意外缺失**；`aarch64-none-elf-objdump` 核验 `resolvePath` 栈帧 `96 B`、`tryWriteHdVehicleTexturePath` 栈帧 `96 B`。
+- **NSP 封装与 RomFS 校验**（`tools/verify-nsp-romfs.py`）：`rr3-native-rehost.nsp` 共 `50,907,352` 字节（SHA256 `4A05E0B51BD6415C...`），Program NCA Section 1 RomFS 镜像 `45,118,396` 字节，内含 **`36` 个文件 / `45,115,260` 字节** 与 `native-switch/romfs/` 逐字节一致。
+- **主机与契约测试套件**（`native-switch/tests/test_*.py` + 宿主 C++ 自测）：**73 / 73 全部通过（0 失败）**，覆盖 `kAlertPumpStackSize`/`kJavaSideThreadStackSize` `256 KiB` 栈安全与 `applyVolumeFirstAssetOrder` `noinline`、`CALLOUT_F1_GROUP` 引导卡死三层防护、`USE_PAUSE_BLUR=true` 赛道 HDR 防回归、`CAR_LOD_MAPPING` `A, 0` 锁定、双档 `8x/16x` AF/三线性开关、`cas_sharpen=` 往返、双卷 `hd-vehicles-*.romfs` 挂载、`RESET SAVE` 自动备份/写入锁、`Switch Ultra` / `ULTRA+ (EXP)` / `iOS Pro` 配置合成与 190 项 `.feats` 特性写入、`kHostMinimumStackSize`、`player_name`、`switch_platform`、`guest_currency` 与音频/防卡顿门控。
+- **Cloudcell JNI 符号核验**（`tools/check-cc-symbols.py`）：**38 个已解析、16 个已知可缺失、0 个意外缺失**；`aarch64-none-elf-objdump` 核验 `resolvePath` 栈帧 `96 B`、`resolvePathImpl` 栈帧 `2,640 B`（`0xa50`）、`tryWriteHdVehicleTexturePath` 栈帧 `96 B`。
 - **Eden 1080p `v0.27.2` 全量高清车包 + `ULTRA+ (EXP)` + `CAS HIGH` 实机验证**：成功挂载全 547 车超分双卷 `hd-vehicles-1.romfs`（`1,965,275,108` B，`rr3hd0:` `rc=0x00000000`）与 `hd-vehicles-2.romfs`（`1,788,129,372` B，`rr3hd1:` `rc=0x00000000`），`fsTest=1fff`、`gfx-exp-aniso` `applied=16.0`、0 MD5 报错、0 崩溃；4 台 F1/安全车 60FPS 拍照模式环绕、Laguna Seca 保时捷 911 GT3 60FPS 赛道实机车身/驾驶舱 HDR 渲染与新版 11 行 `2:SWITCH` 菜单（含金色 `DISMISS TUTORIAL (UNSTUCK)` 与绿字 `HD CAR TEXTURE PACK: ACTIVE (rr3hd)`）实测清晰无裁切。
 - 此前关于主机条件变量唤醒、自动驾驶与贴图问题的历史实测记录保留在 [docs/OPEN-ISSUES.md](docs/OPEN-ISSUES.md)。
 

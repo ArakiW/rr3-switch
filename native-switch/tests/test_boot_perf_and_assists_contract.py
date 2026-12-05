@@ -97,7 +97,18 @@ def main() -> None:
     assert "gfxTextProbeAnyEnabled()" in gtrace
     assert "static std::atomic<uintptr_t> s_cachedBias" in bmisc
 
-    print("PASS: boot performance, DriverAssists popup, tutorial guard, and FPS contracts")
+    # 7. Guest-callback host thread stack safety: both alertPumpWorker and
+    #    jniJavaSideWorker install GuestTlsScope and invoke guest code, so both
+    #    must carry full 256 KiB stacks (0x4000 overflowed inside guestMkdir ->
+    #    resolvePathImpl after a race), and applyVolumeFirstAssetOrder must stay
+    #    noinline so resolvePathImpl does not allocate its 5.5 KiB scratch buffers
+    #    on every path lookup.
+    jni_cpp = (root / "source" / "jni_bridge.cpp").read_text(encoding="utf-8")
+    assert "constexpr uint32_t kAlertPumpStackSize = 0x40000;" in jni_cpp
+    assert "constexpr uint32_t kJavaSideThreadStackSize = 0x40000;" in jni_cpp
+    assert "[[gnu::noinline]] void applyVolumeFirstAssetOrder(" in gfs
+
+    print("PASS: boot performance, DriverAssists popup, tutorial guard, FPS, and stack contracts")
 
 
 if __name__ == "__main__":

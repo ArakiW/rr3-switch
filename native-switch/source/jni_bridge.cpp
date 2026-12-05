@@ -1715,7 +1715,10 @@ constexpr uint64_t kJavaSideDelayMs = 2000;
 // cannot proceed, the run keeps going and the log says so -- the absence of
 // the "java-side end" line is then the evidence, and the guest's frames keep
 // coming either way.
-constexpr uint32_t kJavaSideThreadStackSize = 0x8000;
+// 256 KiB (matching kHostMinimumStackSize in pthread_bridge.cpp): this thread
+// enters GuestTlsScope and runs guest JNI callbacks, which can call into
+// guest filesystem shims (Resolution + path buffers) alongside guest frames.
+constexpr uint32_t kJavaSideThreadStackSize = 0x40000;
 constexpr int kJavaSideThreadPriority = 0x3B;
 
 void jniJavaSideWorker(void* opaque) {
@@ -4735,14 +4738,14 @@ constexpr int64_t kAlertPumpIntervalNanos = 8000000;
 // means success, i.e. condvarWake actually signalled this thread.
 constexpr uint32_t kCondvarWaitTimeoutResult = 0xEA01;
 
-// 0x4000, 16 KB. The working sampler thread is created at 0x8000 (32 KB,
-// guest_view_probe.cpp:880) with the same priority, the same core and the
-// same Mutex + CondVar + condvarWaitTimeout shape, so the stack is the only
-// creation parameter that differs between a thread that demonstrably ticks and
-// this one. Deliberately a named constant and deliberately NOT raised: the next
-// run is what says whether 16 KB is the cause, and changing it now would
-// change the thing being measured. Grep kAlertPumpStackSize for the sites.
-constexpr uint32_t kAlertPumpStackSize = 0x4000;
+// 256 KiB (matching kHostMinimumStackSize in pthread_bridge.cpp).
+// Historically left at 0x4000 (16 KiB) during an early condvar investigation,
+// which overflowed on real hardware when a post-race Cloudcell callback ran
+// guestMkdir -> resolvePath -> resolvePathImpl (total ~16.8 KiB > 16 KiB,
+// faulting on `stp x29, x30, [sp]` below the stack bottom). Because this
+// worker installs GuestTlsScope and executes arbitrary deferred guest
+// callbacks via cloudcell_pump(), it must have full guest-grade stack headroom.
+constexpr uint32_t kAlertPumpStackSize = 0x40000;
 
 // 0x3B, not the 0x2C this thread used to be created at. libnx's own header
 // (switch/kernel/thread.h:37) says 0x3B "is a special priority on cores 0..2

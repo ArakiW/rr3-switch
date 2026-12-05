@@ -1864,7 +1864,10 @@ bool alternateAssetSpelling(const char* text, char* out, size_t outSize) {
 // distinguishing property of a FILE here is its extension: every file in
 // these trees is named "<something>.<ext>" ("sprites.android.atlas",
 // "sprites_0.rgb.pvr.z", "GlobalStyles.gui") and no directory in them is.
-void applyVolumeFirstAssetOrder(Resolution& resolution, const char* contentRelative) {
+// Keep out-of-line so its 5.5 KiB of path scratch buffers (other/volumeRelative/
+// volumePath/installed) are not added to resolvePathImpl()'s prologue on every
+// non-.depot guestMkdir/guestOpen/guestStat call.
+[[gnu::noinline]] void applyVolumeFirstAssetOrder(Resolution& resolution, const char* contentRelative) {
     if (contentRelative == nullptr) {
         return;
     }
