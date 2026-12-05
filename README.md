@@ -11,6 +11,7 @@
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Repo](https://img.shields.io/badge/repo-source%20only-brightgreen)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cola-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
 
 ---
 
@@ -140,3 +141,9 @@ dist/                   打包产物（不进仓库）
 - [Mesa](https://mesa3gl.org/) — GL 实现
 - [minimp3](https://github.com/lieff/minimp3) — 流式 MP3 解码（CC0 1.0）
 - 所有提供反馈和日志的用户
+
+## 支持作者
+
+本项目 100% 免费开源（打赏纯属自愿，不售卖任何游戏文件或付费功能）。如果你喜欢这个项目，欢迎请我喝一瓶冰可乐：
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-请我喝冰可乐%20%7C%20Buy%20me%20a%20Cola-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)

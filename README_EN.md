@@ -18,6 +18,7 @@ English | [简体中文](README.md)
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Repo](https://img.shields.io/badge/repo-source%20only-brightgreen)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cola-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
 
 ---
 
@@ -201,3 +202,9 @@ own data pack. See [NOTICE.md](NOTICE.md).
 - [Mesa](https://mesa3gl.org/) — OpenGL implementation
 - [minimp3](https://github.com/lieff/minimp3) — streaming MP3 decoding (CC0 1.0)
 - Everyone who sent feedback and hardware logs
+
+## Support
+
+This project is 100% free and open source (tips are purely voluntary and buy no game files or extra perks). If you enjoy the port, you can buy me a cold cola on Ko-fi:
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20Cold%20Cola-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/arakiw)
