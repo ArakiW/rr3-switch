@@ -52,7 +52,7 @@ def main() -> None:
     assert "clearGuestDriverAssistsPopup()" in gtouch
 
     # 3. GL failure diagnostics + checkerboard-verified error texture latch +
-    #    neutral dark-grey texImage2D-fixup (no synthetic magenta).
+    #    fully transparent texImage2D-fixup (no synthetic magenta or gray block).
     assert "0xF0FFu" in gtrace and "0x000Fu" in gtrace
     assert '"error-tex-upload"' in gtrace
     assert '"error-tex-bind"' in gtrace
@@ -60,9 +60,8 @@ def main() -> None:
     assert '"gl-fbo-incomplete"' in gtrace
     assert '"shader-compile-fail"' in gtrace
     assert '"gl-link-fail"' in gtrace
-    assert "fill[i * 4 + 0] = 32;" in gtrace
-    assert "fill[i * 4 + 1] = 32;" in gtrace
-    assert "fill[i * 4 + 2] = 32;" in gtrace
+    assert "kTransparentFill[16 * 16 * 4]" in gtrace
+    assert "fill[i * 4 + 0] = 32;" not in gtrace
     # Temporary ad-hoc diagnostics must not ship in release builds.
     assert '"grid-draw-sample"' not in gtrace
     assert '"track-teximg"' not in gtrace

@@ -2,6 +2,7 @@
 #include "rr3/ui_dashboard.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/guest_filesystem.hpp"
+#include "rr3/version.hpp"
 
 #include <switch.h>
 #include <ft2build.h>
@@ -306,6 +307,7 @@ bool nativeUiInit() {
     if (!haveNumeric) gUi.numeric = gUi.chinese;
     constexpr unsigned char kOriginalCatalogHeader[] = {0x86, 0x5f, 0xed};
     const bool looseData = externalDataStatus().looseFallback;
+    const bool unifiedData = unifiedRomfsData();
     // The .depot paths, resolved through the card fallback.  They are
     // buffers because a resolved path is a different string from the RomFS
     // one, and the calls below take a const char*.
@@ -314,12 +316,16 @@ bool nativeUiInit() {
     char englishCatalogPath[512];
     char motionManifestPath[512];
     char motionPrefixPath[512];
-    const char* externalChinese = looseData
-        ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/text_cn-Hans.txt"
-        : "rr3core:/files/.depot/text_cn-Hans.txt";
-    const char* externalLanguages = looseData
-        ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/langs.utf8"
-        : "rr3core:/files/.depot/langs.utf8";
+    const char* externalChinese = unifiedData
+        ? "romfs:/rr3data/files/.depot/text_cn-Hans.txt"
+        : (looseData
+            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/text_cn-Hans.txt"
+            : "rr3core:/files/.depot/text_cn-Hans.txt");
+    const char* externalLanguages = unifiedData
+        ? "romfs:/rr3data/files/.depot/langs.utf8"
+        : (looseData
+            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/langs.utf8"
+            : "rr3core:/files/.depot/langs.utf8");
     gUi.originalChineseExternal = fileStartsWith(
         externalChinese,
         kOriginalCatalogHeader, sizeof(kOriginalCatalogHeader)) &&
@@ -337,9 +343,11 @@ bool nativeUiInit() {
         portPath("romfs:/original/.depot/text_en.txt",
                  englishCatalogPath, sizeof(englishCatalogPath)),
         kOriginalCatalogHeader, sizeof(kOriginalCatalogHeader));
-    const char* externalMotionManifest = looseData
-        ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/MenuTransitions.xml"
-        : "rr3core:/files/.depot/MenuTransitions.xml";
+    const char* externalMotionManifest = unifiedData
+        ? "romfs:/rr3data/files/.depot/MenuTransitions.xml"
+        : (looseData
+            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/MenuTransitions.xml"
+            : "rr3core:/files/.depot/MenuTransitions.xml");
     const char* motionManifest = fileExists(externalMotionManifest)
         ? externalMotionManifest
         : portPath("romfs:/original/.depot/MenuTransitions.xml",
@@ -349,13 +357,17 @@ bool nativeUiInit() {
         "<KeyFrame start=\"0\" end=\"40\"/>") &&
         fileContainsText(motionManifest,
                          "<KeyFrame start=\"0\" end=\"90\"/>");
-    const char* externalMotionProbe = looseData
-        ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/Tracks/Menu/processed/menu_transition.banim"
-        : "rr3track:/files/.depot/Tracks/Menu/processed/menu_transition.banim";
+    const char* externalMotionProbe = unifiedData
+        ? "romfs:/rr3data/files/.depot/Tracks/Menu/processed/menu_transition.banim"
+        : (looseData
+            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/Tracks/Menu/processed/menu_transition.banim"
+            : "rr3track:/files/.depot/Tracks/Menu/processed/menu_transition.banim");
     const char* motionPrefix = fileExists(externalMotionProbe)
-        ? (looseData
-            ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/Tracks/Menu/processed/"
-            : "rr3track:/files/.depot/Tracks/Menu/processed/")
+        ? (unifiedData
+            ? "romfs:/rr3data/files/.depot/Tracks/Menu/processed/"
+            : (looseData
+                ? "sdmc:/switch/rr3-native-rehost/data/loose/files/.depot/Tracks/Menu/processed/"
+                : "rr3track:/files/.depot/Tracks/Menu/processed/"))
         : portPath("romfs:/original/.depot/Tracks/Menu/processed/",
                    motionPrefixPath, sizeof(motionPrefixPath));
     char motionPath[0x180]{};
@@ -426,7 +438,7 @@ void nativeUiRenderLoading(const char* stage, unsigned int percent) {
     beginFrame();
     chrome("正在载入原生运行环境", 0);
     text(74, 205, "REAL RACING 3", 60, kPorcelain, true);
-    text(78, 250, "NATIVE REHOST", 25, kSteel, true, true);
+    text(78, 250, "NATIVE REHOST  v" RR3_PORT_VERSION "  ·  滴滴叭叭祝大家新年快乐", 24, kSteel, true);
     text(78, 390, "移植组件初始化", 34, kPorcelain, true);
     text(78, 438, localizedStage(stage), 24, kSilver);
     progressBar(78, 474, 820, percent);
@@ -441,14 +453,14 @@ void nativeUiRenderDashboard(const DashboardData& data, int page, const char* no
         chrome("原版移植状态", 0);
         text(74, 142, "欢迎回来", 26, kSteel);
         text(74, 193, "REAL RACING 3", 55, kPorcelain, true);
-        text(76, 231, "Nintendo Switch 原生移植", 24, kSilver);
+        text(76, 231, "Nintendo Switch 原生移植  v" RR3_PORT_VERSION "  ·  滴滴叭叭祝大家新年快乐", 23, kSilver);
         char volumeStatus[32]{};
         std::snprintf(volumeStatus, sizeof(volumeStatus), "%u/7 %s",
                       data.externalData.mountedVolumes,
                       data.externalData.ready ? "已挂载" : "缺失");
         statusRow(286, "完整游戏数据卷", volumeStatus, data.externalData.ready ? kGreen : kRed);
         statusRow(354, "简体中文本地化", gUi.originalChineseExternal ? "原包优先" : (gUi.originalChineseCatalog ? "内置回退" : "缺失"), gUi.originalChineseExternal ? kGreen : kOrange);
-        statusRow(422, "四核心 DSO / 路径 VFS", data.loader.activationReady && data.filesystemTest == 0xfff ? "就绪" : "受限", data.loader.activationReady && data.filesystemTest == 0xfff ? kBlue : kRed);
+        statusRow(422, "四核心 DSO / 路径 VFS", data.loader.activationReady && data.filesystemTest == 0x1fff ? "就绪" : "受限", data.loader.activationReady && data.filesystemTest == 0x1fff ? kBlue : kRed);
         statusRow(490, "原版菜单动效数据", gUi.originalMotionManifest && gUi.originalMotionTracks ? "原轨保留" : "等待资源", gUi.originalMotionManifest && gUi.originalMotionTracks ? kGreen : kOrange);
         text(76, 604, "L/R  页面", 25, kPorcelain, true);
         text(876, 604, "+  安全退出", 25, kPorcelain, true);

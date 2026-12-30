@@ -264,20 +264,32 @@ bool pointerPlausible(uintptr_t address) {
     return address >= kPlausibleLo && address < kPlausibleHi;
 }
 
+uint64_t g_memoryReadableGen = 1;
+
+void invalidateMemoryReadableCache() {
+    ++g_memoryReadableGen;
+    if (g_memoryReadableGen == 0) {
+        g_memoryReadableGen = 1;
+    }
+}
+
 bool memoryReadable(uintptr_t address) {
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
     const uintptr_t page = address & kPageMask;
+    const uint64_t curGen = g_memoryReadableGen;
     static uintptr_t s_page[64] = {0};
     static bool s_readable[64] = {false};
-    static bool s_valid[64] = {false};
+    static uint64_t s_gen[64] = {0};
+    static int s_nextEvict = 0;
     int hit = -1;
     int freeSlot = -1;
     for (int i = 0; i < 64; ++i) {
-        if (s_valid[i] && page == s_page[i]) {
-            hit = i;
-            break;
-        }
-        if (freeSlot < 0 && !s_valid[i]) {
+        if (s_gen[i] == curGen) {
+            if (page == s_page[i]) {
+                hit = i;
+                break;
+            }
+        } else if (freeSlot < 0) {
             freeSlot = i;
         }
     }
@@ -292,11 +304,30 @@ bool memoryReadable(uintptr_t address) {
     } else {
         readable = (info.perm & Perm_R) != 0;
     }
-    const int slot = (freeSlot >= 0) ? freeSlot : 0;
+    int slot = freeSlot;
+    if (slot < 0) {
+        slot = s_nextEvict;
+        s_nextEvict = (s_nextEvict + 1) & 63;
+    }
     s_page[slot] = page;
     s_readable[slot] = readable;
-    s_valid[slot] = true;
+    s_gen[slot] = curGen;
     return readable;
+}
+
+bool rangeReadable(uintptr_t address, size_t length) {
+    if (length == 0) {
+        return true;
+    }
+    if (!memoryReadable(address)) {
+        return false;
+    }
+    const uintptr_t last = address + length - 1;
+    if ((last & ~static_cast<uintptr_t>(0xFFF)) ==
+        (address & ~static_cast<uintptr_t>(0xFFF))) {
+        return true;
+    }
+    return memoryReadable(last);
 }
 
 bool readWord(uintptr_t address, uint64_t* out) {
@@ -304,7 +335,8 @@ bool readWord(uintptr_t address, uint64_t* out) {
         return false;
     }
     if (!guestImageContains(address, sizeof(uint64_t))) {
-        if (!pointerPlausible(address) || !memoryReadable(address)) {
+        if (!pointerPlausible(address) ||
+            !rangeReadable(address, sizeof(uint64_t))) {
             return false;
         }
     }
@@ -317,11 +349,25 @@ bool readDword(uintptr_t address, uint32_t* out) {
         return false;
     }
     if (!guestImageContains(address, sizeof(uint32_t))) {
-        if (!pointerPlausible(address) || !memoryReadable(address)) {
+        if (!pointerPlausible(address) ||
+            !rangeReadable(address, sizeof(uint32_t))) {
             return false;
         }
     }
     *out = *reinterpret_cast<const volatile uint32_t*>(address);
+    return true;
+}
+
+bool readByte(uintptr_t address, uint8_t* out) {
+    if (address == 0 || out == nullptr) {
+        return false;
+    }
+    if (!guestImageContains(address, sizeof(uint8_t))) {
+        if (!pointerPlausible(address) || !memoryReadable(address)) {
+            return false;
+        }
+    }
+    *out = *reinterpret_cast<const volatile uint8_t*>(address);
     return true;
 }
 
@@ -963,6 +1009,9 @@ static void clearAlongRing() {
 // FIX D3: Every new diagnostic line must have a HARD BUDGET counted in LINES,
 // and must print one 'budget exhausted' line when the budget runs out.
 static void logFlipEvent(unsigned long long frame, double fdelta, int oldDir, int newDir, int oldSign, int newSign) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     constexpr unsigned kMaxFlipDiagLines = 16;
     static unsigned s_flipDiagLines = 0;
     if (s_flipDiagLines < kMaxFlipDiagLines) {
@@ -978,6 +1027,9 @@ static void logFlipEvent(unsigned long long frame, double fdelta, int oldDir, in
 }
 
 static void logStuckEvent(unsigned long long frame, double along, double delta) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     constexpr unsigned kMaxStuckDiagLines = 16;
     static unsigned s_stuckDiagLines = 0;
     if (s_stuckDiagLines < kMaxStuckDiagLines) {
@@ -1033,6 +1085,9 @@ static bool s_haveHeading = false;
 
 // FIX H5: Limit-cycle diagnostic line with a hard budget counted in lines.
 static void logLimitCycleEvent(unsigned long long frame, double perr, double along) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     constexpr unsigned kMaxLimitCycleDiagLines = 16;
     static unsigned s_limitCycleDiagLines = 0;
     if (s_limitCycleDiagLines < kMaxLimitCycleDiagLines) {
@@ -1465,16 +1520,16 @@ void fillCarState(RaceMetricsSample* out) {
     // tens of thousands, and it is NEVER all zero while the car is
     // driving.  So the gate is:
     //
-    //   |x| < 400000        (<= about 1.5 km from the origin)
-    //   |y| < 400000
-    //   |z| <  20000        (<= about 78 m of altitude)
+    //   |x| < 8000000       (<= about 31.25 km from origin; covers LA Canyons / Nordschleife)
+    //   |y| < 8000000
+    //   |z| <  500000       (<= about 1.95 km of altitude; covers downhill mountain passes)
     //
     // and the verdict is reported in the log, so a run that read the wrong
     // object says so instead of driving on noise.
     out->positionPlausible =
-        (out->carX > -400000 && out->carX < 400000) &&
-        (out->carY > -400000 && out->carY < 400000) &&
-        (out->carZ > -20000 && out->carZ < 20000);
+        (out->carX > -8000000 && out->carX < 8000000) &&
+        (out->carY > -8000000 && out->carY < 8000000) &&
+        (out->carZ > -500000 && out->carZ < 500000);
     // THE TARGET FROM THE TRACK'S RACING LINE.
     //
     // MEASURED 2026-11-01 (q81): the guest's own aim target is unreadable
@@ -2183,7 +2238,7 @@ bool followGameMode(uintptr_t bias, uintptr_t gameMode, uintptr_t* outRuleSet,
         // the ruleSet's own name, and the names of the words inside it that
         // LOOK like vptrs.  Without this, "the metrics were not found" is a
         // black box -- and a black box is how four rounds were lost.
-        {
+        if (gfxPerCallLog()) {
             char names[512]{};
             int written = 0;
             char own[96]{};
@@ -2194,8 +2249,9 @@ bool followGameMode(uintptr_t bias, uintptr_t gameMode, uintptr_t* outRuleSet,
                                              "ruleSet_own=%s", own);
             }
             for (size_t probe = 0;
-                 probe + 8 <= kRuleSetRaceMetricsBytes && written < 400;
-                 ++probe) {
+                 probe + sizeof(uintptr_t) <= kRuleSetRaceMetricsBytes &&
+                 written < 400;
+                 probe += sizeof(uintptr_t)) {
                 uint64_t candidate = 0;
                 if (!readWord(ruleSet + probe, &candidate) ||
                     !looksLikePointer(bias, candidate)) {
@@ -3191,6 +3247,9 @@ void logGameModeSlots(unsigned long long frame) {
 }  // namespace
 
 void pumpRaceStateProbe(unsigned long long frame) {
+    // Invalidate per-frame page readability cache so pages unmapped during
+    // race exit/restart can never return a stale cached readable=true.
+    invalidateMemoryReadableCache();
     if (!g_driveConfigRead) {
         readDriveConfig();
     }
@@ -3327,9 +3386,29 @@ void pumpRaceStateProbe(unsigned long long frame) {
     if (g_metricsCount == 0) {
         const RaceMetricsValueSample& mv = raceMetricsValueSample();
         if (mv.ok && mv.vptrOk && mv.ruleSet != 0) {
-            g_metrics[0] = mv.ruleSet;
-            g_metricsCount = 1;
-            g_ruleSetRaceMetrics = mv.ruleSet;
+            const uintptr_t inlineMetrics =
+                mv.ruleSet + kRuleSetMetricsInlineOff;
+            uint64_t inlineHead = 0;
+            bool inlineOk = false;
+            if (readWord(inlineMetrics, &inlineHead) && inlineHead != 0) {
+                const uintptr_t inlineVptr = static_cast<uintptr_t>(inlineHead);
+                if (inlineVptr == bias + kRaceMetricsVptrElfVa) {
+                    inlineOk = true;
+                } else {
+                    char cls[96]{};
+                    if (guestResolveClassName(inlineVptr, cls, sizeof(cls)) &&
+                        (guestClassNameContains(cls, "RuleSetModifier_RaceMetrics") ||
+                         (guestClassNameContains(cls, "RaceMetrics") &&
+                          !guestClassNameContains(cls, "RuleSet_RaceMetrics")))) {
+                        inlineOk = true;
+                    }
+                }
+            }
+            if (inlineOk) {
+                g_metrics[0] = inlineMetrics;
+                g_metricsCount = 1;
+                g_ruleSetRaceMetrics = mv.ruleSet;
+            }
         }
     }
     // THE REASON IS RESET HERE, so a stale reason from an earlier rejection
@@ -3407,10 +3486,43 @@ void pumpRaceStateProbe(unsigned long long frame) {
         // its value is positive.  The guest's own "no lap yet" value is -1.0
         // (measured 2026-10-28: the dead instances read lapd=4294967295
         // lapdF=-1.000, the live one lapd=1298432 lapdF=1298432.000).
-        const bool lapResolved = (m.membersResolved & 1u) != 0;
-        const bool membersLive = lapResolved && m.lapDistanceF > 0.0f;
         // AND THE RuleSet HAS TO BE KNOWN: the car's pointer lives in it.
         const bool ownerKnown = g_ruleSetRaceMetrics != 0;
+        // On the starting grid or in non-lap modes (Autocross, Speed Snap,
+        // Drag), lapDistanceF can legitimately be <= 0.0f while the race is
+        // live. Accept the instance when the RuleSet_RaceMetrics vptr and its
+        // live Car pointer (+0x20) both validate cleanly.
+        bool ruleSetAndCarValid = false;
+        if (ownerKnown) {
+            uint64_t rsHead = 0;
+            bool rsVptrOk = false;
+            if (readWord(g_ruleSetRaceMetrics, &rsHead) && rsHead != 0) {
+                const uintptr_t rsVptr = static_cast<uintptr_t>(rsHead);
+                if (rsVptr == bias + kRuleSetRaceMetricsVptrElfVa) {
+                    rsVptrOk = true;
+                } else {
+                    char rsCls[96]{};
+                    if (guestResolveClassName(rsVptr, rsCls, sizeof(rsCls)) &&
+                        guestClassNameContains(rsCls, "RuleSet_RaceMetrics")) {
+                        rsVptrOk = true;
+                    }
+                }
+            }
+            uint64_t carPtr = 0;
+            uint64_t carHead = 0;
+            const bool carValid =
+                rsVptrOk &&
+                readWord(g_ruleSetRaceMetrics + 0x20ULL, &carPtr) &&
+                carPtr != 0 &&
+                pointerPlausible(static_cast<uintptr_t>(carPtr)) &&
+                readWord(static_cast<uintptr_t>(carPtr), &carHead) &&
+                carHead >= bias + kVtableSectionLo &&
+                carHead < bias + kVtableSectionHi;
+            ruleSetAndCarValid = rsVptrOk && carValid;
+        }
+        const bool lapResolved = (m.membersResolved & 1u) != 0;
+        const bool membersLive =
+            (lapResolved && m.lapDistanceF > 0.0f) || ruleSetAndCarValid;
         if (!isRaceMetrics || !membersLive || !ownerKnown) {
             // WHY THE OBJECT WAS REJECTED, IN WORDS.
             //
@@ -3579,6 +3691,14 @@ const RaceStateSample& raceStateSample() {
 // can fault the run it is measuring is worse than no diagnostic.
 bool raceStateReadWord(uintptr_t address, uint64_t* out) {
     return readWord(address, out);
+}
+
+bool raceStateReadDword(uintptr_t address, uint32_t* out) {
+    return readDword(address, out);
+}
+
+bool raceStateReadByte(uintptr_t address, uint8_t* out) {
+    return readByte(address, out);
 }
 
 // The live CGlobal, exposed for the semantic UI probe.  See the header for

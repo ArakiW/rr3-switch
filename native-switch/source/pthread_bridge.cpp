@@ -7,6 +7,7 @@
 #include "rr3/guest_view_trace.hpp"
 #include "rr3/elf_preflight.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -24,12 +25,12 @@ void* reapDetachedThreadWorker(void*);
 
 namespace {
 
-constexpr size_t kMutexCapacity = 256;
-constexpr size_t kCondCapacity = 128;
-constexpr size_t kRwlockCapacity = 128;
-constexpr size_t kOnceCapacity = 64;
-constexpr size_t kAttrCapacity = 64;
-constexpr size_t kThreadCapacity = 96;
+constexpr size_t kMutexCapacity = 512;
+constexpr size_t kCondCapacity = 256;
+constexpr size_t kRwlockCapacity = 256;
+constexpr size_t kOnceCapacity = 128;
+constexpr size_t kAttrCapacity = 128;
+constexpr size_t kThreadCapacity = 160;
 constexpr int kGuestJoinable = 0;
 constexpr int kGuestDetached = 1;
 constexpr size_t kGuestMinimumStackSize = 0x4000;
@@ -51,6 +52,7 @@ struct ThreadSlot {
     bool joinable{};
     bool recycled{};
     bool joinInProgress{};
+    std::atomic<bool> exited{false};
     ThreadLifecycle lifecycle{};
 };
 
@@ -142,7 +144,7 @@ struct ThreadAttrSlot {
 
 Mutex gRegistryLock{};
 ObjectSlot<pthread_mutex_t> gMutexes[kMutexCapacity]{};
-constexpr size_t kMutexHashSlots = 1024;  // power of two, 4x kMutexCapacity
+constexpr size_t kMutexHashSlots = 2048;  // power of two, 4x kMutexCapacity
 int16_t gMutexHash[kMutexHashSlots]{};    // 0=empty, -1=tombstone, slotIndex+1=occupied
 size_t gMutexHashTombstones = 0;
 
@@ -4687,6 +4689,34 @@ int mutexTypeForAttributeLocked(const void* attribute) {
     return slot != nullptr ? slot->type : PTHREAD_MUTEX_NORMAL;
 }
 
+void resetThreadSlotLocked(ThreadSlot& slot) {
+    slot.host = {};
+    slot.guest = 0;
+    slot.used = false;
+    slot.joinable = false;
+    slot.recycled = false;
+    slot.joinInProgress = false;
+    slot.exited.store(false, std::memory_order_relaxed);
+    slot.lifecycle = ThreadLifecycle::Running;
+}
+
+ThreadSlot* findReservedReaperSlotLocked() {
+    for (ThreadSlot& slot : gThreads) {
+        if (slot.used && slot.guest == 0 && slot.lifecycle == ThreadLifecycle::Running) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+int detachStateForAttributeLocked(const void* attribute) {
+    if (attribute == nullptr) {
+        return kGuestJoinable;
+    }
+    const ThreadAttrSlot* slot = findSlot(gThreadAttributes, attribute);
+    return slot != nullptr ? slot->detachState : kGuestJoinable;
+}
+
 size_t stackSizeForAttributeLocked(const void* attribute) {
     if (attribute == nullptr) {
         return 0;
@@ -4784,23 +4814,17 @@ int getCondition(void* guest, pthread_cond_t** output) {
 // The return value says whether a signal that arrived while nobody was
 // waiting was claimed by THIS waiter.  A claimed signal means the guest's
 // predicate is now true, so the wait must not happen at all.
-bool noteCondWait(void* condition, const void* caller) {
+void noteCondWait(void* condition, const void* caller) {
     mutexLock(&gRegistryLock);
     ObjectSlot<pthread_cond_t>* slot = findSlot(gConditions, condition);
-    bool claimed = false;
     if (slot != nullptr) {
         ++slot->waits;
         slot->lastWaitReturn = caller;
         if (slot->waitersPeak == 0) {
             slot->waitersPeak = 1;
         }
-        if (slot->pendingSignals > 0) {
-            --slot->pendingSignals;
-            claimed = true;
-        }
     }
     mutexUnlock(&gRegistryLock);
-    return claimed;
 }
 
 void noteCondSignal(void* condition) {
@@ -4808,33 +4832,9 @@ void noteCondSignal(void* condition) {
     ObjectSlot<pthread_cond_t>* slot = findSlot(gConditions, condition);
     if (slot != nullptr) {
         ++slot->signals;
-        // The epoch moves with every signal, so a waiter that gave up can
-        // still tell that a signal was meant for it.  See the signalEpoch
-        // field on ObjectSlot.
         ++slot->signalEpoch;
-        // AND THE SIGNAL IS REMEMBERED, so that a waiter which arrives
-        // after it can still collect it.  See the pendingSignals field.
-        ++slot->pendingSignals;
     }
     mutexUnlock(&gRegistryLock);
-}
-
-// A waiter that was woken BY THE HOST condvar consumes one pending signal,
-// so the count cannot leak to a later waiter and wake it for nothing.
-//
-// This is the rare path (one acquisition per actual wake-up), and it is the
-// only place besides entry and the report points where the registry lock
-// is taken.
-bool condWaitConsumePendingSignal(void* condition) {
-    mutexLock(&gRegistryLock);
-    ObjectSlot<pthread_cond_t>* slot = findSlot(gConditions, condition);
-    bool claimed = false;
-    if (slot != nullptr && slot->pendingSignals > 0) {
-        --slot->pendingSignals;
-        claimed = true;
-    }
-    mutexUnlock(&gRegistryLock);
-    return claimed;
 }
 
 // ---------------------------------------------------------------------------
@@ -5477,23 +5477,26 @@ struct GuestThreadStartContext {
     GuestStartRoutine start;
     void* argument;
     CensusEntry* census;
+    ThreadSlot* slot;
 };
+
+thread_local ThreadSlot* tCurrentThreadSlot = nullptr;
 
 void assignGuestWorkerCore() {
     // Horizon OS uses cooperative per-core scheduling at default priority 0x2C
     // and defaults newly created pthreads onto Core 0 alongside the main render
-    // thread. Spreading guest worker threads across all available secondary
-    // cores (Cores 1, 2, and 3 when permitted by InfoType_CoreMask) and
-    // excluding Core 0 from their affinity mask keeps background I/O, physics,
-    // audio, and decompression running in true parallel without preempting or
-    // starving Core 0.
+    // thread. Spread guest worker threads across secondary application cores
+    // (Cores 1 and 2 ONLY — explicitly excluding Core 0 to protect the main
+    // render thread AND excluding Core 3 to avoid fighting Horizon OS / NVDRV
+    // compositor even under 4-core-unlocked forwarders, per Ch31 §4.2 #4).
     static uint32_t s_workerCoreCursor = 0;
     u64 allowedMask = 0;
     if (R_SUCCEEDED(svcGetInfo(&allowedMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
-        const u64 workerMask64 = (allowedMask & ~1ULL) != 0 ? (allowedMask & ~1ULL) : allowedMask;
-        s32 availableCores[4]{};
+        const u64 secondaryAppMask = allowedMask & 0x6ULL; // Cores 1 & 2 only (never Core 3)
+        const u64 workerMask64 = secondaryAppMask != 0 ? secondaryAppMask : (allowedMask & 0x7ULL);
+        s32 availableCores[3]{};
         uint32_t coreCount = 0;
-        for (s32 core = 0; core < 4; ++core) {
+        for (s32 core = 0; core < 3; ++core) {
             if ((workerMask64 & (1ULL << core)) != 0) {
                 availableCores[coreCount++] = core;
             }
@@ -5511,6 +5514,7 @@ void assignGuestWorkerCore() {
 void* guestThreadStart(void* opaque) {
     const GuestThreadStartContext context = *static_cast<GuestThreadStartContext*>(opaque);
     std::free(opaque);
+    tCurrentThreadSlot = context.slot;
     assignGuestWorkerCore();
     censusAttach(context.census);
     GuestTlsScope tlsScope;
@@ -5519,6 +5523,15 @@ void* guestThreadStart(void* opaque) {
     }
     void* result = context.start(context.argument);
     censusDetach(context.census);
+    // Mark exited and wake the reaper before pthread_exit (also handled inside
+    // guestPthreadExit for threads that call pthread_exit directly).
+    if (context.slot != nullptr) {
+        tCurrentThreadSlot = nullptr;
+        context.slot->exited.store(true, std::memory_order_release);
+        mutexLock(&gRegistryLock);
+        condvarWakeAll(&gThreadsChanged);
+        mutexUnlock(&gRegistryLock);
+    }
     // libnx runs TSD destructors inside pthread_exit, so keep this TLS frame alive until thread termination.
     guestPthreadExit(result);
 }
@@ -5565,9 +5578,15 @@ void* threadSelfTestStart(void* argument) {
 int guestPthreadAttrInit(void* attribute) {
     if (attribute == nullptr) return EINVAL;
     mutexLock(&gRegistryLock);
-    if (findSlot(gThreadAttributes, attribute) != nullptr) {
+    ThreadAttrSlot* existing = findSlot(gThreadAttributes, attribute);
+    if (existing != nullptr) {
+        // Re-initialize in place (matching guestPthreadMutexAttrInit) so reused
+        // stack/heap pthread_attr_t addresses never spuriously fail with EBUSY.
+        existing->detachState = kGuestJoinable;
+        existing->stackSize = 0;
+        existing->used = true;
         mutexUnlock(&gRegistryLock);
-        return EBUSY;
+        return 0;
     }
     ThreadAttrSlot* slot = freeSlot(gThreadAttributes);
     if (slot == nullptr) {
@@ -5620,6 +5639,9 @@ int guestPthreadAttrSetStackSize(void* attribute, size_t stackSize) {
     return 0;
 }
 
+int startDetachedReaper();
+void reapDetachedThreadsLocked();
+
 int guestPthreadCreate(GuestThread* thread, const void* attribute,
                        GuestStartRoutine start, void* argument) {
     if (thread == nullptr || start == nullptr) return EINVAL;
@@ -5630,17 +5652,45 @@ int guestPthreadCreate(GuestThread* thread, const void* attribute,
         return EBUSY;
     }
     const size_t guestStackSize = stackSizeForAttributeLocked(attribute);
+    const int detachState = detachStateForAttributeLocked(attribute);
+    // Reserve ThreadSlot BEFORE ::pthread_create so a full slot table returns
+    // ENOMEM without leaking an untracked live OS thread.
+    bool preReserved = false;
+    ThreadSlot* reservedSlot = nullptr;
+    if (start == reapDetachedThreadWorker) {
+        reservedSlot = findReservedReaperSlotLocked();
+        if (reservedSlot != nullptr) {
+            preReserved = true;
+        }
+    }
+    if (reservedSlot == nullptr) {
+        reservedSlot = freeSlot(gThreads);
+        if (reservedSlot == nullptr) {
+            // Reap any already-exited detached slots (non-blocking) and retry once.
+            reapDetachedThreadsLocked();
+            reservedSlot = freeSlot(gThreads);
+        }
+    }
+    if (reservedSlot == nullptr) {
+        mutexUnlock(&gRegistryLock);
+        return ENOMEM;
+    }
+    reservedSlot->used = true;
+    reservedSlot->host = {};
+    reservedSlot->guest = 0;
+    reservedSlot->joinable = (detachState != kGuestDetached);
+    reservedSlot->recycled = false;
+    reservedSlot->joinInProgress = false;
+    reservedSlot->exited.store(false, std::memory_order_relaxed);
+    reservedSlot->lifecycle = (detachState == kGuestDetached)
+        ? ThreadLifecycle::Detached
+        : ThreadLifecycle::Running;
     mutexUnlock(&gRegistryLock);
 
     // The bridge's own reaper and TLS self-test worker are host threads, not
     // guest threads: keep them out of the census table.
     const bool hostOwned = start == threadSelfTestStart ||
         start == reapDetachedThreadWorker;
-    // Captured here, in the frame the guest actually called into, so the value
-    // is the guest instruction that resumes once the shim returns. Taken one
-    // level down it would name this function instead, and reading a foreign
-    // thread's frame chain does not work on this platform, so the immediate
-    // caller is the only frame that can be reported honestly.
     const uintptr_t creatorReturn =
         reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     CensusEntry* census = censusReserveChild(
@@ -5653,7 +5703,14 @@ int guestPthreadCreate(GuestThread* thread, const void* attribute,
 
     pthread_attr_t hostAttribute;
     int result = ::pthread_attr_init(&hostAttribute);
-    if (result != 0) return result;
+    if (result != 0) {
+        if (!preReserved) {
+            mutexLock(&gRegistryLock);
+            resetThreadSlotLocked(*reservedSlot);
+            mutexUnlock(&gRegistryLock);
+        }
+        return result;
+    }
     result = ::pthread_attr_setdetachstate(&hostAttribute, PTHREAD_CREATE_JOINABLE);
     if (result == 0) {
         const size_t hostStackSize =
@@ -5669,7 +5726,7 @@ int guestPthreadCreate(GuestThread* thread, const void* attribute,
             result = ENOMEM;
         }
         else {
-            *context = {start, argument, census};
+            *context = {start, argument, census, reservedSlot};
             result = ::pthread_create(&hostThread, &hostAttribute, guestThreadStart, context);
             if (result != 0) {
                 std::free(context);
@@ -5677,31 +5734,34 @@ int guestPthreadCreate(GuestThread* thread, const void* attribute,
         }
     }
     ::pthread_attr_destroy(&hostAttribute);
-    if (result == 0) {
-        static_assert(sizeof(hostThread) <= sizeof(*thread));
-        *thread = reinterpret_cast<uintptr_t>(hostThread);
-        mutexLock(&gRegistryLock);
-        if (adoptReservedThreadSlotLocked(hostThread) == nullptr &&
-            createThreadSlotLocked(hostThread) == nullptr) {
+    if (result != 0) {
+        if (!preReserved) {
+            mutexLock(&gRegistryLock);
+            resetThreadSlotLocked(*reservedSlot);
             mutexUnlock(&gRegistryLock);
-            return ENOMEM;
         }
-        condvarWakeAll(&gThreadsChanged);
-        mutexUnlock(&gRegistryLock);
+        return result;
     }
-    return result;
+    static_assert(sizeof(hostThread) <= sizeof(*thread));
+    *thread = reinterpret_cast<uintptr_t>(hostThread);
+    mutexLock(&gRegistryLock);
+    reservedSlot->host = hostThread;
+    reservedSlot->guest = reinterpret_cast<uintptr_t>(hostThread);
+    const bool needReaper = (detachState == kGuestDetached &&
+                             start != reapDetachedThreadWorker &&
+                             !gReaperStarted);
+    condvarWakeAll(&gThreadsChanged);
+    mutexUnlock(&gRegistryLock);
+    if (needReaper) {
+        (void)startDetachedReaper();
+    }
+    return 0;
 }
 
 void* reapDetachedThreadWorker(void*);
 
 void recycleDetachedThreadSlotLocked(ThreadSlot& slot) {
-    slot.used = false;
-    slot.host = {};
-    slot.guest = 0;
-    slot.joinable = false;
-    slot.recycled = false;
-    slot.joinInProgress = false;
-    slot.lifecycle = ThreadLifecycle::Running;
+    resetThreadSlotLocked(slot);
     condvarWakeAll(&gThreadsChanged);
 }
 
@@ -5820,7 +5880,9 @@ void reapDetachedThreadSlotLocked(ThreadSlot& slot) {
 
 void reapDetachedThreadsLocked() {
     for (ThreadSlot& slot : gThreads) {
-        if (slot.used && slot.lifecycle == ThreadLifecycle::Detached &&
+        if (slot.used && slot.guest != 0 &&
+            slot.lifecycle == ThreadLifecycle::Detached &&
+            slot.exited.load(std::memory_order_acquire) &&
             !slot.joinInProgress) {
             reapDetachedThreadSlotLocked(slot);
         }
@@ -5830,7 +5892,6 @@ void reapDetachedThreadsLocked() {
 int guestPthreadJoin(GuestThread thread, void** value) {
     CENSUS_IMPORT("pthread_join");
     mutexLock(&gRegistryLock);
-    reapDetachedThreadsLocked();
     ThreadSlot* slot = findThreadSlotLocked(thread);
     if (slot == nullptr) {
         mutexUnlock(&gRegistryLock);
@@ -5888,7 +5949,9 @@ void* reapDetachedThreadWorker(void*) {
             }
             bool pending = false;
             for (const ThreadSlot& slot : gThreads) {
-                if (slot.used && slot.lifecycle == ThreadLifecycle::Detached &&
+                if (slot.used && slot.guest != 0 &&
+                    slot.lifecycle == ThreadLifecycle::Detached &&
+                    slot.exited.load(std::memory_order_acquire) &&
                     !slot.joinInProgress) {
                     pending = true;
                     break;
@@ -5900,11 +5963,6 @@ void* reapDetachedThreadWorker(void*) {
             const Result waitResult = condvarWaitTimeout(
                 &gThreadsChanged, &gRegistryLock, kReaperWaitSliceNanos);
             if (R_FAILED(waitResult) && waitResult != kReaperWaitTimedOut) {
-                // A real error, not an expiry: keep the original exit
-                // condition. (guestViewTraceSyncBlocked has no channel for a
-                // payload, so the running total is reported via
-                // guestViewWideLog, which is the same appendGuestBootLine the
-                // other three blocked-wait breadcrumbs end up writing.)
                 mutexUnlock(&gRegistryLock);
                 return nullptr;
             }
@@ -5912,101 +5970,36 @@ void* reapDetachedThreadWorker(void*) {
                 waitedNanos = 0;
                 continue;
             }
-            // Timed out: re-check quiesce and pending above before re-arming.
+            // Timed out: drop gRegistryLock during svcQueryMemory / guestViewWideLog SD I/O
+            // so guest threads are never stalled on registry access during diagnostic probes.
             waitedNanos += kReaperWaitSliceNanos;
-            // boot_ms is the same host wall-clock stamp reapJoinTrace reports
-            // (censusMillis(censusTick())), added here because waited_ns alone
-            // cannot answer "does the cliff move between runs": the guest-view
-            // log has no timestamps, so without this the expiry times are only
-            // ever known relative to each other. Not a new line, only a new
-            // field on the existing bounded one, so the emission bound below
-            // (one per expired 1 s slice) is unchanged.
+            mutexUnlock(&gRegistryLock);
+            do {
             char details[512]{};
             __builtin_snprintf(details, sizeof(details),
                                "waited_ns=%llu slice_ns=%llu boot_ms=%llu",
                                waitedNanos,
                                (unsigned long long)kReaperWaitSliceNanos,
                                (unsigned long long)censusMillis(censusTick()));
-
-            // ---- the asset singleton, sampled on this 1 Hz tick ---------------
-            //
-            // Why HERE and not in the frame loop: the fatal dialog is raised
-            // INSIDE the second onViewRenderJNI (faults from 5.827 s, the box
-            // at 6.049 s) and that call never returns, so no frames >= 2
-            // iteration exists. A probe in the loop can only ever read the state
-            // BEFORE the transition. This thread is confirmed to tick for the
-            // whole run, which is what makes it the only place a read can
-            // bracket the transition in time.
-            //
-            // Why this address: tools/guest-analysis/xref-str.py located the
-            // raise of GAMETEXT_GAME_DATA_FAILED_TO_LOAD_ERROR_MESSAGE at
-            // 0xcd35c0 in FDE [0xcd1014, 0xcd3648), and the only non-cleanup
-            // branch into it is
-            //
-            //   0xcd1478  ldr  x28, [x28, #0x5d0]   ; x28 = *(0x1f6d5d0)
-            //   0xcd16fc  ldr  x0, [x28]
-            //   0xcd1700  cbz  x0, #0xcd35c0        ; NULL -> raise
-            //
-            // "Singleton null" and "singleton present, first word null" are
-            // different bugs with opposite fixes, and a single pre-wedge read
-            // cannot tell them apart, so both are reported on every tick. The
-            // field is appended to the EXISTING bounded line rather than being
-            // a new one, so the emission budget above is unchanged.
             {
                 static constexpr uint64_t kAssetSingletonElfVa = 0x1F6D5D0ULL;
                 static constexpr uint64_t kEngineSingletonElfVa = 0x1F6D5D8ULL;
-                // The .rela.dyn addend for the 0x1F6D5D0 .got slot. Stated
-                // here as a literal because the point of this check is to make
-                // the bias self-verifying: if the slot really is a
-                // R_AARCH64_RELATIVE whose only value is addend+bias, then
-                // reading the slot must satisfy that identity or the bias we
-                // used to find the slot is wrong and every other value read
-                // through it is unrelated memory.
-                //
-                // 2026-10-04: this assert was added after a whole night of
-                // conclusions drawn from values this probe read with a bias
-                // 4 MB off. Four different biases had been reported across the
-                // project and none had been reconciled; the probe printed a
-                // confident NULL-FIRST-WORD from an address that was not the
-                // singleton. Self-consistency is not correctness.
                 static constexpr uint64_t kAssetSlotAddend = 0x1FC6E98ULL;
                 const uintptr_t biasNow = resolveMainImageLoadBias();
                 const uintptr_t slot =
                     static_cast<uintptr_t>(biasNow + kAssetSingletonElfVa);
-                // 2026-11-03 console crash: the reaper starts during boot and
-                // its first 1 s tick can land before libRealRacing3.so is
-                // loaded (the console's dry load of the 32 MiB image is slow).
-                // Then biasNow is 0 and slot is the raw ELF VA 0x1f6d5d0,
-                // which is unmapped on hardware: data abort, far=0x1f6d5d0,
-                // pc in this function. Eden happened to map it. Read nothing
-                // until the loader says the slot is inside the image.
-                //
-                // 2026-11-10 console crash: the OTHER half of the same bug.
-                // The bias was NOT zero that time -- the loader had already
-                // published one -- but the image was only RESERVED, not
-                // MAPPED, so the slot had no backing either.  The guard
-                // below did not catch it because guestImageContains() asked
-                // the ELF's PT_LOAD table whether the address was in range
-                // and never asked whether the image was mapped.  Both halves
-                // are closed on the loader's side now: it withholds the
-                // bias until the mapping exists, and guestImageContains()
-                // requires the mapping to be live.
                 if (biasNow == 0 || !guestImageContains(slot, sizeof(uintptr_t))) {
                     guestViewWideLog("reaper-asset-singleton", waitedNanos,
                                      kReaperWaitSliceNanos,
                                      rr3::loaderMainImageMapped()
                                          ? "asset-probe: SKIPPED slot outside the mapped image"
                                          : "asset-probe: SKIPPED main image not mapped yet");
-                    // Still inside the wait loop with gRegistryLock held: go
-                    // back to the pending/quiesce check and the next wait.
-                    continue;
+                    break;
                 }
                 const uintptr_t obj =
                     *reinterpret_cast<const volatile uintptr_t*>(slot);
                 const bool biasAgrees = (biasNow + kAssetSlotAddend) == obj;
                 if (!biasAgrees) {
-                    // Report the disagreement and nothing else. Printing the
-                    // chain anyway is what produced the retracted readings.
                     char bdiag[224];
                     __builtin_snprintf(
                         bdiag, sizeof(bdiag),
@@ -6020,36 +6013,12 @@ void* reapDetachedThreadWorker(void*) {
                         (unsigned long long)(obj - (biasNow + kAssetSlotAddend)));
                     guestViewWideLog("reaper-asset-singleton", waitedNanos,
                                      kReaperWaitSliceNanos, bdiag);
-                    // No unlock here: this continue stays in the wait loop,
-                    // which must hold gRegistryLock for condvarWaitTimeout.
-                    // The old mutexUnlock made the next wait run unlocked.
-                    continue;
+                    break;
                 }
                 if (biasNow != 0) {
-                // EVERY RUNG OF THIS CHAIN IS A GUEST POINTER, AND THE GUEST
-                // HAS NOT PROMISED THAT ANY OF THEM IS THERE.
-                //
-                // The 2026-11-10 console crash was a data abort on an
-                // unmapped READ in this very probe -- the first rung.  The
-                // rungs after it follow pointers the GUEST wrote; a guest
-                // that has not populated them yet leaves a wild pointer
-                // behind, and dereferencing that would be the same crash one
-                // rung later.  The two rungs that live in the guest IMAGE
-                // are covered by the image predicate; the ones that live on
-                // the guest's HEAP are not, because the heap is not part of
-                // the image -- only the kernel can answer for those.
                 const uintptr_t first =
                     (obj != 0 && guestImageContains(obj, sizeof(uintptr_t)))
                         ? *reinterpret_cast<const volatile uintptr_t*>(obj) : 0;
-                    // Walk the ENGINE chain that 0x13bca64 and 0x12bcea8 use,
-                    // one rung at a time, because "the table lookup missed" and
-                    // "the table was never populated" are different bugs and
-                    // only this can tell them apart:
-                    //   engine = *(0x1f6d5d8); f8 = engine[1];
-                    //   vtable = *f8;  table = vtable[0x38]
-                    // engine->f8, vtable[0x38] and the first entries are all
-                    // reported, so a zero is localised to a rung instead of
-                    // being inferred.
                     const uintptr_t engineSlot =
                         static_cast<uintptr_t>(biasNow + kEngineSingletonElfVa);
                     const uintptr_t engine =
@@ -6064,17 +6033,6 @@ void* reapDetachedThreadWorker(void*) {
                     const uintptr_t table =
                         (vt != 0 && guestPointerReadable(vt + 0x38))
                             ? *reinterpret_cast<const volatile uintptr_t*>(vt + 0x38) : 0;
-                    // THE RAW WORDS OF THE ENGINE OBJECT.
-                    //
-                    // WHY: the named chain above (engine[1] -> *f8 ->
-                    // vtable[0x38] -> table[0..3]) IS THE PORT'S SHIM'S
-                    // LAYOUT.  When the guest's own FMOD is in use the
-                    // object is laid out DIFFERENTLY, so those names are a
-                    // claim about the layout and not a measurement of the
-                    // object -- and a measurement that cannot be taken
-                    // must not be printed as if it had been taken.
-                    // The raw words are the measurement, and they are
-                    // readable whatever the layout is.
                     uint32_t raw[8] = {0};
                     unsigned int rawWords = 0;
                     if (engine != 0 && guestPointerReadable(engine + 8 * sizeof(uint32_t))) {
@@ -6120,6 +6078,8 @@ void* reapDetachedThreadWorker(void*) {
                 guestViewWideLog("reaper-asset-singleton", waitedNanos,
                                  kReaperWaitSliceNanos, details);
             }
+            } while (false);
+            mutexLock(&gRegistryLock);
         }
         reapDetachedThreadsLocked();
         mutexUnlock(&gRegistryLock);
@@ -6146,6 +6106,7 @@ int startDetachedReaper() {
     reaperSlot->joinable = true;
     reaperSlot->recycled = false;
     reaperSlot->joinInProgress = false;
+    reaperSlot->exited.store(false, std::memory_order_relaxed);
     reaperSlot->lifecycle = ThreadLifecycle::Running;
     gReaperStarted = true;
     mutexUnlock(&gRegistryLock);
@@ -6155,7 +6116,7 @@ int startDetachedReaper() {
     if (result != 0) {
         mutexLock(&gRegistryLock);
         gReaperStarted = false;
-        *reaperSlot = {};
+        resetThreadSlotLocked(*reaperSlot);
         mutexUnlock(&gRegistryLock);
         return result;
     }
@@ -6174,7 +6135,6 @@ int guestPthreadDetach(GuestThread thread) {
         mutexUnlock(&gRegistryLock);
         return EBUSY;
     }
-    reapDetachedThreadsLocked();
     ThreadSlot* slot = findThreadSlotLocked(thread);
     if (slot == nullptr) {
         mutexUnlock(&gRegistryLock);
@@ -6259,6 +6219,14 @@ GuestThread guestPthreadSelf() {
 
 [[noreturn]] void guestPthreadExit(void* value) {
     CENSUS_IMPORT("pthread_exit");
+    ThreadSlot* slot = tCurrentThreadSlot;
+    tCurrentThreadSlot = nullptr;
+    if (slot != nullptr) {
+        slot->exited.store(true, std::memory_order_release);
+        mutexLock(&gRegistryLock);
+        condvarWakeAll(&gThreadsChanged);
+        mutexUnlock(&gRegistryLock);
+    }
     ::pthread_exit(value);
     std::abort();
 }
@@ -6363,12 +6331,44 @@ int guestPthreadMutexInit(void* mutex, const void* attribute) {
     const uintptr_t caller =
         reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     mutexLock(&gRegistryLock);
-    if (findSlot(gMutexes, mutex) != nullptr) {
+    ObjectSlot<pthread_mutex_t>* existing = findMutexSlotLocked(mutex);
+    if (existing != nullptr) {
+        if (existing->held || ::pthread_mutex_destroy(&existing->host) != 0) {
+            mutexUnlock(&gRegistryLock);
+            // NAMED, NOT JUST COUNTED: this is the shape that would stop FMOD's
+            // memory source from being created.
+            pthreadBridgeDiag("mutex-init-busy", mutex, caller);
+            return EBUSY;
+        }
+        // Unlocked reused stack/heap address: safely re-initialize in place.
+        const int type = mutexTypeForAttributeLocked(attribute);
+        pthread_mutexattr_t hostAttr;
+        int res = ::pthread_mutexattr_init(&hostAttr);
+        const bool attrInit = res == 0;
+        if (res == 0) res = ::pthread_mutexattr_settype(&hostAttr, type);
+        if (res == 0) res = ::pthread_mutex_init(&existing->host, &hostAttr);
+        if (attrInit) ::pthread_mutexattr_destroy(&hostAttr);
+        if (res != 0) {
+            mutexHashRemoveLocked(mutex, static_cast<size_t>(existing - gMutexes));
+            *existing = {};
+            mutexUnlock(&gRegistryLock);
+            return res;
+        }
+        existing->waits = 0;
+        existing->signals = 0;
+        existing->lastWaitReturn = nullptr;
+        existing->waitersPeak = 0;
+        existing->ownerKey = 0;
+        existing->ownerOrdinal = 0;
+        existing->acquireSite = nullptr;
+        existing->acquireTick = 0;
+        existing->acquires = 0;
+        existing->blockedSpins = 0;
+        existing->worstSpins = 0;
+        existing->held = false;
         mutexUnlock(&gRegistryLock);
-        // NAMED, NOT JUST COUNTED: this is the shape that would stop FMOD's
-        // memory source from being created.
-        pthreadBridgeDiag("mutex-init-busy", mutex, caller);
-        return EBUSY;
+        pthreadBridgeDiag("mutex-reinit", mutex, caller);
+        return 0;
     }
     const int type = mutexTypeForAttributeLocked(attribute);
     pthread_mutex_t* host = nullptr;
@@ -6521,60 +6521,14 @@ constexpr uint64_t kCondWaitReportEveryMs = 30000;
 int guestPthreadCondWait(void* condition, void* mutex) {
     CENSUS_IMPORT("pthread_cond_wait");
     const void* caller = __builtin_return_address(0);
-    // THE ENTRY ACQUISITION.  It records the wait AND claims a signal that
-    // arrived while nobody was waiting, in ONE registry-lock acquisition.
-    //
-    // MEASURED 2026-11-09 (round m2, the Nov-9 build): the Nov-9 version
-    // read the ledger at the TOP OF EVERY PASS of this loop, so it took the
-    // registry lock once per second, WHILE THE GUEST'S OWN HOST MUTEX WAS
-    // HELD.  The census sampler holds that same lock while it pauses and
-    // resumes every guest thread (7,071 threads per sweep), so the guest's
-    // cond-wait thread stalled for whole seconds at a time while holding a
-    // mutex that other guest threads needed.  The producer that was going to
-    // signal the condvar never ran -- m2's ledger says `signals=0` -- and
-    // the guest sat in the front end for the whole round drawing 2.1 things
-    // per frame instead of 324.
-    //
-    // The Nov-4 build took the lock once per WAIT, on entry, and the guest
-    // reached the race every time.  That is the rule this function follows
-    // now: ONE acquisition at entry, ONE on an actual wake-up, and TWO at
-    // the report points.  Never one per second.
-    const bool claimedPending = noteCondWait(condition, caller);
+    // Resolve/create the condition slot FIRST so statically initialized condvars
+    // never lose their first wait/signal in the ledger.
     pthread_cond_t* hostCondition = nullptr;
     pthread_mutex_t* hostMutex = nullptr;
     int result = getCondition(condition, &hostCondition);
     if (result == 0) result = getMutex(mutex, &hostMutex);
     if (result != 0) return result;
-
-    // A SIGNAL THAT WAS ALREADY HERE.  It arrived while nobody was waiting,
-    // so the host condvar threw it away.  The guest's predicate is now
-    // true, so the wait must not happen at all: returning without waiting
-    // is what a predicate wait has to do, and it is what the guest's own
-    // `while (!ready) cond_wait()` loop would have done had it looked at
-    // the predicate one more time.
-    //
-    // This is the case the November 9th freeze was about: the guest's
-    // onViewChangedJNI was waiting for a signal that had ALREADY been sent.
-    if (claimedPending) {
-        char details[256];
-        const CondWaitLedger ledger = condWaitLedgerOf(condition);
-        const uint64_t deficit = (ledger.waits > ledger.signals)
-            ? (ledger.waits - ledger.signals) : 0;
-        __builtin_snprintf(details, sizeof(details),
-                           "obj=%p known=%d waited_ms=0 waits=%llu "
-                           "signals=%llu deficit_at_entry=%llu epoch=%llu "
-                           "wait_caller=%p budget_ms=%llu outcome=PENDING-SIGNAL-CLAIMED",
-                           condition,
-                           ledger.known ? 1 : 0,
-                           (unsigned long long)ledger.waits,
-                           (unsigned long long)ledger.signals,
-                           (unsigned long long)deficit,
-                           (unsigned long long)ledger.signalEpoch,
-                           ledger.lastWaitReturn,
-                           (unsigned long long)kCondWaitBudgetMs);
-        condWaitLedgerLine(0, 0, details);
-        return 0;
-    }
+    noteCondWait(condition, caller);
 
     // THE LEDGER BASELINE.  Read once, for the report, and never again
     // inside the loop.
@@ -6585,39 +6539,25 @@ int guestPthreadCondWait(void* condition, void* mutex) {
     uint64_t waitedMs = 0;
     bool ledgerWritten = false;
     for (;;) {
-        // NO REGISTRY LOCK IN HERE.  The old code had none either, and that
-        // is exactly why the guest worked.  The ledger is read at the
-        // report points instead.
+        // Always execute ::pthread_cond_timedwait so hostMutex is atomically
+        // released while waiting (never spin returning 0 with hostMutex held).
         guestViewTraceSyncBlocked("cond-wait", 53);
         struct timespec deadline{};
         clock_gettime(CLOCK_REALTIME, &deadline);
         deadline.tv_sec += 1;
         const int waitResult = ::pthread_cond_timedwait(hostCondition, hostMutex, &deadline);
         if (waitResult == 0) {
-            // Woken by the host condvar.  Consume the matching pending
-            // signal so that it cannot leak to a later waiter.
-            condWaitConsumePendingSignal(condition);
             return 0;
         }
         if (waitResult != ETIMEDOUT) return waitResult;
         waitedMs += 1000;
 
-        // The ledger line.  ONE line per report point, not one per second:
-        // a wait that runs for the whole budget would otherwise write
-        // 120 lines of the same thing into a card that is already the size
-        // the freeze made it.
         const bool due = !ledgerWritten ||
                          (waitedMs % kCondWaitReportEveryMs) == 0 ||
                          waitedMs >= kCondWaitBudgetMs;
-        if (due) {
-            // ONE acquisition for the read and the write together.
+        if (due && rr3::gfxPerCallLog()) {
             ledger = condWaitLedgerOf(condition);
             char details[384];
-            // WHOSE CODE IS THE WAITER IN?  The ledger records the address
-            // the wait returned to, and the port already knows how to say
-            // which guest image an address belongs to (loaderLocateAddress,
-            // the same helper the crash dump uses for the pc).  A bare
-            // number cannot be acted on; "libfmodex.so+0x1d2a30" can.
             char waitWhere[96] = "(not in a guest image)";
             rr3::loaderLocateAddress(
                 reinterpret_cast<uint64_t>(caller),
@@ -6645,32 +6585,24 @@ int guestPthreadCondWait(void* condition, void* mutex) {
         }
 
         if (waitedMs >= kCondWaitBudgetMs) {
-            // The wait is over and nothing signalled it.  Say so once, as a
-            // terminal line, because this is the line a reader looks for when
-            // they ask "what did the port give up on" -- and then return 0,
-            // the same answer a spurious wake-up gives, so the guest's own
-            // predicate loop decides what to do next.
-            //
-            // ONE acquisition: the last read also looks for a signal that
-            // arrived during the final slice, so that it is not thrown away
-            // with the wait.
             const CondWaitLedger fresh = condWaitLedgerOf(condition);
             if (fresh.signalEpoch != ledger.signalEpoch) {
-                // It arrived during the last slice: collect it rather than
-                // pretending it never came.
-                condWaitConsumePendingSignal(condition);
-                char details[192];
-                __builtin_snprintf(details, sizeof(details),
-                                   "obj=%p outcome=SIGNAL-SEEN-AT-BUDGET "
-                                   "note=the_signal_arrived_before_the_budget_expired",
-                                   condition);
-                condWaitLedgerLine(waitedMs, deficitAtEntry, details);
+                if (rr3::gfxPerCallLog()) {
+                    char details[192];
+                    __builtin_snprintf(details, sizeof(details),
+                                       "obj=%p outcome=SIGNAL-SEEN-AT-BUDGET "
+                                       "note=the_signal_arrived_before_the_budget_expired",
+                                       condition);
+                    condWaitLedgerLine(waitedMs, deficitAtEntry, details);
+                }
                 return 0;
             }
-            guestViewWideLog("cond-wait-abandoned", waitedMs, 0,
-                             "reason=no-signal-within-budget "
-                             "note=the_guest_was_waiting_on_this_object "
-                             "returned=0_like_a_spurious_wakeup");
+            if (rr3::gfxPerCallLog()) {
+                guestViewWideLog("cond-wait-abandoned", waitedMs, 0,
+                                 "reason=no-signal-within-budget "
+                                 "note=the_guest_was_waiting_on_this_object "
+                                 "returned=0_like_a_spurious_wakeup");
+            }
             return 0;
         }
     }
@@ -6678,28 +6610,33 @@ int guestPthreadCondWait(void* condition, void* mutex) {
 
 int guestPthreadCondTimedWait(void* condition, void* mutex,
                               const struct timespec* absoluteTime) {
+    CENSUS_IMPORT("pthread_cond_timedwait");
+    const void* caller = __builtin_return_address(0);
     pthread_cond_t* hostCondition = nullptr;
     pthread_mutex_t* hostMutex = nullptr;
     int result = getCondition(condition, &hostCondition);
     if (result == 0) result = getMutex(mutex, &hostMutex);
-    return result == 0
-        ? ::pthread_cond_timedwait(hostCondition, hostMutex, absoluteTime) : result;
+    if (result != 0) return result;
+    noteCondWait(condition, caller);
+    return ::pthread_cond_timedwait(hostCondition, hostMutex, absoluteTime);
 }
 
 int guestPthreadCondSignal(void* condition) {
     CENSUS_IMPORT("pthread_cond_signal");
-    noteCondSignal(condition);
     pthread_cond_t* host = nullptr;
     const int result = getCondition(condition, &host);
-    return result == 0 ? ::pthread_cond_signal(host) : result;
+    if (result != 0) return result;
+    noteCondSignal(condition);
+    return ::pthread_cond_signal(host);
 }
 
 int guestPthreadCondBroadcast(void* condition) {
     CENSUS_IMPORT("pthread_cond_broadcast");
-    noteCondSignal(condition);
     pthread_cond_t* host = nullptr;
     const int result = getCondition(condition, &host);
-    return result == 0 ? ::pthread_cond_broadcast(host) : result;
+    if (result != 0) return result;
+    noteCondSignal(condition);
+    return ::pthread_cond_broadcast(host);
 }
 
 int guestPthreadRwlockInit(void* lock, const void* attribute) {

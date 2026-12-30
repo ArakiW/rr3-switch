@@ -1,12 +1,19 @@
 #include "rr3/guest_filesystem.hpp"
 
+#include "rr3/ac_pvs_optimizer.hpp"
+#include "rr3/aoc_mounts.hpp"
 #include "rr3/bionic_misc_shims.hpp"
+#include "rr3/cas_sharpen.hpp"
+#include "rr3/edits_bin.hpp"
 #include "rr3/gfx_backend.hpp"
+#include "rr3/guest_particles.hpp"
 #include "rr3/guest_settings.hpp"
 #include "rr3/guest_spline.hpp"
+#include "rr3/mod_manager.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/rr3_md5.hpp"
 #include "rr3/switch_platform.hpp"
+#include "rr3/timetrial_mode.hpp"
 #include "bionic_errno.hpp"
 #include "rr3_asset_candidates.hpp"
 
@@ -176,7 +183,8 @@ static Mutex s_sdStatCacheMutex = 0;
 
 static bool isImmutableRomfsPath(const char* path) {
     if (path == nullptr) return false;
-    return std::strncmp(path, "rr3", 3) == 0 || std::strncmp(path, "romfs:", 6) == 0;
+    return std::strncmp(path, "rr3", 3) == 0 || std::strncmp(path, "romfs:", 6) == 0 ||
+           std::strncmp(path, "aoc", 3) == 0;
 }
 
 static bool isCacheableSdPath(const char* path) {
@@ -216,6 +224,15 @@ static void sdStatCacheClear() {
         s_sdStatCache[i].state = 0;
     }
     mutexUnlock(&s_sdStatCacheMutex);
+}
+
+void guestFilesystemClearSdStatCache() {
+    sdStatCacheClear();
+    mutexLock(&s_assetCacheMutex);
+    for (size_t i = 0; i < kAssetCacheEntries; ++i) {
+        s_assetCache[i].valid = false;
+    }
+    mutexUnlock(&s_assetCacheMutex);
 }
 
 static bool sdKnownMissing(const char* candidate) {
@@ -600,12 +617,17 @@ constexpr const char* kSaveRoot = "sdmc:/switch/rr3-native-rehost/save";
 constexpr const char* kCacheRoot = "sdmc:/switch/rr3-native-rehost/cache";
 constexpr const char* kLooseDataRoot =
     "sdmc:/switch/rr3-native-rehost/data/loose";
+constexpr const char* kEmbeddedDataRoot = "romfs:/rr3data";
+bool gUnifiedRomfsData = false;
 struct HdVehicleVolumeSpec {
     const char* path;
     const char* device;
     const char* prefix;
 };
 constexpr HdVehicleVolumeSpec kHdVehicleVolumes[] = {
+    // v0.29.1+: additive V2 patch volume (cab/misc/lights/4x badges/upgraded liveries)
+    // checked FIRST so users with v0.27.0 hd-vehicles-1/2.romfs can drop it in directly.
+    {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-patch.romfs", "rr3hdp", "rr3hdp:"},
     {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles.romfs", "rr3hd", "rr3hd:"},
     {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-1.romfs", "rr3hd0", "rr3hd0:"},
     {"sdmc:/switch/rr3-native-rehost/data/hd-vehicles-2.romfs", "rr3hd1", "rr3hd1:"},
@@ -618,83 +640,87 @@ constexpr const char* kHdVehiclesLooseRoot =
 bool gHdVehiclesMounted[kHdVehicleVolumeCount]{};
 bool gHdVehiclesAnyMounted = false;
 bool gHdVehiclesLoose = false;
-// Last successfully opened gui directory (for DT_UNKNOWN recovery in readdir).
-const char* g_lastOpendirPath = nullptr;
-// When listing the bare gui_assets folder, synthesize the ONE child the
-// volumes do not list but the guest expects: 2048x1536 lives on the HD volume
-// (rr3gui0) and does not appear in the SD listing; AndroidHigh.plist selects
-// High → 2048x1536. contentDevice already routes 2048x1536 to rr3gui0.
-//
-// 1280x720 IS NOT INJECTED ANY MORE, and the reason is MEASURED, not
-// preferred. The guest builds its "Res order:" OUT OF THE LISTING: in the
-// archives from BEFORE the bionic-dirent fix (20261021-165605-eden-assetalias
-// and its three neighbours) the guest printed
-//
-//     Res order:
-//     share) Current res: 1280, 720
-//     original [2] (960.000000, 640.000000) - 1.500000
-//     ...
-//
-// -- an EMPTY "Res order:" while the current resolution WAS printed. So the
-// current resolution is not added on its own; the entry the guest showed for
-// 1280x720 came from the folder this file used to invent, and the fake entry
-// put the guest on the one resolution the volumes ship NEITHER a tree NOR a
-// leaf format for. The guest's own table already ranks 960x640 first
-// ("actual [2] (960,640)"), so the resolution the guest actually wants is
-// the one the volumes ship. See the long note at the injection site.
-bool g_injectGui2048 = false;
-int g_injectIndex = 0;
-dirent g_fakeGuiEntry{};
-// THE REAL CHILDREN OF THE CURRENT gui_assets LISTING, AND THE NAME THE PORT
-// ADDED TO IT.
-//
-// The injection may only ADD a name the listing does not already contain.
-// Before this was tracked, the core tree -- which really does ship
-// files/.depot/gui_assets/2048x1536 -- was shown "2048x1536" TWICE, once as
-// a real entry and once as the injected one (MEASURED, archive
-// 20261023-175553-eden-vptr, guest-view.log L2228 and L2232).
-char g_guiListingChildren[512]{};
-char g_guiListingInjected[64]{};
-bool g_guiListingOpen = false;
 
-// THE NAMES ALREADY IN THE CURRENT gui_assets LISTING.
-bool guiListingHasChild(const char* name) {
-    if (name == nullptr || name[0] == '\0') return false;
+constexpr HdVehicleVolumeSpec kHdTrackVolumes[] = {
+    {"sdmc:/switch/rr3-native-rehost/data/hd-tracks.romfs", "rr3hdt", "rr3hdt:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-tracks-1.romfs", "rr3hdt0", "rr3hdt0:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-tracks-2.romfs", "rr3hdt1", "rr3hdt1:"},
+};
+constexpr size_t kHdTrackVolumeCount =
+    sizeof(kHdTrackVolumes) / sizeof(kHdTrackVolumes[0]);
+constexpr const char* kHdTracksLooseRoot =
+    "sdmc:/switch/rr3-native-rehost/data/hd-tracks";
+bool gHdTracksMounted[kHdTrackVolumeCount]{};
+bool gHdTracksAnyMounted = false;
+bool gHdTracksLoose = false;
+
+constexpr HdVehicleVolumeSpec kHdModelVolumes[] = {
+    {"sdmc:/switch/rr3-native-rehost/data/hd-models.romfs", "rr3hdm", "rr3hdm:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-models-1.romfs", "rr3hdm0", "rr3hdm0:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-models-2.romfs", "rr3hdm1", "rr3hdm1:"},
+    {"sdmc:/switch/rr3-native-rehost/data/hd-models-3.romfs", "rr3hdm2", "rr3hdm2:"},
+};
+constexpr size_t kHdModelVolumeCount =
+    sizeof(kHdModelVolumes) / sizeof(kHdModelVolumes[0]);
+constexpr const char* kHdModelsLooseRoot =
+    "sdmc:/switch/rr3-native-rehost/data/hd-models";
+bool gHdModelsMounted[kHdModelVolumeCount]{};
+bool gHdModelsAnyMounted = false;
+bool gHdModelsLoose = false;
+// Per-DIR* state table (guarded by libnx Mutex) for DT_UNKNOWN recovery and
+// bare gui_assets 2048x1536 directory-entry synthesis without cross-thread races.
+struct DirListingState {
+    DIR* dir{};
+    char path[0x400]{};
+    bool injectGui2048{};
+    int injectIndex{};
+    bool guiListingOpen{};
+    char guiListingChildren[512]{};
+    char guiListingInjected[64]{};
+};
+constexpr size_t kDirStateSlots = 32;
+static Mutex s_dirStateMutex{};
+DirListingState g_dirStates[kDirStateSlots]{};
+size_t g_dirStateNext = 0;
+
+DirListingState* findDirStateLocked(DIR* dir) {
+    if (dir == nullptr) return nullptr;
+    for (DirListingState& s : g_dirStates) {
+        if (s.dir == dir) return &s;
+    }
+    return nullptr;
+}
+
+bool dirListingHasChild(const char* children, const char* name) {
+    if (children == nullptr || name == nullptr || name[0] == '\0') return false;
     const size_t n = std::strlen(name);
-    for (const char* p = g_guiListingChildren; (p = std::strstr(p, name)) != nullptr;
-         p += n) {
-        const bool leftOk = (p == g_guiListingChildren) || (p[-1] == ' ');
+    for (const char* p = children; (p = std::strstr(p, name)) != nullptr; p += n) {
+        const bool leftOk = (p == children) || (p[-1] == ' ');
         const bool rightOk = (p[n] == '\0') || (p[n] == ' ');
         if (leftOk && rightOk) return true;
     }
     return false;
 }
 
-void noteGuiListingChild(const char* name) {
-    if (name == nullptr || name[0] == '\0') return;
+void noteDirListingChild(char* children, size_t capacity, const char* name) {
+    if (children == nullptr || name == nullptr || name[0] == '\0') return;
     if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) return;
-    if (guiListingHasChild(name)) return;
-    size_t used = std::strlen(g_guiListingChildren);
+    if (dirListingHasChild(children, name)) return;
+    size_t used = std::strlen(children);
     const size_t n = std::strlen(name);
-    if (used + n + 2 >= sizeof(g_guiListingChildren)) return;
-    if (used != 0) g_guiListingChildren[used++] = ' ';
-    std::memcpy(g_guiListingChildren + used, name, n + 1);
+    if (used + n + 2 >= capacity) return;
+    if (used != 0) children[used++] = ' ';
+    std::memcpy(children + used, name, n + 1);
 }
 
-// THE LISTING THE GUEST WAS SHOWN, ONCE, WHEN THE LISTING ENDS.
-//
-// This answers "which resolution can the guest choose from" without having to
-// read the guest's own banner: it names the real children of the gui_assets
-// root and the one the port added to them.
-void logGuiAssetsListing() {
-    if (!g_guiListingOpen) return;
-    g_guiListingOpen = false;
+void logGuiAssetsListingSnapshot(const char* rootPath, const char* children,
+                                 const char* injected) {
     char details[0x300];
     std::snprintf(details, sizeof(details),
                   "root=%s real=%s injected=%s",
-                  g_lastOpendirPath != nullptr ? g_lastOpendirPath : "-",
-                  g_guiListingChildren[0] != '\0' ? g_guiListingChildren : "-",
-                  g_guiListingInjected[0] != '\0' ? g_guiListingInjected : "-");
+                  (rootPath != nullptr && rootPath[0] != '\0') ? rootPath : "-",
+                  (children != nullptr && children[0] != '\0') ? children : "-",
+                  (injected != nullptr && injected[0] != '\0') ? injected : "-");
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "gui-assets-listing", 0, 0, details);
 }
@@ -928,8 +954,20 @@ constexpr const char* kSaveResetBackupDepot =
     "sdmc:/switch/rr3-native-rehost/save/reset-backup/depot";
 constexpr const char* kSaveResetPendingFlag =
     "sdmc:/switch/rr3-native-rehost/save/reset-pending.flag";
+constexpr const char* kSaveActiveSlotFile =
+    "sdmc:/switch/rr3-native-rehost/save/active_slot.txt";
+constexpr const char* kSaveSlotsRoot =
+    "sdmc:/switch/rr3-native-rehost/save/slots";
+constexpr const char* kSaveSlotSwitchPendingFile =
+    "sdmc:/switch/rr3-native-rehost/save/slot-switch-pending.txt";
+constexpr const char* kSaveSlot1TemplateSdDoc =
+    "sdmc:/switch/rr3-native-rehost/save/templates/slot1_full/doc";
+constexpr const char* kSaveSlot1TemplateRomfsDoc =
+    "romfs:/save_templates/slot1_full/doc";
+constexpr int kSaveSlotCount = kGuestSaveSlotCount;
 
 bool g_saveWritesLocked = false;
+int g_activeSaveSlot = 0;
 
 [[gnu::noinline]] bool isDepotSaveBackupFile(const char* name) {
     if (name == nullptr || name[0] == '\0') {
@@ -1042,6 +1080,263 @@ bool g_saveWritesLocked = false;
     ::closedir(dir);
 }
 
+[[gnu::noinline]] unsigned copySaveDirectoryFiles(const char* srcDir,
+                                                  const char* dstDir,
+                                                  bool depotBakOnly) {
+    DIR* dir = ::opendir(srcDir);
+    if (dir == nullptr) {
+        return 0;
+    }
+    ensureDirectory(dstDir);
+    unsigned copied = 0;
+    char srcPath[512];
+    char dstPath[512];
+    while (struct dirent* entry = ::readdir(dir)) {
+        const char* name = entry->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        if (depotBakOnly && !isDepotSaveBackupFile(name)) {
+            continue;
+        }
+        std::snprintf(srcPath, sizeof(srcPath), "%s/%s", srcDir, name);
+        struct stat st{};
+        if (::stat(srcPath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        std::snprintf(dstPath, sizeof(dstPath), "%s/%s", dstDir, name);
+        if (copyFileForSaveBackup(srcPath, dstPath)) {
+            sdStatCacheInvalidate(dstPath);
+            ++copied;
+        }
+    }
+    ::closedir(dir);
+    return copied;
+}
+
+[[gnu::noinline]] int readActiveSaveSlotFromDisk() {
+    std::FILE* f = std::fopen(kSaveActiveSlotFile, "rb");
+    if (f == nullptr) {
+        return 0;
+    }
+    char buf[32]{};
+    const bool got = std::fgets(buf, sizeof(buf), f) != nullptr;
+    std::fclose(f);
+    if (!got) {
+        return 0;
+    }
+    int slot = std::atoi(buf);
+    if (slot < 0 || slot >= kSaveSlotCount) {
+        slot = 0;
+    }
+    return slot;
+}
+
+[[gnu::noinline]] void writeActiveSaveSlotToDisk(int slot) {
+    if (slot < 0 || slot >= kSaveSlotCount) slot = 0;
+    ensureDirectory(kSaveRoot);
+    if (std::FILE* f = std::fopen(kSaveActiveSlotFile, "wb")) {
+        std::fprintf(f, "%d\n", slot);
+        std::fclose(f);
+        sdStatCacheInvalidate(kSaveActiveSlotFile);
+    }
+}
+
+[[gnu::noinline]] uint64_t savePayloadSizeBytes(const char* docDir) {
+    char p1[512];
+    char p2[512];
+    std::snprintf(p1, sizeof(p1), "%s/character.2.dat", docDir);
+    std::snprintf(p2, sizeof(p2), "%s/sv.2.dat", docDir);
+    struct stat st{};
+    if (::stat(p1, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 128) {
+        return static_cast<uint64_t>(st.st_size);
+    }
+    if (::stat(p2, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 128) {
+        return static_cast<uint64_t>(st.st_size);
+    }
+    return 0;
+}
+
+[[gnu::noinline]] bool dirHasRealSavePayload(const char* docDir) {
+    return savePayloadSizeBytes(docDir) > 128;
+}
+
+[[gnu::noinline]] void writeSlotMetaFile(int slot, int64_t rs, int64_t gold, int64_t ms) {
+    if (slot < 0 || slot >= kSaveSlotCount) return;
+    ensureDirectory(kSaveRoot);
+    ensureDirectory(kSaveSlotsRoot);
+    char slotRoot[320];
+    char metaPath[360];
+    std::snprintf(slotRoot, sizeof(slotRoot), "%s/slot%d", kSaveSlotsRoot, slot);
+    ensureDirectory(slotRoot);
+    std::snprintf(metaPath, sizeof(metaPath), "%s/slot_meta.txt", slotRoot);
+    if (std::FILE* f = std::fopen(metaPath, "wb")) {
+        std::fprintf(f, "rs=%lld\ngold=%lld\nms=%lld\n",
+                     static_cast<long long>(rs),
+                     static_cast<long long>(gold),
+                     static_cast<long long>(ms));
+        std::fclose(f);
+        sdStatCacheInvalidate(metaPath);
+    }
+}
+
+[[gnu::noinline]] bool readSlotMetaFile(int slot, int64_t* outRs, int64_t* outGold, int64_t* outMs) {
+    if (slot < 0 || slot >= kSaveSlotCount) return false;
+    char metaPath[360];
+    std::snprintf(metaPath, sizeof(metaPath), "%s/slot%d/slot_meta.txt", kSaveSlotsRoot, slot);
+    std::FILE* f = std::fopen(metaPath, "rb");
+    if (f == nullptr) return false;
+    bool gotAny = false;
+    int64_t rs = 0, gold = 0, ms = 0;
+    char line[128];
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        if (std::strncmp(line, "rs=", 3) == 0) {
+            rs = std::strtoll(line + 3, nullptr, 10);
+            gotAny = true;
+        } else if (std::strncmp(line, "gold=", 5) == 0) {
+            gold = std::strtoll(line + 5, nullptr, 10);
+            gotAny = true;
+        } else if (std::strncmp(line, "ms=", 3) == 0) {
+            ms = std::strtoll(line + 3, nullptr, 10);
+            gotAny = true;
+        }
+    }
+    std::fclose(f);
+    if (gotAny) {
+        if (outRs != nullptr) *outRs = rs;
+        if (outGold != nullptr) *outGold = gold;
+        if (outMs != nullptr) *outMs = ms;
+    }
+    return gotAny;
+}
+
+[[gnu::noinline]] void removeSlotMetaFile(int slot) {
+    if (slot < 0 || slot >= kSaveSlotCount) return;
+    char metaPath[360];
+    std::snprintf(metaPath, sizeof(metaPath), "%s/slot%d/slot_meta.txt", kSaveSlotsRoot, slot);
+    std::remove(metaPath);
+    sdStatCacheInvalidate(metaPath);
+}
+
+[[gnu::noinline]] const char* resolveFullSaveTemplateDocDir() {
+    if (dirHasRealSavePayload(kSaveSlot1TemplateSdDoc)) {
+        return kSaveSlot1TemplateSdDoc;
+    }
+    if (dirHasRealSavePayload(kSaveSlot1TemplateRomfsDoc)) {
+        return kSaveSlot1TemplateRomfsDoc;
+    }
+    return nullptr;
+}
+
+[[gnu::noinline]] void applyPendingSaveSlotSwitchOnBoot() {
+    int curSlot = readActiveSaveSlotFromDisk();
+    g_activeSaveSlot = curSlot;
+
+    std::FILE* pf = std::fopen(kSaveSlotSwitchPendingFile, "rb");
+    if (pf == nullptr) {
+        return;
+    }
+    char line[128]{};
+    const size_t rd = std::fread(line, 1, sizeof(line) - 1, pf);
+    std::fclose(pf);
+    line[rd] = '\0';
+
+    int targetSlot = curSlot;
+    int resetFlag = 0;
+    if (const char* sp = std::strstr(line, "slot=")) {
+        targetSlot = std::atoi(sp + 5);
+    }
+    if (const char* rp = std::strstr(line, "reset=")) {
+        resetFlag = std::atoi(rp + 6);
+    }
+    if (targetSlot < 0 || targetSlot >= kSaveSlotCount) {
+        targetSlot = 0;
+    }
+
+    ensureDirectory(kSaveRoot);
+    ensureDirectory(kSaveSlotsRoot);
+
+    char curSlotRoot[320], curSlotDoc[360], curSlotDepot[360];
+    std::snprintf(curSlotRoot, sizeof(curSlotRoot), "%s/slot%d", kSaveSlotsRoot, curSlot);
+    std::snprintf(curSlotDoc, sizeof(curSlotDoc), "%s/doc", curSlotRoot);
+    std::snprintf(curSlotDepot, sizeof(curSlotDepot), "%s/depot", curSlotRoot);
+
+    char dstSlotRoot[320], dstSlotDoc[360], dstSlotDepot[360];
+    std::snprintf(dstSlotRoot, sizeof(dstSlotRoot), "%s/slot%d", kSaveSlotsRoot, targetSlot);
+    std::snprintf(dstSlotDoc, sizeof(dstSlotDoc), "%s/doc", dstSlotRoot);
+    std::snprintf(dstSlotDepot, sizeof(dstSlotDepot), "%s/depot", dstSlotRoot);
+
+    unsigned savedCur = 0;
+    unsigned restored = 0;
+    unsigned removed = 0;
+    const char* srcKind = "fresh";
+
+    if (targetSlot != curSlot) {
+        // Save current slot's live files safely into slots/slot<cur>/
+        ensureDirectory(curSlotRoot);
+        ensureDirectory(curSlotDoc);
+        ensureDirectory(curSlotDepot);
+        sweepSaveDirectory(curSlotDoc, nullptr, false, false, nullptr, nullptr);
+        sweepSaveDirectory(curSlotDepot, nullptr, false, false, nullptr, nullptr);
+        savedCur += copySaveDirectoryFiles(kDocRoot, curSlotDoc, false);
+        savedCur += copySaveDirectoryFiles(kDepotCardRoot, curSlotDepot, true);
+    } else if (resetFlag != 0) {
+        // Back up before resetting the current slot
+        ensureDirectory(kSaveResetBackupRoot);
+        ensureDirectory(kSaveResetBackupDoc);
+        ensureDirectory(kSaveResetBackupDepot);
+        sweepSaveDirectory(kSaveResetBackupDoc, nullptr, false, false, nullptr, nullptr);
+        sweepSaveDirectory(kSaveResetBackupDepot, nullptr, false, false, nullptr, nullptr);
+        savedCur += copySaveDirectoryFiles(kDocRoot, kSaveResetBackupDoc, false);
+        savedCur += copySaveDirectoryFiles(kDepotCardRoot, kSaveResetBackupDepot, true);
+    }
+
+    // Clear active live save dirs
+    sweepSaveDirectory(kDocRoot, nullptr, false, false, nullptr, &removed);
+    sweepSaveDirectory(kDepotCardRoot, nullptr, true, false, nullptr, &removed);
+
+    ensureDirectory(dstSlotRoot);
+    ensureDirectory(dstSlotDoc);
+    ensureDirectory(dstSlotDepot);
+
+    if (resetFlag == 0 && dirHasRealSavePayload(dstSlotDoc)) {
+        restored += copySaveDirectoryFiles(dstSlotDoc, kDocRoot, false);
+        restored += copySaveDirectoryFiles(dstSlotDepot, kDepotCardRoot, true);
+        srcKind = "existing-slot";
+    } else if (targetSlot == 1) {
+        const char* tplDoc = resolveFullSaveTemplateDocDir();
+        sweepSaveDirectory(dstSlotDoc, nullptr, false, false, nullptr, nullptr);
+        sweepSaveDirectory(dstSlotDepot, nullptr, false, false, nullptr, nullptr);
+        if (tplDoc != nullptr) {
+            restored += copySaveDirectoryFiles(tplDoc, kDocRoot, false);
+            copySaveDirectoryFiles(tplDoc, dstSlotDoc, false);
+            writeSlotMetaFile(1, 99000000LL, 99000LL, 5000000LL);
+            srcKind = "full-template";
+        } else {
+            srcKind = "full-no-template";
+        }
+    } else {
+        if (resetFlag != 0) {
+            sweepSaveDirectory(dstSlotDoc, nullptr, false, false, nullptr, nullptr);
+            sweepSaveDirectory(dstSlotDepot, nullptr, false, false, nullptr, nullptr);
+            removeSlotMetaFile(targetSlot);
+        }
+        srcKind = "fresh-start";
+    }
+
+    writeActiveSaveSlotToDisk(targetSlot);
+    g_activeSaveSlot = targetSlot;
+    std::remove(kSaveSlotSwitchPendingFile);
+    sdStatCacheInvalidate(kSaveSlotSwitchPendingFile);
+
+    char diag[224];
+    std::snprintf(diag, sizeof(diag),
+                  "from=%d to=%d reset=%d src=%s saved_prev=%u removed=%u restored=%u",
+                  curSlot, targetSlot, resetFlag, srcKind, savedCur, removed, restored);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-slot-boot-complete", 0, 0, diag);
+}
+
 [[gnu::noinline]] void applyPendingSaveResetOnBoot() {
     if (!pathExists(kSaveResetPendingFlag)) {
         return;
@@ -1068,6 +1363,7 @@ bool ensureWritableRoots() {
           ensureDirectory(kSaveRoot) && ensureDirectory(kCacheRoot))) {
         return false;
     }
+    applyPendingSaveSlotSwitchOnBoot();
     applyPendingSaveResetOnBoot();
     // Empty stand-ins so first-boot fopen does not ENOENT. The guest treats
     // missing telemetry/profile as "create later" but the write path also
@@ -1529,9 +1825,14 @@ bool rewriteGuiResolutionPath(const char* relative, char* out, size_t outSize) {
     if (!gHdVehiclesAnyMounted && !gHdVehiclesLoose) {
         return false;
     }
-    if (relative == nullptr || !startsWith(relative, "files/.depot/vehicles/")) {
+    const bool isLowerVeh =
+        relative != nullptr && startsWith(relative, "files/.depot/vehicles/");
+    const bool isUpperVeh =
+        relative != nullptr && startsWith(relative, "files/.depot/Vehicles/");
+    if (!isLowerVeh && !isUpperVeh) {
         return false;
     }
+    const char* afterVeh = relative + 22;  // after "files/.depot/vehicles/"
     const size_t relLen = std::strlen(relative);
     constexpr size_t kSuffixLen = 10;  // ".dxt.dds.z"
     if (relLen <= kSuffixLen ||
@@ -1539,18 +1840,23 @@ bool rewriteGuiResolutionPath(const char* relative, char* out, size_t outSize) {
         return false;
     }
     auto tryRoot = [&](const char* prefix) -> bool {
-        const int written = std::snprintf(output, outputSize, "%s/%s", prefix, relative);
+        const int written = std::snprintf(output, outputSize, "%s/files/.depot/vehicles/%s", prefix, afterVeh);
         if (written > 0 && static_cast<size_t>(written) < outputSize &&
             pathExists(output)) {
             return true;
         }
+        const int writtenU = std::snprintf(output, outputSize, "%s/files/.depot/Vehicles/%s", prefix, afterVeh);
+        if (writtenU > 0 && static_cast<size_t>(writtenU) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
         // Some vehicles store "/Livery/" instead of "/livery/".
-        const char* liv = std::strstr(relative, "/livery/");
+        const char* liv = std::strstr(afterVeh, "/livery/");
         if (liv != nullptr) {
-            const size_t headLen = static_cast<size_t>(liv - relative);
+            const size_t headLen = static_cast<size_t>(liv - afterVeh);
             const int alt = std::snprintf(
-                output, outputSize, "%s/%.*s/Livery/%s", prefix,
-                static_cast<int>(headLen), relative, liv + 8);
+                output, outputSize, "%s/files/.depot/vehicles/%.*s/Livery/%s", prefix,
+                static_cast<int>(headLen), afterVeh, liv + 8);
             if (alt > 0 && static_cast<size_t>(alt) < outputSize &&
                 pathExists(output)) {
                 return true;
@@ -1572,22 +1878,154 @@ bool rewriteGuiResolutionPath(const char* relative, char* out, size_t outSize) {
     return false;
 }
 
+[[gnu::noinline]] bool tryWriteHdTrackTexturePath(char* output,
+                                                  size_t outputSize,
+                                                  const char* relative) {
+    if (!gHdTracksAnyMounted && !gHdTracksLoose) {
+        return false;
+    }
+    const bool isUpper =
+        relative != nullptr && startsWith(relative, "files/.depot/Tracks/");
+    const bool isLower =
+        relative != nullptr && startsWith(relative, "files/.depot/tracks/");
+    if (!isUpper && !isLower) {
+        return false;
+    }
+    const size_t relLen = std::strlen(relative);
+    constexpr size_t kSuffixLen = 10;  // ".dxt.dds.z"
+    if (relLen <= kSuffixLen ||
+        std::strcmp(relative + relLen - kSuffixLen, ".dxt.dds.z") != 0) {
+        return false;
+    }
+    auto tryRoot = [&](const char* prefix) -> bool {
+        const int written =
+            std::snprintf(output, outputSize, "%s/%s", prefix, relative);
+        if (written > 0 && static_cast<size_t>(written) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
+        // Normalize "files/.depot/tracks/..." <-> "files/.depot/Tracks/..."
+        const int alt = std::snprintf(
+            output, outputSize, "%s/files/.depot/%s/%s", prefix,
+            isUpper ? "tracks" : "Tracks", relative + 20);
+        if (alt > 0 && static_cast<size_t>(alt) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
+        return false;
+    };
+    if (gHdTracksAnyMounted) {
+        for (size_t i = 0; i < kHdTrackVolumeCount; ++i) {
+            if (gHdTracksMounted[i] && tryRoot(kHdTrackVolumes[i].prefix)) {
+                return true;
+            }
+        }
+    }
+    if (gHdTracksLoose && tryRoot(kHdTracksLooseRoot)) {
+        return true;
+    }
+    output[0] = '\0';
+    return false;
+}
+
+[[gnu::noinline]] bool tryWriteHdModelPath(char* output,
+                                           size_t outputSize,
+                                           const char* relative) {
+    if (!gHdModelsAnyMounted && !gHdModelsLoose) {
+        return false;
+    }
+    const bool isLower =
+        relative != nullptr && startsWith(relative, "files/.depot/vehicles/");
+    const bool isUpper =
+        relative != nullptr && startsWith(relative, "files/.depot/Vehicles/");
+    if (!isLower && !isUpper) {
+        return false;
+    }
+    const size_t relLen = std::strlen(relative);
+    constexpr size_t kSuffixLen = 4;  // ".m3g"
+    if (relLen <= kSuffixLen ||
+        std::strcmp(relative + relLen - kSuffixLen, ".m3g") != 0) {
+        return false;
+    }
+    auto tryRoot = [&](const char* prefix) -> bool {
+        const int written =
+            std::snprintf(output, outputSize, "%s/%s", prefix, relative);
+        if (written > 0 && static_cast<size_t>(written) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
+        // Normalize "files/.depot/vehicles/..." <-> "files/.depot/Vehicles/..."
+        const int alt = std::snprintf(
+            output, outputSize, "%s/files/.depot/%s/%s", prefix,
+            isUpper ? "vehicles" : "Vehicles", relative + 22);
+        if (alt > 0 && static_cast<size_t>(alt) < outputSize &&
+            pathExists(output)) {
+            return true;
+        }
+        return false;
+    };
+    if (gHdModelsAnyMounted) {
+        for (size_t i = 0; i < kHdModelVolumeCount; ++i) {
+            if (gHdModelsMounted[i] && tryRoot(kHdModelVolumes[i].prefix)) {
+                return true;
+            }
+        }
+    }
+    if (gHdModelsLoose && tryRoot(kHdModelsLooseRoot)) {
+        return true;
+    }
+    output[0] = '\0';
+    return false;
+}
+
+[[gnu::noinline]] bool tryWriteModOverlayPath(char* output,
+                                               size_t outputSize,
+                                               const char* relative) {
+    return modManagerTryResolveOverlay(relative, output, outputSize);
+}
+
 [[gnu::noinline]] bool writeContentPath(char* output, size_t outputSize, const char* relative) {
     if (containsTraversal(relative)) {
         errno = kGuestErrnoEACCES;
         return false;
     }
+    if (tryWriteModOverlayPath(output, outputSize, relative)) {
+        return true;
+    }
     if (tryWriteHdVehicleTexturePath(output, outputSize, relative)) {
+        return true;
+    }
+    if (tryWriteHdTrackTexturePath(output, outputSize, relative)) {
+        return true;
+    }
+    if (tryWriteHdModelPath(output, outputSize, relative)) {
         return true;
     }
     char rewritten[0x500]{};
     if (rewriteGuiResolutionPath(relative, rewritten, sizeof(rewritten))) {
         relative = rewritten;
     }
-    const int written = gStatus.looseFallback
-        ? std::snprintf(output, outputSize, "%s/%s", kLooseDataRoot, relative)
-        : std::snprintf(output, outputSize, "%s:/%s",
-                        contentDevice(relative), relative);
+    // Stock RR3 probes Tracks/common/detail/detailmap_road_surface_norm_b.*
+    // even though the Android depot only ships detailmap_road_surface_norm_a.rgb.pvr.z,
+    // which otherwise triggers mtTextureGL::createErrorTexture() at boot. Alias _b -> _a.
+    if (const char* normB = std::strstr(relative, "detailmap_road_surface_norm_b.")) {
+        const size_t prefixLen = static_cast<size_t>(normB - relative);
+        const char* suffix = normB + sizeof("detailmap_road_surface_norm_b.") - 1;
+        char normAlias[0x500]{};
+        const int n = std::snprintf(normAlias, sizeof(normAlias), "%.*sdetailmap_road_surface_norm_a.%s",
+                                    static_cast<int>(prefixLen), relative, suffix);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(normAlias)) {
+            std::memcpy(rewritten, normAlias, static_cast<size_t>(n) + 1);
+            relative = rewritten;
+        }
+    }
+    const int written = gUnifiedRomfsData
+        ? std::snprintf(output, outputSize, "%s/%s",
+                        aocResolveEmbeddedDataRoot(relative), relative)
+        : (gStatus.looseFallback
+               ? std::snprintf(output, outputSize, "%s/%s", kLooseDataRoot, relative)
+               : std::snprintf(output, outputSize, "%s:/%s",
+                               contentDevice(relative), relative));
     if (written < 0 || static_cast<size_t>(written) >= outputSize) {
         errno = kGuestErrnoENAMETOOLONG;
         return false;
@@ -2003,18 +2441,17 @@ bool alternateAssetSpelling(const char* text, char* out, size_t outSize) {
 bool digestFileShallow(const char* path, char out[33], size_t outSize,
                        unsigned long long* sizeOut) {
     static unsigned char buffer[4 * 1024];
-    static volatile bool busy = false;
+    static std::atomic<bool> busy{false};
     if (path == nullptr || out == nullptr || outSize < 33) {
         return false;
     }
-    if (busy) {
+    if (busy.exchange(true, std::memory_order_acquire)) {
         out[0] = '\0';
         return false;
     }
-    busy = true;
     std::FILE* file = std::fopen(path, "rb");
     if (file == nullptr) {
-        busy = false;
+        busy.store(false, std::memory_order_release);
         return false;
     }
     Md5 digest;
@@ -2032,7 +2469,7 @@ bool digestFileShallow(const char* path, char out[33], size_t outSize,
     }
     const bool failed = std::ferror(file) != 0;
     std::fclose(file);
-    busy = false;
+    busy.store(false, std::memory_order_release);
     if (failed) {
         return false;
     }
@@ -2068,11 +2505,16 @@ bool appLocalPath(const char* resolved, char* output, size_t outputSize) {
         const int written = std::snprintf(output, outputSize, "%s", resolved);
         return written > 0 && static_cast<size_t>(written) < outputSize;
     }
-    const char* relative = std::strstr(resolved, ":/files/");
-    if (relative == nullptr) {
+    const char* relative = nullptr;
+    if (const char* embFiles = std::strstr(resolved, "/rr3data/files/")) {
+        relative = embFiles + 15;  // past "/rr3data/files/" (works for romfs:/ and aocNN:/)
+    }
+    else if (const char* volFiles = std::strstr(resolved, ":/files/")) {
+        relative = volFiles + 8;   // past ":/files/"
+    }
+    else {
         return false;
     }
-    relative += 8;   // past ":/files/"
     const int written = std::snprintf(output, outputSize, "%s/%s",
                                       kAppRoot, relative);
     return written > 0 && static_cast<size_t>(written) < outputSize;
@@ -2105,7 +2547,11 @@ bool ensureParentDirectories(const char* path) {
             continue;
         }
         *cursor = '\0';
-        ensureDirectory(work);
+        if (!pathExists(work)) {
+            if (::mkdir(work, 0777) == 0) {
+                sdStatCacheInvalidate(work);
+            }
+        }
         *cursor = '/';
     }
     return true;
@@ -2209,7 +2655,7 @@ bool ensureParentDirectories(const char* path) {
             std::strncmp(leaf, "sv.", 3) == 0 ||
             std::strcmp(leaf, "ctd") == 0 ||
             std::strcmp(leaf, "profile.dat") == 0 ||
-            std::strncmp(leaf, "player_profile", 15) == 0 ||
+            std::strncmp(leaf, "player_profile", 14) == 0 ||
             std::strncmp(leaf, "pcsf", 4) == 0 ||
             std::strncmp(leaf, "ccsn", 4) == 0 ||
             std::strncmp(leaf, "rgn", 3) == 0 ||
@@ -2468,7 +2914,7 @@ bool ensureParentDirectories(const char* path) {
 // Which guest entry point is currently resolving a path. The api-touch trace
 // needs this: a resolved-path log alone cannot say whether the guest opened and
 // read a file or merely probed it for existence.
-const char* gResolveApi = "?";
+thread_local const char* gResolveApi = "?";
 
 // Per-class line caps for the watched-path trace. Three SEPARATE counters, not
 // one global budget, so the noisy Cloudcell webview directory (which the
@@ -2746,6 +3192,9 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution);
 // reader.
 [[gnu::noinline]] bool maybeSubstituteDeviceProfile(const char* guestPath, Resolution& resolution);
 [[gnu::noinline]] bool maybeSubstituteShaderFeatures(const char* guestPath, Resolution& resolution);
+[[gnu::noinline]] bool maybeSubstituteJoystickConfig(const char* guestPath, Resolution& resolution);
+[[gnu::noinline]] bool maybeSubstituteParticles(const char* guestPath, Resolution& resolution);
+[[gnu::noinline]] bool maybeOptimizeAcTrackPvs(const char* guestPath, Resolution& resolution);
 
 [[gnu::noinline]] void rewriteAstCardPath(Resolution& resolution) {
     char card[0x600]{};
@@ -2891,6 +3340,9 @@ bool resolvePathImpl(const char* path, bool writing, Resolution& resolution);
         // the guest reads and the digest the list publishes disagree.
         maybeSubstituteDeviceProfile(path, resolution);
         maybeSubstituteShaderFeatures(path, resolution);
+        maybeSubstituteJoystickConfig(path, resolution);
+        maybeSubstituteParticles(path, resolution);
+        maybeOptimizeAcTrackPvs(path, resolution);
     }
     if (resolved && isAstLeaf(path)) {
         // THE ".ast" RULE: CARD-ONLY, AND IT IS ENFORCED HERE, IN THE ONE
@@ -3294,7 +3746,12 @@ void collectManifestAssets(const char* device, const char* volumeRelative,
                            ManifestAsset* assets, unsigned& count,
                            unsigned& overflow) {
     char directory[352];
-    std::snprintf(directory, sizeof(directory), "%s:/%s", device, volumeRelative);
+    if (gUnifiedRomfsData) {
+        std::snprintf(directory, sizeof(directory), "%s/%s",
+                      aocResolveEmbeddedDataRoot(volumeRelative), volumeRelative);
+    } else {
+        std::snprintf(directory, sizeof(directory), "%s:/%s", device, volumeRelative);
+    }
     DIR* handle = ::opendir(directory);
     if (handle == nullptr) {
         return;
@@ -3311,7 +3768,12 @@ void collectManifestAssets(const char* device, const char* volumeRelative,
         std::snprintf(childRelative, sizeof(childRelative), "%s/%s",
                       volumeRelative, entry->d_name);
         char childDevice[384];
-        std::snprintf(childDevice, sizeof(childDevice), "%s:/%s", device, childRelative);
+        if (gUnifiedRomfsData) {
+            std::snprintf(childDevice, sizeof(childDevice), "%s/%s",
+                          aocResolveEmbeddedDataRoot(childRelative), childRelative);
+        } else {
+            std::snprintf(childDevice, sizeof(childDevice), "%s:/%s", device, childRelative);
+        }
         struct stat info{};
         if (::stat(childDevice, &info) != 0) {
             continue;
@@ -3384,25 +3846,28 @@ void manifestCandidates(const char* logical, char out[4][384], unsigned& countOu
     std::memcpy(resolutionName, resolution, resolutionLength);
     resolutionName[resolutionLength] = '\0';
     const char* relative = slash + 1;
+    const char* gui0Root = gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3gui0:";
+    const char* gui1Root = gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3gui1:";
+    const char* coreRoot = gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3core:";
     if (std::strcmp(resolutionName, "2048x1536") == 0) {
         std::snprintf(out[0], sizeof(out[0]),
-                      "rr3gui0:/files/.depot/gui_assets/2048x1536/%s", relative);
+                      "%s/files/.depot/gui_assets/2048x1536/%s", gui0Root, relative);
         std::snprintf(out[1], sizeof(out[1]),
-                      "rr3core:/files/apk/res/gui_assets/2048x1536/%s", relative);
+                      "%s/files/apk/res/gui_assets/2048x1536/%s", coreRoot, relative);
         std::snprintf(out[2], sizeof(out[2]),
-                      "rr3gui1:/files/.depot/gui_assets/960x640/%s", relative);
+                      "%s/files/.depot/gui_assets/960x640/%s", gui1Root, relative);
         countOut = 3;
     } else if (std::strcmp(resolutionName, "960x640") == 0) {
         std::snprintf(out[0], sizeof(out[0]),
-                      "rr3gui1:/files/.depot/gui_assets/960x640/%s", relative);
+                      "%s/files/.depot/gui_assets/960x640/%s", gui1Root, relative);
         std::snprintf(out[1], sizeof(out[1]),
-                      "rr3core:/files/apk/res/gui_assets/960x640/%s", relative);
+                      "%s/files/apk/res/gui_assets/960x640/%s", coreRoot, relative);
         countOut = 2;
     } else if (std::strcmp(resolutionName, "480x320") == 0) {
         std::snprintf(out[0], sizeof(out[0]),
-                      "rr3gui1:/files/.depot/gui_assets/480x320/%s", relative);
+                      "%s/files/.depot/gui_assets/480x320/%s", gui1Root, relative);
         std::snprintf(out[1], sizeof(out[1]),
-                      "rr3core:/files/apk/res/gui_assets/480x320/%s", relative);
+                      "%s/files/apk/res/gui_assets/480x320/%s", coreRoot, relative);
         countOut = 2;
     }
 }
@@ -3574,7 +4039,16 @@ void mixBootCacheFile(uint64_t& h, const char* path) {
     if (path != nullptr && ::stat(path, &st) == 0) {
         mixBootCacheU64(h, 1ULL);
         mixBootCacheU64(h, static_cast<uint64_t>(st.st_size));
-        mixBootCacheU64(h, static_cast<uint64_t>(st.st_mtime));
+        if (isImmutableRomfsPath(path)) {
+            // libnx romfs_stat() populates st_mtime with time(NULL) captured at
+            // romfsInit() on every launch! Hash deterministic st_ino + build stamp
+            // instead so warm-boot caches persist across reboots and still
+            // auto-invalidate whenever a newer Base NSP/NRO is installed.
+            mixBootCacheU64(h, static_cast<uint64_t>(st.st_ino));
+            mixBootCacheU64(h, hashAssetPath(__DATE__ " " __TIME__));
+        } else {
+            mixBootCacheU64(h, static_cast<uint64_t>(st.st_mtime));
+        }
     } else {
         mixBootCacheU64(h, 0ULL);
     }
@@ -3584,13 +4058,25 @@ uint64_t computeRomfsBootKey() {
     if (gStatus.looseFallback || !gStatus.ready) {
         return 0;
     }
-    uint64_t h = hashAssetPath("rr3-romfs-bootcache-v1");
-    for (size_t i = 0; i < kExternalDataVolumeCount; ++i) {
-        char volPath[0x400]{};
-        std::snprintf(volPath, sizeof(volPath), "%s/%s", kDataBase, kVolumes[i].file);
-        mixBootCacheFile(h, volPath);
+    uint64_t h = hashAssetPath(
+        gUnifiedRomfsData ? "rr3-unified-nsp-bootcache-v2" : "rr3-romfs-bootcache-v1");
+    if (gUnifiedRomfsData) {
+        mixBootCacheFile(h, "romfs:/libRealRacing3.so");
+        mixBootCacheFile(h, "romfs:/rr3data/files/.depot/langs.utf8");
+        mixBootCacheFile(h, "romfs:/rr3data/files/.depot/asset_list_base.txtCache.txt");
+        mixBootCacheFile(h, "romfs:/rr3data/files/apk/res/asset_list_gui_assets_core.txt");
+        mixBootCacheU64(h, 0xA0C00001ULL + static_cast<uint64_t>(aocMountedCount()));
+        mixBootCacheU64(h, aocMountsFingerprint());
+    } else {
+        for (size_t i = 0; i < kExternalDataVolumeCount; ++i) {
+            char volPath[0x400]{};
+            std::snprintf(volPath, sizeof(volPath), "%s/%s", kDataBase, kVolumes[i].file);
+            mixBootCacheFile(h, volPath);
+        }
     }
-    mixBootCacheFile(h, "sdmc:/switch/rr3-native-rehost/rr3-settings.txt");
+    // Note: Do NOT mix rr3-settings.txt mtime here — manifest-build and
+    // assetlist-rewrite-all depend only on RomFS/AOC volumes, so changing car,
+    // track, weather, or camera settings must never invalidate the warm boot cache.
     return h == 0 ? 1ULL : h;
 }
 
@@ -3624,16 +4110,25 @@ uint64_t computeBootCacheKey() {
     if (gStatus.looseFallback || !gStatus.ready) {
         return 0;
     }
-    uint64_t h = hashAssetPath("rr3-bootcache-v1");
-    for (size_t i = 0; i < kExternalDataVolumeCount; ++i) {
-        char volPath[0x400]{};
-        std::snprintf(volPath, sizeof(volPath), "%s/%s", kDataBase, kVolumes[i].file);
-        mixBootCacheFile(h, volPath);
+    uint64_t h = hashAssetPath(
+        gUnifiedRomfsData ? "rr3-unified-nsp-bootcache-v2" : "rr3-bootcache-v1");
+    if (gUnifiedRomfsData) {
+        mixBootCacheFile(h, "romfs:/libRealRacing3.so");
+        mixBootCacheFile(h, "romfs:/rr3data/files/.depot/langs.utf8");
+        mixBootCacheFile(h, "romfs:/rr3data/files/.depot/asset_list_base.txtCache.txt");
+        mixBootCacheFile(h, "romfs:/rr3data/files/apk/res/asset_list_gui_assets_core.txt");
+        mixBootCacheU64(h, 0xA0C00001ULL + static_cast<uint64_t>(aocMountedCount()));
+        mixBootCacheU64(h, aocMountsFingerprint());
+    } else {
+        for (size_t i = 0; i < kExternalDataVolumeCount; ++i) {
+            char volPath[0x400]{};
+            std::snprintf(volPath, sizeof(volPath), "%s/%s", kDataBase, kVolumes[i].file);
+            mixBootCacheFile(h, volPath);
+        }
     }
     // Hash deduplicated unique lines of asset_paths.txt rather than raw size/mtime
     // so repeated downloads of already-recorded paths never invalidate warm caches.
     mixBootCacheUniqueLines(h, kAssetPathFile);
-    mixBootCacheFile(h, "sdmc:/switch/rr3-native-rehost/rr3-settings.txt");
     return h == 0 ? 1ULL : h;
 }
 
@@ -3701,13 +4196,19 @@ bool buildCompletedGuiAssetsManifest() {
         }
     }
     // 1. THE SHIPPED MANIFEST, byte for byte.
-    static const char* const kShipped[] = {
+    static const char* const kShippedSplit[] = {
         "rr3core:/files/apk/res/asset_list_gui_assets_core.txt",
         "rr3core:/files/.depot/asset_list_gui_assets_core.txt",
     };
+    static const char* const kShippedUnified[] = {
+        "romfs:/rr3data/files/apk/res/asset_list_gui_assets_core.txt",
+        "romfs:/rr3data/files/.depot/asset_list_gui_assets_core.txt",
+    };
+    const char* const* kShipped = gUnifiedRomfsData ? kShippedUnified : kShippedSplit;
     char* shipped = nullptr;
     size_t shippedLength = 0;
-    for (const char* candidate : kShipped) {
+    for (size_t candIdx = 0; candIdx < 2; ++candIdx) {
+        const char* candidate = kShipped[candIdx];
         std::FILE* file = std::fopen(candidate, "rb");
         if (file == nullptr) {
             continue;
@@ -4449,13 +4950,23 @@ bool rewriteVehicleBodyAlias(const char* guestPath, char* out, size_t outSize) {
 // Some vehicle volumes store the livery directory as "Livery". Keep the
 // requested filename and texture format when trying that directory.
 std::string vehicleLiveryCasePath(const char* path) {
-    constexpr char prefix[] = ":/files/.depot/vehicles/";
-    constexpr char segment[] = "/livery/";
-    if (!startsWith(path, "rr3veh") || path[6] < '0' || path[6] > '2' ||
-        !startsWith(path + 7, prefix)) {
+    if (path == nullptr) {
         return {};
     }
-    const char* model = path + 7 + sizeof(prefix) - 1;
+    constexpr char prefix[] = ":/files/.depot/vehicles/";
+    constexpr char embeddedSeg[] = ":/rr3data/files/.depot/vehicles/";
+    constexpr char segment[] = "/livery/";
+    const char* model = nullptr;
+    if (const char* emb = std::strstr(path, embeddedSeg)) {
+        model = emb + (sizeof(embeddedSeg) - 1);
+    }
+    else if (startsWith(path, "rr3veh") && path[6] >= '0' && path[6] <= '2' &&
+             startsWith(path + 7, prefix)) {
+        model = path + 7 + (sizeof(prefix) - 1);
+    }
+    else {
+        return {};
+    }
     const char* livery = std::strchr(model, '/');
     if (livery == nullptr || livery == model || !startsWith(livery, segment) ||
         livery[sizeof(segment) - 1] == '\0') {
@@ -5000,7 +5511,12 @@ bool rejectReadOnlyWrite(const Resolution& resolution, bool writing) {
 
 // Below this a file is not worth a bulk read: the service overhead of one
 // request dominates and the ordinary fopen path is already cheap.
+// For immutable RomFS/AOC assets and cached rewritten asset lists, use 192 KB
+// so repeated large fopen() passes (e.g. asset_list_base_gui_assets.txt 298 KB,
+// asset_list_gui_assets_core.txt 371 KB, large .m3g/.dds) stay resident in the
+// 64-slot ring without getting evicted by hundreds of small 16-64 KB lists.
 constexpr unsigned long long kBulkReadMinBytes = 256ull * 1024ull;
+constexpr unsigned long long kBulkReadImmutableMinBytes = 192ull * 1024ull;
 // Above this the buffer is not worth holding.
 constexpr unsigned long long kBulkReadMaxFileBytes = 8ull * 1024ull * 1024ull;
 // The total the bulk path is allowed to hold at once.
@@ -5021,23 +5537,265 @@ constexpr unsigned long long kBulkReadMaxFileBytes = 8ull * 1024ull * 1024ull;
 // fails silently is a cap that cannot be diagnosed.
 constexpr unsigned long long kBulkReadMaxTotalBytes = 128ull * 1024ull * 1024ull;
 // The starting piece size, and the largest one tried.
-constexpr size_t kBulkReadStartChunk = 64 * 1024;
+constexpr size_t kBulkReadStartChunk = 256 * 1024;
 constexpr size_t kBulkReadMaxChunk = 1024 * 1024;
 
-// The bulk-read cache.
-//
-// The entries are NEVER freed. A guest FILE* handed out earlier points into
-// the buffer, and the port has no way to know when the guest closed it, so
-// freeing on eviction would be a use-after-free waiting to happen. The
-// table is small, the per-file size is capped, and the total is capped;
-// past either cap the bulk path is simply not used and the ordinary fopen
-// path answers.
+// Refcounted immutable buffer backing bulk-read memory streams.
+// Live FILE* streams hold a reference via funopen's close callback so evicted
+// cache entries are safely freed only once every open stream has closed.
+struct BulkBuffer {
+    std::atomic<uint32_t> refs{1};
+    size_t size{0};
+    char* data{nullptr};
+};
+
+BulkBuffer* bulkBufferCreate(char* ownedData, size_t size) {
+    if (ownedData == nullptr || size == 0) {
+        std::free(ownedData);
+        return nullptr;
+    }
+    auto* buf = static_cast<BulkBuffer*>(std::malloc(sizeof(BulkBuffer)));
+    if (buf == nullptr) {
+        std::free(ownedData);
+        return nullptr;
+    }
+    buf->refs.store(1, std::memory_order_relaxed);
+    buf->size = size;
+    buf->data = ownedData;
+    return buf;
+}
+
+void bulkBufferRetain(BulkBuffer* buf) {
+    if (buf != nullptr) {
+        buf->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void bulkBufferRelease(BulkBuffer* buf) {
+    if (buf == nullptr) {
+        return;
+    }
+    if (buf->refs.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+        std::free(buf->data);
+        std::free(buf);
+    }
+}
+
+struct BulkStreamCookie {
+    BulkBuffer* buf;
+    size_t pos;
+};
+
+int bulkStreamRead(void* opaque, char* dst, size_t n) {
+    auto* c = static_cast<BulkStreamCookie*>(opaque);
+    if (c == nullptr || c->buf == nullptr || n == 0) {
+        return 0;
+    }
+    if (c->pos >= c->buf->size) {
+        return 0;
+    }
+    const size_t avail = c->buf->size - c->pos;
+    size_t take = n < avail ? n : avail;
+    if (take > 0x7fffffffu) {
+        take = 0x7fffffffu;
+    }
+    std::memcpy(dst, c->buf->data + c->pos, take);
+    c->pos += take;
+    return static_cast<int>(take);
+}
+
+fpos_t bulkStreamSeek(void* opaque, fpos_t off, int whence) {
+    auto* c = static_cast<BulkStreamCookie*>(opaque);
+    if (c == nullptr || c->buf == nullptr) {
+        return -1;
+    }
+    int64_t next = 0;
+    if (whence == SEEK_SET) {
+        next = static_cast<int64_t>(off);
+    } else if (whence == SEEK_CUR) {
+        next = static_cast<int64_t>(c->pos) + static_cast<int64_t>(off);
+    } else if (whence == SEEK_END) {
+        next = static_cast<int64_t>(c->buf->size) + static_cast<int64_t>(off);
+    } else {
+        return -1;
+    }
+    if (next < 0) {
+        return -1;
+    }
+    c->pos = static_cast<size_t>(next);
+    return static_cast<fpos_t>(c->pos);
+}
+
+int bulkStreamClose(void* opaque) {
+    auto* c = static_cast<BulkStreamCookie*>(opaque);
+    if (c != nullptr) {
+        bulkBufferRelease(c->buf);
+        std::free(c);
+    }
+    return 0;
+}
+
+// Takes ownership of one reference on `buf`.
+std::FILE* openBulkStream(BulkBuffer* buf) {
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    auto* cookie = static_cast<BulkStreamCookie*>(std::malloc(sizeof(BulkStreamCookie)));
+    if (cookie == nullptr) {
+        bulkBufferRelease(buf);
+        return nullptr;
+    }
+    cookie->buf = buf;
+    cookie->pos = 0;
+    std::FILE* stream = ::funopen(cookie, bulkStreamRead, nullptr,
+                                  bulkStreamSeek, bulkStreamClose);
+    if (stream == nullptr) {
+        bulkBufferRelease(buf);
+        std::free(cookie);
+        return nullptr;
+    }
+    return stream;
+}
+
+// ---- edits.bin read-time non-destructive VFS hot-patch overlay -------------
+constexpr const char* kEditsBinPath = "sdmc:/switch/rr3-native-rehost/edits.bin";
+EditsBinOverlay gEditsBin{};
+std::atomic<bool> gEditsBinActive{false};
+std::atomic<uint64_t> gEditsBinHits{0};
+
+void logEditsBinHit(const char* via, const char* rawPath, const char* mode,
+                    size_t patchedBytes) {
+    const uint64_t hit = gEditsBinHits.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (hit <= 16u || (hit % 64u) == 0u) {
+        char norm[256]{};
+        normalizeEditsPath(rawPath, norm, sizeof(norm));
+        char details[384]{};
+        std::snprintf(details, sizeof(details),
+                      "via=%s mode=%s bytes=%zu hits=%llu path=%.200s",
+                      via ? via : "?", mode ? mode : "patch", patchedBytes,
+                      static_cast<unsigned long long>(hit), norm);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "edits-bin-hit", hit, patchedBytes, details);
+    }
+}
+
+void loadEditsBinOverlay() {
+    gEditsBinActive.store(false, std::memory_order_release);
+    gEditsBinHits.store(0, std::memory_order_relaxed);
+    const char* err = "not-found";
+    if (gEditsBin.loadFromFile(kEditsBinPath, &err)) {
+        gEditsBinActive.store(true, std::memory_order_release);
+        char details[192]{};
+        std::snprintf(details, sizeof(details),
+                      "status=ok entries=%u bytes=%zu crc32=0x%08x path=%s",
+                      gEditsBin.entryCount(), gEditsBin.blobSize(),
+                      gEditsBin.payloadCrc32(), kEditsBinPath);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "edits-bin-load", gEditsBin.entryCount(),
+                            gEditsBin.blobSize(), details);
+    } else if (std::strcmp(err, "not-found") != 0) {
+        char details[192]{};
+        std::snprintf(details, sizeof(details),
+                      "status=rejected reason=%s path=%s", err, kEditsBinPath);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "edits-bin-load", 0, 0, details);
+    }
+}
+
+void unloadEditsBinOverlay() {
+    gEditsBinActive.store(false, std::memory_order_release);
+    gEditsBin.unload();
+}
+
+// Serves a full-file replacement (`kEditFlagReplaceFile`) directly from edits.bin
+// as a memory-backed BulkBuffer FILE* without touching disk.
+bool editsBinOpenReplacementStream(const char* rawPath, std::FILE** out) {
+    if (!gEditsBinActive.load(std::memory_order_acquire) || rawPath == nullptr || out == nullptr) {
+        return false;
+    }
+    const uint8_t* data = nullptr;
+    size_t sz = 0;
+    if (!gEditsBin.findReplacement(rawPath, &data, &sz)) {
+        return false;
+    }
+    const size_t allocSz = sz > 0 ? sz : 1u;
+    char* copy = static_cast<char*>(std::malloc(allocSz));
+    if (copy == nullptr) return false;
+    if (sz > 0) std::memcpy(copy, data, sz);
+    BulkBuffer* buf = static_cast<BulkBuffer*>(std::malloc(sizeof(BulkBuffer)));
+    if (buf == nullptr) {
+        std::free(copy);
+        return false;
+    }
+    buf->refs.store(1, std::memory_order_relaxed);
+    buf->size = sz;
+    buf->data = copy;
+    std::FILE* stream = openBulkStream(buf);
+    if (stream == nullptr) return false;
+    logEditsBinHit("fopen", rawPath, "replace", sz);
+    *out = stream;
+    return true;
+}
+
+// Reads `candidate` into RAM, applies in-place edits.bin hunks, and wraps it in
+// a memory-backed FILE* (bypassing the unpatched bulk read cache).
+bool editsBinOpenPatchedStream(const char* guestPath, const char* candidate, std::FILE** out) {
+    if (!gEditsBinActive.load(std::memory_order_acquire) || out == nullptr) {
+        return false;
+    }
+    const char* matchPath = nullptr;
+    if (guestPath != nullptr && gEditsBin.hasOverlayForPath(guestPath)) {
+        matchPath = guestPath;
+    } else if (candidate != nullptr && gEditsBin.hasOverlayForPath(candidate)) {
+        matchPath = candidate;
+    } else {
+        return false;
+    }
+    if (editsBinOpenReplacementStream(matchPath, out)) {
+        return true;
+    }
+    std::FILE* src = std::fopen(candidate, "rb");
+    if (src == nullptr) return false;
+    if (std::fseek(src, 0, SEEK_END) != 0) {
+        std::fclose(src);
+        return false;
+    }
+    const long fsize = std::ftell(src);
+    if (fsize <= 0 || static_cast<size_t>(fsize) > kEditsBinMaxBytes) {
+        std::fclose(src);
+        return false;
+    }
+    std::rewind(src);
+    const size_t total = static_cast<size_t>(fsize);
+    char* raw = static_cast<char*>(std::malloc(total));
+    if (raw == nullptr) {
+        std::fclose(src);
+        return false;
+    }
+    const size_t got = std::fread(raw, 1, total, src);
+    std::fclose(src);
+    if (got != total) {
+        std::free(raw);
+        return false;
+    }
+    const size_t patched = gEditsBin.applyPatches(matchPath, 0, raw, total);
+    if (patched > 0) {
+        logEditsBinHit("fopen", matchPath, "patch", patched);
+    }
+    BulkBuffer* buf = bulkBufferCreate(raw, total);
+    if (buf == nullptr) return false;
+    std::FILE* stream = openBulkStream(buf);
+    if (stream == nullptr) return false;
+    *out = stream;
+    return true;
+}
+
 struct BulkReadEntry {
     char path[0x600]{};
-    void* data{};
-    size_t size{};
+    BulkBuffer* buf{};
 };
-constexpr unsigned kBulkReadSlots = 16;
+constexpr unsigned kBulkReadSlots = 64;
+static Mutex s_bulkReadMutex{};
 BulkReadEntry gBulkReads[kBulkReadSlots]{};
 unsigned gBulkReadNext = 0;
 unsigned long long gBulkReadTotalBytes = 0;
@@ -5051,105 +5809,118 @@ unsigned long long systemTickMillis(uint64_t ticks) {
     return (ticks * 1000ull) / frequency;
 }
 
-// The ".ast" stream probe, defined below. The bulk path reports the digest
-// of the buffer it hands the guest through it, so the memory-backed streams
-// are measured by the same line as the ordinary ones -- and the control on
-// the memory-backed path is measured by exactly the code path that could
-// hand out a stale buffer.
 void emitAstStreamLine(const char* guestPath, const char* servedPath, const char* mode,
                         unsigned long long fileSizeAtOpen, unsigned long long bytesHanded,
                         const char* handedDigest);
 
-// Put a buffer into the bulk-read cache under a path.
-//
-// WHY THIS EXISTS.  The guest asks for the 4.2 MB base asset list TWICE:
-// once from the ROMFS volume and once from the card's rewritten copy -- and
-// the second ask is the one that kills the round.
-//
-// MEASURED 2026-10-31 (q43, q44, q49): the run stalls with no log line for
-// 120 s and the CPU still climbing.  The last thing the port did was
-// "fopen-other size=4212795 served=sdmc:/switch/rr3-native-rehost/cache/
-// asset_list_base.txtCache.txt", and Eden's last line is a
-// GetFileTimeStampRaw on that very file: the port was serving the card's
-// copy through the ORDINARY path, so the guest's reads went one small piece
-// at a time through the port's per-call interception, over the emulated SD
-// card.  Whether the ring happened to hold that path was LUCK: in q42 it did
-// (a "bulk-cache-hit" line) and the round was fine; in q43, q44 and q49 it
-// did not, and the round died.
-//
-// So the card's copy is REGISTERED HERE, at the moment the port writes it,
-// from the very bytes it wrote.  The guest's second ask then hits the ring
-// every time, because the port put it there on purpose.
-//
-// The buffer is never freed: a guest FILE* handed out later points into it,
-// and the port cannot know when the guest closed that stream.
-//
-// THE PINNED SLOT.  The base asset list is 4.2 MB and the ring has EIGHT
-// slots that the big atlases compete for as well, so the list's entry could
-// be evicted before the guest's second ask -- and then the round stalls with
-// no log line and the CPU still climbing.  MEASURED: the stall killed five
-// rounds on 2026-11-01 alone (q65, q72, q83, q85, q86), each one with the
-// same last line, "fopen-other size=4212795 served=.../cache/
-// asset_list_base.txtCache.txt".  The ring's own budget (128 MB) and slot
-// count (8) were raised and it made no difference: the list is not too big,
-// it is SHARED.
-//
-// So the list gets a slot of its own, outside the ring, and nothing can take
-// it.  This is the fix the memory recorded as "the right answer" and the
-// code did not have: the registration existed, but the RESIDENCY did not.
 struct PinnedRead {
     char path[256]{};
-    char* data{nullptr};
-    size_t size{0};
+    BulkBuffer* buf{nullptr};
 };
 PinnedRead g_pinnedRead;
 
-void pinBulkRead(const char* path, const char* data, size_t size) {
-    if (path == nullptr || data == nullptr || size == 0) {
+void pinBulkBuffer(const char* path, BulkBuffer* buf) {
+    if (path == nullptr || buf == nullptr) {
         return;
     }
-    void* buffer = std::malloc(size);
-    if (buffer == nullptr) {
-        return;
-    }
-    std::memcpy(buffer, data, size);
-    // The old buffer is not freed: a guest FILE* may still point into it.
+    BulkBuffer* oldPinned = nullptr;
+    mutexLock(&s_bulkReadMutex);
+    oldPinned = g_pinnedRead.buf;
     std::snprintf(g_pinnedRead.path, sizeof(g_pinnedRead.path), "%s", path);
-    g_pinnedRead.data = static_cast<char*>(buffer);
-    g_pinnedRead.size = size;
+    g_pinnedRead.buf = buf;
+    mutexUnlock(&s_bulkReadMutex);
+    bulkBufferRelease(oldPinned);
 }
 
 void registerBulkRead(const char* path, const char* data, size_t size) {
-    if (path == nullptr || path[0] == '\0' || size == 0) {
+    if (path == nullptr || path[0] == '\0' || data == nullptr || size == 0) {
+        return;
+    }
+    char* copy = static_cast<char*>(std::malloc(size));
+    if (copy == nullptr) {
+        return;
+    }
+    std::memcpy(copy, data, size);
+    BulkBuffer* buf = bulkBufferCreate(copy, size);
+    if (buf == nullptr) {
         return;
     }
     if (std::strcmp(path, kConsistentBaseListPath) == 0) {
-        pinBulkRead(path, data, size);
-    }
-    void* buffer = std::malloc(size);
-    if (buffer == nullptr) {
+        // Pin directly without double-allocating another 4.2 MiB slot in gBulkReads.
+        pinBulkBuffer(path, buf);
+        mutexLock(&s_bulkReadMutex);
+        const unsigned reads = ++gBulkReadCount;
+        const unsigned long long held = gBulkReadTotalBytes + size;
+        mutexUnlock(&s_bulkReadMutex);
+        char details[768];
+        std::snprintf(details, sizeof(details),
+                      "path=%s size=%zu registered=1 slot=99 reads=%u held=%llu",
+                      path, size, reads, held);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "bulk-registered", 0, 0, details);
         return;
     }
-    std::memcpy(buffer, data, size);
-    BulkReadEntry& entry = gBulkReads[gBulkReadNext];
+    BulkBuffer* evicted = nullptr;
+    unsigned slotUsed = 0;
+    unsigned reads = 0;
+    unsigned long long held = 0;
+    mutexLock(&s_bulkReadMutex);
+    slotUsed = gBulkReadNext;
+    BulkReadEntry& entry = gBulkReads[slotUsed];
     gBulkReadNext = (gBulkReadNext + 1) % kBulkReadSlots;
+    evicted = entry.buf;
+    if (evicted != nullptr && gBulkReadTotalBytes >= evicted->size) {
+        gBulkReadTotalBytes -= evicted->size;
+    }
     std::snprintf(entry.path, sizeof(entry.path), "%s", path);
-    entry.data = buffer;
-    entry.size = size;
+    entry.buf = buf;
     gBulkReadTotalBytes += size;
-    ++gBulkReadCount;
+    reads = ++gBulkReadCount;
+    held = gBulkReadTotalBytes;
+    mutexUnlock(&s_bulkReadMutex);
+    bulkBufferRelease(evicted);
+
     char details[768];
     std::snprintf(details, sizeof(details),
                   "path=%s size=%zu registered=1 slot=%u reads=%u held=%llu",
-                  path, size, (gBulkReadNext + kBulkReadSlots - 1) % kBulkReadSlots,
-                  gBulkReadCount, gBulkReadTotalBytes);
+                  path, size, slotUsed, reads, held);
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "bulk-registered", 0, 0, details);
 }
 
-// Open a large file into memory and hand back a memory-backed stream.
+void bulkCacheInvalidate(const char* path) {
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    BulkBuffer* toRelease[kBulkReadSlots + 1]{};
+    size_t releaseCount = 0;
+    mutexLock(&s_bulkReadMutex);
+    if (g_pinnedRead.buf != nullptr &&
+        std::strcmp(g_pinnedRead.path, path) == 0) {
+        toRelease[releaseCount++] = g_pinnedRead.buf;
+        g_pinnedRead.buf = nullptr;
+        g_pinnedRead.path[0] = '\0';
+    }
+    for (unsigned index = 0; index < kBulkReadSlots; ++index) {
+        BulkReadEntry& entry = gBulkReads[index];
+        if (entry.buf != nullptr && std::strcmp(entry.path, path) == 0) {
+            if (gBulkReadTotalBytes >= entry.buf->size) {
+                gBulkReadTotalBytes -= entry.buf->size;
+            }
+            toRelease[releaseCount++] = entry.buf;
+            entry.buf = nullptr;
+            entry.path[0] = '\0';
+        }
+    }
+    mutexUnlock(&s_bulkReadMutex);
+    for (size_t i = 0; i < releaseCount; ++i) {
+        bulkBufferRelease(toRelease[i]);
+    }
+}
+
+// Open a large immutable file into memory and hand back a refcounted memory-backed stream.
 //
-// Returns false when the file is not bulk-worthy, or when the bulk path is
+// Returns false when the file is mutable, not bulk-worthy, or when the bulk path is
 // out of budget; the caller then falls back to the ordinary fopen.
 bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
     if (candidate == nullptr || out == nullptr || mode == nullptr) {
@@ -5158,60 +5929,83 @@ bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
     if (std::strchr(mode, 'w') != nullptr || std::strchr(mode, 'a') != nullptr) {
         return false;
     }
-    // Already read? Then reuse the bytes rather than paying for them again.
-    //
-    // THE PINNED SLOT IS CHECKED FIRST.  It holds the one file whose loss
-    // costs a whole round: the 4.2 MB base asset list.  The ring has eight
-    // slots and the atlases take them; the pinned slot cannot be taken.
-    if (g_pinnedRead.data != nullptr &&
+    // Never cache mutable SD card files (doc/, .depot/, save/) in the bulk ring:
+    // RR3 writes and re-reads downloaded assets & profile files on SD, so caching
+    // mutable paths risks serving stale bytes and wastes 64-slot ring capacity.
+    const bool isBaseList = (std::strcmp(candidate, kConsistentBaseListPath) == 0);
+    const bool isImmutableOrCachedList =
+        isBaseList || isImmutableRomfsPath(candidate) ||
+        std::strstr(candidate, "/cache/asset_list_") != nullptr ||
+        std::strstr(candidate, "/cache/rr3-asset_list_") != nullptr;
+    if (!isImmutableOrCachedList) {
+        return false;
+    }
+
+    // Check pinned slot first, then ring slots, under s_bulkReadMutex.
+    // Retain a ref before unlocking so the buffer stays valid for the lifetime of FILE*.
+    BulkBuffer* hitBuf = nullptr;
+    unsigned hitSlot = 0;
+    bool hitPinned = false;
+    mutexLock(&s_bulkReadMutex);
+    if (g_pinnedRead.buf != nullptr &&
         std::strcmp(g_pinnedRead.path, candidate) == 0) {
-        std::FILE* stream = ::fmemopen(g_pinnedRead.data, g_pinnedRead.size, "rb");
-        if (stream != nullptr) {
-            if (rr3::gfxPerCallLog()) {
-                char pinnedDigest[33]{};
-                Md5 md5;
-                md5.begin();
-                md5.update(g_pinnedRead.data, g_pinnedRead.size);
-                md5.finish(pinnedDigest);
-                char details[768];
-                std::snprintf(details, sizeof(details),
-                              "path=%s size=%zu PINNED md5=%.32s",
-                              candidate, g_pinnedRead.size, pinnedDigest);
-                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                    "bulk-cache-hit", 99, 0, details);
-                emitAstStreamLine(nullptr, candidate, mode, g_pinnedRead.size,
-                                  g_pinnedRead.size, pinnedDigest);
+        hitBuf = g_pinnedRead.buf;
+        bulkBufferRetain(hitBuf);
+        hitPinned = true;
+        hitSlot = 99;
+    } else {
+        for (unsigned index = 0; index < kBulkReadSlots; ++index) {
+            const BulkReadEntry& entry = gBulkReads[index];
+            if (entry.buf != nullptr && std::strcmp(entry.path, candidate) == 0) {
+                hitBuf = entry.buf;
+                bulkBufferRetain(hitBuf);
+                hitSlot = index;
+                break;
             }
-            *out = stream;
-            return true;
         }
     }
-    for (unsigned index = 0; index < kBulkReadSlots; ++index) {
-        const BulkReadEntry& entry = gBulkReads[index];
-        if (entry.data != nullptr && std::strcmp(entry.path, candidate) == 0) {
-            std::FILE* stream = ::fmemopen(entry.data, entry.size, "rb");
-            if (stream == nullptr) {
-                return false;
+    mutexUnlock(&s_bulkReadMutex);
+
+    if (hitBuf != nullptr) {
+        if (rr3::gfxPerCallLog()) {
+            char cachedDigest[33]{};
+            Md5 md5;
+            md5.begin();
+            if (hitBuf->size > 0) {
+                md5.update(hitBuf->data, hitBuf->size);
             }
-            if (rr3::gfxPerCallLog()) {
-                char cachedDigest[33]{};
-                Md5 md5;
-                md5.begin();
-                if (entry.size > 0) {
-                    md5.update(entry.data, entry.size);
-                }
-                md5.finish(cachedDigest);
-                char details[768];
+            md5.finish(cachedDigest);
+            char details[768];
+            if (hitPinned) {
+                std::snprintf(details, sizeof(details),
+                              "path=%s size=%zu PINNED md5=%.32s",
+                              candidate, hitBuf->size, cachedDigest);
+            } else {
                 std::snprintf(details, sizeof(details),
                               "path=%s size=%zu cached_md5=%.32s",
-                              candidate, entry.size, cachedDigest);
-                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                    "bulk-cache-hit", index, 0, details);
-                emitAstStreamLine(nullptr, candidate, mode, entry.size, entry.size, cachedDigest);
+                              candidate, hitBuf->size, cachedDigest);
             }
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "bulk-cache-hit", hitSlot, 0, details);
+            emitAstStreamLine(nullptr, candidate, mode, hitBuf->size,
+                              hitBuf->size, cachedDigest);
+        }
+        std::FILE* stream = openBulkStream(hitBuf);  // consumes hitBuf ref
+        if (stream != nullptr) {
             *out = stream;
             return true;
         }
+        return false;
+    }
+
+    const unsigned long long minBytes = kBulkReadImmutableMinBytes;
+    // Fast stat pre-check avoids redundant open()+fstat()+close() before fopen()
+    // on every small file (< 192 KB) during RR3's 387-list startup scan.
+    struct stat preInfo{};
+    if (cachedRomfsStat(candidate, &preInfo) != 0 || !S_ISREG(preInfo.st_mode) ||
+        static_cast<unsigned long long>(preInfo.st_size) < minBytes ||
+        static_cast<unsigned long long>(preInfo.st_size) > kBulkReadMaxFileBytes) {
+        return false;
     }
     const int fd = ::open(candidate, O_RDONLY);
     if (fd < 0) {
@@ -5219,34 +6013,36 @@ bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
     }
     struct stat info{};
     if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
-        static_cast<unsigned long long>(info.st_size) < kBulkReadMinBytes ||
+        static_cast<unsigned long long>(info.st_size) < minBytes ||
         static_cast<unsigned long long>(info.st_size) > kBulkReadMaxFileBytes) {
         ::close(fd);
         return false;
     }
     const size_t total = static_cast<size_t>(info.st_size);
-    if (gBulkReadTotalBytes + total > kBulkReadMaxTotalBytes) {
+    if (!isBaseList) {
+        mutexLock(&s_bulkReadMutex);
+        const unsigned long long heldNow = gBulkReadTotalBytes;
+        const unsigned readsNow = gBulkReadCount;
+        mutexUnlock(&s_bulkReadMutex);
+        if (heldNow + total > kBulkReadMaxTotalBytes) {
+            ::close(fd);
+            char diag[768];
+            std::snprintf(diag, sizeof(diag),
+                          "path=%s size=%zu held=%llu budget=%llu slots=%u "
+                          "reads=%u why=budget-exhausted -> the ordinary path "
+                          "will answer",
+                          candidate, total, heldNow,
+                          kBulkReadMaxTotalBytes, kBulkReadSlots, readsNow);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "bulk-rejected", 0, 0, diag);
+            return false;
+        }
+    }
+    char* rawBuf = static_cast<char*>(std::malloc(total));
+    if (rawBuf == nullptr) {
         ::close(fd);
-        // THE REJECTION IS LOGGED.  It used to be silent, and the run it
-        // caused looked like a freeze 120 s later, with no way back to this
-        // line.  A cap that fails silently cannot be diagnosed.
-        char diag[768];
-        std::snprintf(diag, sizeof(diag),
-                      "path=%s size=%zu held=%llu budget=%llu slots=%u "
-                      "reads=%u why=budget-exhausted -> the ordinary path "
-                      "will answer",
-                      candidate, total, gBulkReadTotalBytes,
-                      kBulkReadMaxTotalBytes, kBulkReadSlots, gBulkReadCount);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "bulk-rejected", 0, 0, diag);
         return false;
     }
-    void* buffer = std::malloc(total);
-    if (buffer == nullptr) {
-        ::close(fd);
-        return false;
-    }
-    // THE READ.
     size_t done = 0;
     size_t chunk = kBulkReadStartChunk;
     unsigned long long previousMillis = 0;
@@ -5255,26 +6051,20 @@ bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
     while (done < total) {
         const size_t want = chunk < total - done ? chunk : total - done;
         const uint64_t before = armGetSystemTick();
-        const ssize_t got = ::read(fd, static_cast<char*>(buffer) + done, want);
+        const ssize_t got = ::read(fd, rawBuf + done, want);
         const unsigned long long millis = systemTickMillis(armGetSystemTick() - before);
         if (got <= 0) {
             ::close(fd);
-            std::free(buffer);
+            std::free(rawBuf);
             return false;
         }
         done += static_cast<size_t>(got);
         ++pieces;
-        // ADAPT THE PIECE SIZE. A request the service serves in one round
-        // trip costs about the same whatever its size, so a piece that came
-        // back in less than half the time means the service can take more
-        // than that in one go. A request it refuses costs proportionally
-        // more -- libnx chunks it into 4 KiB pieces -- so a piece that took
-        // more than twice as long means the size is too big.
         if (previousMillis != 0) {
             if (millis * 2 < previousMillis && chunk < kBulkReadMaxChunk) {
                 chunk *= 2;
             }
-            else if (millis > previousMillis * 2 && chunk > 4096) {
+            else if (millis > previousMillis * 2 && chunk > 65536) {
                 chunk /= 2;
             }
         }
@@ -5282,35 +6072,52 @@ bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
     }
     const unsigned long long totalMillis = systemTickMillis(armGetSystemTick() - started);
     ::close(fd);
-    std::FILE* stream = ::fmemopen(buffer, total, "rb");
-    if (stream == nullptr) {
-        std::free(buffer);
+
+    BulkBuffer* buf = bulkBufferCreate(rawBuf, total);
+    if (buf == nullptr) {
         return false;
     }
-    // Cache it. The slot may already hold an entry; that entry's buffer is
-    // NOT freed -- a guest stream may still point into it.
-    BulkReadEntry& entry = gBulkReads[gBulkReadNext];
-    gBulkReadNext = (gBulkReadNext + 1) % kBulkReadSlots;
-    std::snprintf(entry.path, sizeof(entry.path), "%s", candidate);
-    entry.data = buffer;
-    entry.size = total;
-    gBulkReadTotalBytes += total;
-    ++gBulkReadCount;
-    // AND PIN IT, if it is the base asset list.  The ring's slot can be taken
-    // by the next atlas; the pinned slot cannot, and this is the file whose
-    // loss costs a whole round.
-    if (std::strcmp(candidate, kConsistentBaseListPath) == 0) {
-        pinBulkRead(candidate, static_cast<const char*>(buffer), total);
+    // Retain one ref for the returned FILE* before publishing to the cache.
+    bulkBufferRetain(buf);
+    std::FILE* stream = openBulkStream(buf);
+    if (stream == nullptr) {
+        bulkBufferRelease(buf);
+        return false;
     }
+
+    unsigned readsCount = 0;
+    if (isBaseList) {
+        // Transfer cache ref directly to pinned slot (no second 4.2 MiB allocation).
+        pinBulkBuffer(candidate, buf);
+        mutexLock(&s_bulkReadMutex);
+        readsCount = ++gBulkReadCount;
+        mutexUnlock(&s_bulkReadMutex);
+    } else {
+        BulkBuffer* evicted = nullptr;
+        mutexLock(&s_bulkReadMutex);
+        BulkReadEntry& entry = gBulkReads[gBulkReadNext];
+        gBulkReadNext = (gBulkReadNext + 1) % kBulkReadSlots;
+        evicted = entry.buf;
+        if (evicted != nullptr && gBulkReadTotalBytes >= evicted->size) {
+            gBulkReadTotalBytes -= evicted->size;
+        }
+        std::snprintf(entry.path, sizeof(entry.path), "%s", candidate);
+        entry.buf = buf;
+        gBulkReadTotalBytes += total;
+        readsCount = ++gBulkReadCount;
+        mutexUnlock(&s_bulkReadMutex);
+        bulkBufferRelease(evicted);
+    }
+
     if (rr3::gfxPerCallLog()) {
         char servedDigest[33]{};
         Md5 md5;
         md5.begin();
         if (total > 0) {
-            md5.update(buffer, total);
+            md5.update(buf->data, total);
         }
         md5.finish(servedDigest);
-        if (gBulkReadCount <= 4 || (gBulkReadCount % 16) == 0) {
+        if (readsCount <= 4 || (readsCount % 16) == 0) {
             char details[768];
             std::snprintf(details, sizeof(details),
                           "path=%s size=%zu pieces=%u piece_kb=%zu ms=%llu "
@@ -5319,7 +6126,7 @@ bool bulkOpenFile(const char* candidate, const char* mode, std::FILE** out) {
                           totalMillis != 0 ? total / totalMillis : total,
                           servedDigest);
             appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "bulk-read", gBulkReadCount, 0, details);
+                                "bulk-read", readsCount, 0, details);
         }
         emitAstStreamLine(nullptr, candidate, mode, total, total, servedDigest);
     }
@@ -5486,14 +6293,13 @@ bool astStreamFreshDiskDigest(const char* path, char out[33], unsigned long long
     }
     out[0] = '\0';
     static unsigned char buffer[8 * 1024];
-    static volatile bool busy = false;
-    if (busy) {
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true, std::memory_order_acquire)) {
         return false;
     }
-    busy = true;
     const int fd = ::open(path, O_RDONLY);
     if (fd < 0) {
-        busy = false;
+        busy.store(false, std::memory_order_release);
         return false;
     }
     Md5 digest;
@@ -5513,7 +6319,7 @@ bool astStreamFreshDiskDigest(const char* path, char out[33], unsigned long long
         total += static_cast<unsigned long long>(got);
     }
     ::close(fd);
-    busy = false;
+    busy.store(false, std::memory_order_release);
     if (failed) {
         return false;
     }
@@ -5702,7 +6508,9 @@ void probeApkResDir(const char* deviceRel, const char* guestRel, unsigned depth,
                     ApkResProbe& out) {
     if (depth > kApkResProbeMaxDepth) return;
     char deviceDir[0x400]{};
-    std::snprintf(deviceDir, sizeof(deviceDir), "rr3core:/%s", deviceRel);
+    std::snprintf(deviceDir, sizeof(deviceDir), "%s/%s",
+                  gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3core:",
+                  deviceRel);
     DIR* dir = ::opendir(deviceDir);
     if (dir == nullptr) return;
     while (struct dirent* entry = ::readdir(dir)) {
@@ -5715,13 +6523,17 @@ void probeApkResDir(const char* deviceRel, const char* guestRel, unsigned depth,
             break;
         }
         char childDevice[0x400]{};
+        char childFull[0x480]{};
         char childGuest[0x400]{};
         std::snprintf(childDevice, sizeof(childDevice), "%.499s/%.499s", deviceRel,
                       entry->d_name);
+        std::snprintf(childFull, sizeof(childFull), "%s/%s",
+                      gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3core:",
+                      childDevice);
         std::snprintf(childGuest, sizeof(childGuest), "%.499s/%.499s", guestRel,
                       entry->d_name);
         struct stat info{};
-        if (::stat(childDevice, &info) != 0) continue;
+        if (::stat(childFull, &info) != 0) continue;
         if (S_ISDIR(info.st_mode)) {
             probeApkResDir(childDevice, childGuest, depth + 1, out);
             continue;
@@ -5732,7 +6544,8 @@ void probeApkResDir(const char* deviceRel, const char* guestRel, unsigned depth,
         // Old rule: apk/res/<leaf> resolved only if files/.depot/<leaf> exists.
         char depotProbe[0x400]{};
         struct stat depotInfo{};
-        std::snprintf(depotProbe, sizeof(depotProbe), "rr3core:/files/.depot/%.1000s",
+        std::snprintf(depotProbe, sizeof(depotProbe), "%s/files/.depot/%.1000s",
+                      gUnifiedRomfsData ? kEmbeddedDataRoot : "rr3core:",
                       childGuest + 8);  // strip the leading "apk/res/"
         if (::stat(depotProbe, &depotInfo) == 0) ++out.before;
 
@@ -5817,12 +6630,13 @@ struct GuiCensusEntry {
     bool firstLogged;
 };
 
+static Mutex s_guiCensusMutex{};
 GuiCensusEntry gGuiCensus[kGuiCensusSlots];
 unsigned gGuiCensusKeys = 0;
 unsigned gGuiCensusRequests = 0;
 unsigned gGuiCensusSummaries = 0;
-bool gGuiCensusBusy = false;
-bool gGuiCensusSelfTestDone = false;
+std::atomic<bool> gGuiCensusBusy{false};
+std::atomic<bool> gGuiCensusSelfTestDone{false};
 
 // THE RESOLUTION SEGMENT AND THE LEAF FORMAT OF A GUI-ASSET REQUEST.
 //
@@ -5862,7 +6676,7 @@ bool guiAssetKey(const char* guestPath, char* res, size_t resSize,
     return true;
 }
 
-GuiCensusEntry* guiCensusSlot(const char* res, const char* fmt) {
+GuiCensusEntry* guiCensusSlotLocked(const char* res, const char* fmt) {
     for (unsigned i = 0; i < gGuiCensusKeys; ++i) {
         if (std::strcmp(gGuiCensus[i].res, res) == 0 &&
             std::strcmp(gGuiCensus[i].fmt, fmt) == 0) {
@@ -5886,6 +6700,8 @@ void logGuiCensusSummary(const char* why) {
         return;
     }
     char details[0x900];
+    unsigned summaryNum = 0;
+    mutexLock(&s_guiCensusMutex);
     int n = std::snprintf(details, sizeof(details),
                           "requests=%u keys=%u %s |", gGuiCensusRequests,
                           gGuiCensusKeys, why);
@@ -5897,36 +6713,20 @@ void logGuiCensusSummary(const char* why) {
                            e.res, e.fmt, e.statReq, e.statHit, e.statMiss,
                            e.openReq, e.openHit, e.openMiss);
     }
+    summaryNum = ++gGuiCensusSummaries;
+    mutexUnlock(&s_guiCensusMutex);
     if (n < 0) return;
     if (n >= static_cast<int>(sizeof(details))) {
         n = static_cast<int>(sizeof(details)) - 1;
     }
     details[n] = '\0';
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                        "gui-asset-census", ++gGuiCensusSummaries, 0, details);
+                        "gui-asset-census", summaryNum, 0, details);
 }
 
-// THE POSITIVE CONTROL.
-//
-// An instrument that can only report "miss" looks exactly like a perfect
-// instrument on a broken port: every request fails, the census says "0 hits",
-// and nobody can tell "the port serves nothing" from "the instrument cannot
-// see a success". So the census is REQUIRED to classify two probes it makes
-// itself, through the SAME resolver and the SAME classifier it uses for the
-// guest's requests:
-//
-//   present  .depot/gui_assets/960x640/common/sprites_0.rgb.pvr.z  -> must hit
-//   absent   .depot/gui_assets/1280x720/common/sprites_0.dxt.dds.z -> must miss
-//
-// Both are MEASURED facts about the deployed volumes (archive
-// 20261023-175553-eden-vptr): the first is stat'ed OK (471,920 B, stat-layout
-// at L39299), the second is ENOENT (stat-path rc=-1 errno=2 at L7740). The
-// line reports ok=1 only when the classifier agrees with the filesystem on
-// BOTH, and it prints the path each probe actually resolved to.
 void guiAssetCensusSelfTest() {
-    if (gGuiCensusSelfTestDone) return;
-    gGuiCensusSelfTestDone = true;
-    gGuiCensusBusy = true;
+    if (gGuiCensusSelfTestDone.exchange(true, std::memory_order_acq_rel)) return;
+    gGuiCensusBusy.store(true, std::memory_order_release);
     struct Probe {
         const char* guestPath;
         bool expectHit;
@@ -5964,7 +6764,7 @@ void guiAssetCensusSelfTest() {
                       res, fmt,
                       resolution.primary[0] != '\0' ? resolution.primary : "-");
     }
-    gGuiCensusBusy = false;
+    gGuiCensusBusy.store(false, std::memory_order_release);
     char details[0x900];
     std::snprintf(details, sizeof(details),
                   "ok=%d | %s | %s", ok, present, absent);
@@ -5975,54 +6775,71 @@ void guiAssetCensusSelfTest() {
 
 // ONE GUI-ASSET REQUEST.
 void censusGuiAssetRequest(const char* guestPath, int rc, bool isOpen) {
-    if (gGuiCensusBusy) return;
+    if (gGuiCensusBusy.load(std::memory_order_acquire)) return;
     char res[16]{};
     char fmt[16]{};
     if (!guiAssetKey(guestPath, res, sizeof(res), fmt, sizeof(fmt))) return;
-    if (!gGuiCensusSelfTestDone) guiAssetCensusSelfTest();
-    GuiCensusEntry* entry = guiCensusSlot(res, fmt);
-    if (entry == nullptr) return;
-    ++gGuiCensusRequests;
-    if (isOpen) {
-        ++entry->openReq;
-        if (rc == 0) ++entry->openHit; else ++entry->openMiss;
-    } else {
-        ++entry->statReq;
-        if (rc == 0) ++entry->statHit; else ++entry->statMiss;
+    if (!gGuiCensusSelfTestDone.load(std::memory_order_acquire)) guiAssetCensusSelfTest();
+
+    bool logFirst = false;
+    bool logAtlas = false;
+    bool logSummary = false;
+    char entryRes[16]{};
+    char entryFmt[16]{};
+
+    mutexLock(&s_guiCensusMutex);
+    GuiCensusEntry* entry = guiCensusSlotLocked(res, fmt);
+    if (entry != nullptr) {
+        ++gGuiCensusRequests;
+        if (isOpen) {
+            ++entry->openReq;
+            if (rc == 0) ++entry->openHit; else ++entry->openMiss;
+        } else {
+            ++entry->statReq;
+            if (rc == 0) ++entry->statHit; else ++entry->statMiss;
+        }
+        std::snprintf(entryRes, sizeof(entryRes), "%s", entry->res);
+        std::snprintf(entryFmt, sizeof(entryFmt), "%s", entry->fmt);
+        if (!entry->firstLogged) {
+            entry->firstLogged = true;
+            logFirst = true;
+        }
+        if (isOpen && rc == 0 && std::strcmp(entry->res, "other") != 0) {
+            static bool s_logged2048 = false;
+            static bool s_logged960 = false;
+            if (std::strcmp(entry->res, "2048x1536") == 0 && !s_logged2048) {
+                s_logged2048 = true;
+                logAtlas = true;
+            } else if (std::strcmp(entry->res, "960x640") == 0 && !s_logged960) {
+                s_logged960 = true;
+                logAtlas = true;
+            }
+        }
+        if (gGuiCensusRequests % kGuiCensusSummaryEvery == 0) {
+            logSummary = true;
+        }
     }
-    if (!entry->firstLogged) {
-        entry->firstLogged = true;
+    mutexUnlock(&s_guiCensusMutex);
+
+    if (logFirst && rr3::gfxPerCallLog()) {
         char details[0x300];
         std::snprintf(details, sizeof(details),
                       "key=%s/%s first_request=%s rc=%d api=%s",
-                      entry->res, entry->fmt,
+                      entryRes, entryFmt,
                       guestPath != nullptr ? guestPath : "-", rc,
                       isOpen ? "open" : "stat");
-        if (rr3::gfxPerCallLog()) {
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "gui-asset-census-new", 0, 0, details);
-        }
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "gui-asset-census-new", 0, 0, details);
     }
-    if (isOpen && rc == 0 && std::strcmp(entry->res, "other") != 0) {
-        static bool s_logged2048 = false;
-        static bool s_logged960 = false;
-        bool* flag = nullptr;
-        if (std::strcmp(entry->res, "2048x1536") == 0 && !s_logged2048) {
-            flag = &s_logged2048;
-        } else if (std::strcmp(entry->res, "960x640") == 0 && !s_logged960) {
-            flag = &s_logged960;
-        }
-        if (flag != nullptr) {
-            *flag = true;
-            char atlasDiag[256];
-            std::snprintf(atlasDiag, sizeof(atlasDiag), "res=%s fmt=%s path=%.180s",
-                          entry->res, entry->fmt,
-                          guestPath != nullptr ? guestPath : "-");
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "gui-atlas-open", 0, 0, atlasDiag);
-        }
+    if (logAtlas) {
+        char atlasDiag[256];
+        std::snprintf(atlasDiag, sizeof(atlasDiag), "res=%s fmt=%s path=%.180s",
+                      entryRes, entryFmt,
+                      guestPath != nullptr ? guestPath : "-");
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "gui-atlas-open", 0, 0, atlasDiag);
     }
-    if (gGuiCensusRequests % kGuiCensusSummaryEvery == 0) {
+    if (logSummary) {
         logGuiCensusSummary("periodic");
     }
 }
@@ -7559,9 +8376,12 @@ bool waitForCardFile(const char* path, size_t expectedBytes, unsigned timeoutMs)
     if (path == nullptr || expectedBytes == 0) {
         return false;
     }
+    constexpr unsigned kMaxWaitMs = 1000u;
+    constexpr unsigned kMaxAttempts = 10u;
+    const unsigned cappedMs = timeoutMs < kMaxWaitMs ? timeoutMs : kMaxWaitMs;
     const uint64_t frequency = armGetSystemTickFreq();
     const uint64_t start = armGetSystemTick();
-    for (;;) {
+    for (unsigned attempt = 0; attempt <= kMaxAttempts; ++attempt) {
         struct stat info{};
         if (::stat(path, &info) == 0 &&
             static_cast<unsigned long long>(info.st_size) == expectedBytes) {
@@ -7569,11 +8389,12 @@ bool waitForCardFile(const char* path, size_t expectedBytes, unsigned timeoutMs)
         }
         const uint64_t elapsed = (armGetSystemTick() - start) * 1000ULL /
                                  (frequency != 0 ? frequency : 1);
-        if (elapsed >= timeoutMs) {
+        if (attempt >= kMaxAttempts || elapsed >= cappedMs) {
             return false;
         }
         usleep(100 * 1000);
     }
+    return false;
 }
 
 // The md5 of a file, read straight off the card.
@@ -9156,6 +9977,9 @@ bool loadProfileSettings() {
             settings.switchUltraMode = true;
             settings.experimentalUltraMode =
                 (swPreset == platform::GraphicsPreset::UltraExp);
+            settings.handheldOpt =
+                (swPreset == platform::GraphicsPreset::SwitchUltra &&
+                 !switchPlatformIsDocked());
             settings.keepSafeUiLayout = true;
         } else if (swPreset == platform::GraphicsPreset::IosPro) {
             std::snprintf(settings.profile, sizeof(settings.profile),
@@ -9499,7 +10323,7 @@ bool buildShaderFeatures(const char* featsName) {
             substituted = true;
         }
     }
-    if (s_reported < 12) {
+    if (s_reported < 12 || (substituted && s_reported < 24)) {
         ++s_reported;
         logSettingsSubstituteDiag("settings-substitute", why, substituted,
                                   guestPath, resolution.primary,
@@ -9544,6 +10368,456 @@ bool buildShaderFeatures(const char* featsName) {
                                   gProfileSettings.featsGenerated);
     }
     return substituted;
+}
+
+[[gnu::noinline]] bool maybeSubstituteJoystickConfig(const char* guestPath,
+                                                     Resolution& resolution) {
+    if (guestPath == nullptr || gBuildingProfile) {
+        return false;
+    }
+    const char* base = pathBasename(guestPath);
+    if (base == nullptr || std::strcmp(base, "joystick_config.txt") != 0) {
+        return false;
+    }
+    constexpr const char* kOutPath =
+        "sdmc:/switch/rr3-native-rehost/cache/joystick_config.switch.txt";
+    static std::atomic<int> s_state{0};  // 0=unbuilt, 1=failed, 2=ok
+    static Mutex s_joystickMutex{};
+    int state = s_state.load(std::memory_order_acquire);
+    if (state == 0) {
+        mutexLock(&s_joystickMutex);
+        state = s_state.load(std::memory_order_acquire);
+        if (state == 0) {
+            bool builtOk = false;
+            std::FILE* src = (resolution.primary[0] != '\0')
+                                 ? std::fopen(resolution.primary, "rb")
+                                 : nullptr;
+            if (src == nullptr && resolution.fallback[0] != '\0') {
+                src = std::fopen(resolution.fallback, "rb");
+            }
+            if (src != nullptr) {
+                std::string body;
+                char chunk[1024];
+                size_t got = 0;
+                while ((got = std::fread(chunk, 1, sizeof(chunk), src)) > 0) {
+                    body.append(chunk, got);
+                }
+                std::fclose(src);
+                const std::string hdr = "[Android Gamepad Extended]";
+                const size_t secPos = body.find(hdr);
+                if (secPos != std::string::npos) {
+                    const size_t secEnd = body.find("\n[", secPos + hdr.size());
+                    std::string sec =
+                        (secEnd == std::string::npos)
+                            ? body.substr(secPos)
+                            : body.substr(secPos, secEnd - secPos);
+                    // Reassign button 4 / button 5 in [Android Gamepad Extended] to
+                    // dedicated manual upshift / downshift paddles (button 1 / button 3
+                    // remain bound to rear_view / camera).
+                    auto commentOut = [&](const char* needle) {
+                        const size_t p = sec.find(needle);
+                        if (p != std::string::npos) {
+                            sec.insert(p, "; ");
+                        }
+                    };
+                    commentOut("rear_view = button 4");
+                    commentOut("camera = button 5");
+                    const size_t eol = sec.find('\n');
+                    if (eol != std::string::npos) {
+                        sec.insert(eol + 1,
+                                   "upshift = button 4\r\n"
+                                   "downshift = button 5\r\n");
+                    }
+                    if (secEnd == std::string::npos) {
+                        body.replace(secPos, std::string::npos, sec);
+                    } else {
+                        body.replace(secPos, secEnd - secPos, sec);
+                    }
+                    ensureDirectory(kCacheRoot);
+                    std::FILE* dst = std::fopen(kOutPath, "wb");
+                    if (dst != nullptr) {
+                        const size_t written =
+                            std::fwrite(body.data(), 1, body.size(), dst);
+                        std::fclose(dst);
+                        builtOk = (written == body.size());
+                        if (builtOk) {
+                            sdStatCacheInvalidate(kOutPath);
+                        }
+                    }
+                }
+            }
+            state = builtOk ? 2 : 1;
+            s_state.store(state, std::memory_order_release);
+            mutexUnlock(&s_joystickMutex);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "joystick-config-substitute", 0, builtOk ? 1ULL : 0ULL,
+                                builtOk ? kOutPath : "fallback-stock");
+        } else {
+            mutexUnlock(&s_joystickMutex);
+        }
+    }
+    if (state == 2) {
+        std::snprintf(resolution.primary, sizeof(resolution.primary), "%s",
+                      kOutPath);
+        return true;
+    }
+    return false;
+}
+
+particles::ParticleEnvMode resolveActiveParticleEnvMode(
+    const platform::SwitchSettings& sw) {
+    const int liveSurf = timeTrialLiveSurfaceType();
+    if (liveSurf == 2) return particles::ParticleEnvMode::RallyDirt;
+    if (liveSurf == 1) return particles::ParticleEnvMode::RallyGravel;
+    if (modManagerTrackOverlayArmed()) {
+        const InstalledModInfo* activeTrack = modManagerActiveTrack();
+        if (activeTrack != nullptr) {
+            if (std::strcmp(activeTrack->surface, "dirt") == 0) {
+                return particles::ParticleEnvMode::RallyDirt;
+            }
+            if (std::strcmp(activeTrack->surface, "gravel") == 0 ||
+                (std::strcmp(activeTrack->surface, "mixed") == 0 &&
+                 activeTrack->gravelPct >= 50)) {
+                return particles::ParticleEnvMode::RallyGravel;
+            }
+        }
+    }
+    const int effW = weatherEffectiveMode();
+    if (effW == 4 || effW == 5 ||
+        sw.weatherMode == platform::WeatherMode::Rain ||
+        sw.weatherMode == platform::WeatherMode::Thunderstorm) {
+        return particles::ParticleEnvMode::WetRain;
+    }
+    return particles::ParticleEnvMode::DryTarmac;
+}
+
+const char* particleEnvName(particles::ParticleEnvMode env) {
+    switch (env) {
+        case particles::ParticleEnvMode::WetRain: return "wet";
+        case particles::ParticleEnvMode::RallyGravel: return "gravel";
+        case particles::ParticleEnvMode::RallyDirt: return "dirt";
+        case particles::ParticleEnvMode::DryTarmac:
+        default: return "dry";
+    }
+}
+
+void formatParticlesCachePath(char* outPath, size_t outSize,
+                              platform::SmokeLevel level,
+                              particles::ParticleEnvMode envMode) {
+    if (envMode == particles::ParticleEnvMode::DryTarmac) {
+        std::snprintf(outPath, outSize,
+                      "sdmc:/switch/rr3-native-rehost/cache/particles_smoke_%s.bin",
+                      platform::smokeLevelName(level));
+    } else {
+        std::snprintf(outPath, outSize,
+                      "sdmc:/switch/rr3-native-rehost/cache/particles_smoke_%s_%s.bin",
+                      platform::smokeLevelName(level), particleEnvName(envMode));
+    }
+}
+
+[[gnu::noinline]] bool maybeSubstituteParticles(const char* guestPath,
+                                                Resolution& resolution) {
+    if (guestPath == nullptr || gBuildingProfile) return false;
+    const char* base = pathBasename(guestPath);
+    if (base == nullptr || std::strcmp(base, "particles.bin") != 0) return false;
+    const platform::SwitchSettings& sw = switchPlatformSettings();
+    const platform::SmokeLevel level = sw.smokeLevel;
+    const particles::ParticleEnvMode envMode = resolveActiveParticleEnvMode(sw);
+    if (level == platform::SmokeLevel::Original &&
+        envMode == particles::ParticleEnvMode::DryTarmac) {
+        static std::atomic<int> s_loggedStock{0};
+        if (s_loggedStock.exchange(1, std::memory_order_relaxed) == 0) {
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "particles-substitute", 0, 0,
+                                "level=original env=dry mode=stock-passthrough");
+        }
+        return false;
+    }
+    const int lvlIdx = static_cast<int>(level);
+    const int envIdx = static_cast<int>(envMode);
+    if (lvlIdx < 0 || lvlIdx > 3 || envIdx < 0 || envIdx > 3) return false;
+    const unsigned slot = static_cast<unsigned>(lvlIdx * 4 + envIdx);
+    const uint32_t bit = 1u << slot;
+    char outPath[160]{};
+    formatParticlesCachePath(outPath, sizeof(outPath), level, envMode);
+
+    static std::atomic<uint32_t> s_builtMask{0};
+    static std::atomic<uint32_t> s_okMask{0};
+
+    if ((s_builtMask.load(std::memory_order_acquire) & bit) == 0u) {
+        bool ok = false;
+        particles::PatchStats stats{};
+        size_t outBytes = 0;
+
+        std::FILE* src = (resolution.primary[0] != '\0')
+                             ? std::fopen(resolution.primary, "rb")
+                             : nullptr;
+        if (src == nullptr && resolution.fallback[0] != '\0') {
+            src = std::fopen(resolution.fallback, "rb");
+        }
+        if (src != nullptr) {
+            std::vector<uint8_t> raw;
+            raw.reserve(20480u);
+            uint8_t chunk[1024];
+            size_t got = 0;
+            while ((got = std::fread(chunk, 1, sizeof(chunk), src)) > 0) {
+                raw.insert(raw.end(), chunk, chunk + got);
+                if (raw.size() > 2u * 1024u * 1024u) {
+                    raw.clear();
+                    break;
+                }
+            }
+            std::fclose(src);
+
+            std::vector<uint8_t> patched;
+            if (!raw.empty() &&
+                particles::buildEnhancedParticlesBin(raw.data(), raw.size(),
+                                                     level, patched, &stats, envMode)) {
+                ensureDirectory(kCacheRoot);
+                std::FILE* dst = std::fopen(outPath, "wb");
+                if (dst != nullptr) {
+                    const size_t written =
+                        std::fwrite(patched.data(), 1, patched.size(), dst);
+                    std::fclose(dst);
+                    if (written == patched.size()) {
+                        ok = true;
+                        outBytes = patched.size();
+                        sdStatCacheInvalidate(outPath);
+                    }
+                }
+            }
+        }
+        if (ok) {
+            s_okMask.fetch_or(bit, std::memory_order_release);
+        }
+        s_builtMask.fetch_or(bit, std::memory_order_release);
+
+        char diag[240]{};
+        std::snprintf(diag, sizeof(diag),
+                      "level=%s env=%s ok=%d emitters=%u/%u appearances=%u/%u bytes=%u "
+                      "out=%s",
+                      platform::smokeLevelName(level), particleEnvName(envMode), ok ? 1 : 0,
+                      stats.emittersModified, stats.emittersTotal,
+                      stats.appearancesModified, stats.appearancesTotal,
+                      static_cast<unsigned>(outBytes),
+                      ok ? outPath : "fallback-stock");
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "particles-substitute", slot,
+                            ok ? 1ULL : 0ULL, diag);
+    }
+
+    if ((s_okMask.load(std::memory_order_acquire) & bit) != 0u) {
+        std::snprintf(resolution.primary, sizeof(resolution.primary), "%s",
+                      outPath);
+        resolution.fallback[0] = '\0';
+        resolution.readOnly = true;
+        return true;
+    }
+    return false;
+}
+
+[[gnu::noinline]] bool maybeOptimizeAcTrackPvs(const char* guestPath,
+                                               Resolution& resolution) {
+    if (guestPath == nullptr || gBuildingProfile) {
+        return false;
+    }
+    if (!modManagerTrackOverlayArmed()) {
+        return false;
+    }
+    const char* base = pathBasename(guestPath);
+    if (base == nullptr) {
+        return false;
+    }
+    const size_t baseLen = std::strlen(base);
+    if (baseLen < 4u || std::strcmp(base + baseLen - 4u, ".pvs") != 0) {
+        return false;
+    }
+    const InstalledModInfo* activeTrack = modManagerActiveTrack();
+    if (activeTrack == nullptr || activeTrack->id[0] == '\0' ||
+        activeTrack->rootPath[0] == '\0') {
+        return false;
+    }
+    // Only optimize PVS files resolved from the active AC track mod or its hotfix mount (never stock rr3track:/).
+    if (resolution.primary[0] == '\0' ||
+        std::strncmp(resolution.primary, "rr3track:/", 10) == 0 ||
+        (std::strncmp(resolution.primary, activeTrack->rootPath,
+                      std::strlen(activeTrack->rootPath)) != 0 &&
+         std::strstr(resolution.primary, "/mods/tracks/") == nullptr &&
+         std::strstr(resolution.primary, "/hotfix_mods/tracks/") == nullptr)) {
+        return false;
+    }
+
+    constexpr const char* kPvsCacheDir =
+        "sdmc:/switch/rr3-native-rehost/cache/pvs";
+    char cachePath[320]{};
+    char metaPath[336]{};
+    std::snprintf(cachePath, sizeof(cachePath), "%s/%s_v2.pvs",
+                  kPvsCacheDir, activeTrack->id);
+    std::snprintf(metaPath, sizeof(metaPath), "%s.meta", cachePath);
+
+    // Resolve companion processed/high/hatch.m3g FIRST so cached PVS can be
+    // validated against the source hatch.m3g size and mtime.
+    char m3gPath[0x600]{};
+    char m3gRel[256]{};
+    if (activeTrack->donorFolder[0] != '\0') {
+        std::snprintf(m3gRel, sizeof(m3gRel),
+                      "files/.depot/Tracks/%s/processed/high/hatch.m3g",
+                      activeTrack->donorFolder);
+    } else {
+        std::snprintf(m3gRel, sizeof(m3gRel),
+                      "files/.depot/Tracks/Brands_Hatch/processed/high/hatch.m3g");
+    }
+    if (!modManagerTryResolveOverlay(m3gRel, m3gPath, sizeof(m3gPath)) ||
+        m3gPath[0] == '\0') {
+        std::snprintf(m3gPath, sizeof(m3gPath),
+                      "%s/files/.depot/Tracks/%s/processed/high/hatch.m3g",
+                      activeTrack->rootPath,
+                      activeTrack->donorFolder[0] != '\0'
+                          ? activeTrack->donorFolder
+                          : "Brands_Hatch");
+    }
+    struct stat m3gSt{};
+    const bool haveM3gStat = (::stat(m3gPath, &m3gSt) == 0 && S_ISREG(m3gSt.st_mode));
+    const unsigned long long srcM3gSize =
+        haveM3gStat ? static_cast<unsigned long long>(m3gSt.st_size) : 0ULL;
+    const unsigned long long srcM3gMtime =
+        haveM3gStat ? static_cast<unsigned long long>(m3gSt.st_mtime) : 0ULL;
+    char expectedMeta[96]{};
+    std::snprintf(expectedMeta, sizeof(expectedMeta),
+                  "m3g_size=%llu m3g_mtime=%llu\n", srcM3gSize, srcM3gMtime);
+
+    // Check if a valid, up-to-date cached PVS already exists for this track mod.
+    struct stat st{};
+    if (haveM3gStat && ::stat(cachePath, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 52) {
+        bool metaMatches = false;
+        if (std::FILE* mf = std::fopen(metaPath, "rb")) {
+            char metaBuf[96]{};
+            const size_t mread = std::fread(metaBuf, 1, sizeof(metaBuf) - 1, mf);
+            std::fclose(mf);
+            metaBuf[mread] = '\0';
+            metaMatches = (std::strcmp(metaBuf, expectedMeta) == 0);
+        }
+        if (metaMatches) {
+            std::FILE* cf = std::fopen(cachePath, "rb");
+            if (cf != nullptr) {
+                uint32_t hdr[2]{};
+                const size_t got = std::fread(hdr, 1, sizeof(hdr), cf);
+                std::fclose(cf);
+                if (got == sizeof(hdr) && hdr[0] == 0x0FF1C1A1u && hdr[1] == 2u) {
+                    std::snprintf(resolution.primary, sizeof(resolution.primary),
+                                  "%s", cachePath);
+                    resolution.fallback[0] = '\0';
+                    resolution.readOnly = true;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Track attempts per mod ID (guarded by libnx Mutex) to avoid repeating
+    // expensive rebuilds if a track's PVS is already optimal or unparseable.
+    static Mutex s_pvsOptMutex{};
+    static char s_lastAttemptId[64]{};
+    static unsigned long long s_lastM3gSize = 0;
+    static unsigned long long s_lastM3gMtime = 0;
+    static bool s_lastAttemptUsedCache = false;
+
+    mutexLock(&s_pvsOptMutex);
+    if (std::strcmp(s_lastAttemptId, activeTrack->id) == 0 &&
+        s_lastM3gSize == srcM3gSize &&
+        s_lastM3gMtime == srcM3gMtime) {
+        const bool usedCache = s_lastAttemptUsedCache;
+        mutexUnlock(&s_pvsOptMutex);
+        if (usedCache) {
+            std::snprintf(resolution.primary, sizeof(resolution.primary),
+                          "%s", cachePath);
+            resolution.fallback[0] = '\0';
+            resolution.readOnly = true;
+            return true;
+        }
+        return false;
+    }
+    std::snprintf(s_lastAttemptId, sizeof(s_lastAttemptId), "%s", activeTrack->id);
+    s_lastM3gSize = srcM3gSize;
+    s_lastM3gMtime = srcM3gMtime;
+    s_lastAttemptUsedCache = false;
+    mutexUnlock(&s_pvsOptMutex);
+
+    std::string origPvs;
+    if (!readWholeFile(resolution.primary, origPvs) || origPvs.size() < 52u) {
+        return false;
+    }
+
+    std::string m3gBytes;
+    if (!readWholeFile(m3gPath, m3gBytes) || m3gBytes.size() < 64u) {
+        return false;
+    }
+
+    std::vector<uint8_t> outPvs;
+    ac_pvs::AcPvsOptStats stats{};
+    const bool rebuilt = ac_pvs::optimizeAcTrackPvsBytes(
+        reinterpret_cast<const uint8_t*>(m3gBytes.data()), m3gBytes.size(),
+        reinterpret_cast<const uint8_t*>(origPvs.data()), origPvs.size(),
+        outPvs, &stats);
+
+    char diag[320]{};
+    if (!rebuilt || outPvs.size() < 52u) {
+        std::snprintf(
+            diag, sizeof(diag),
+            "mod=%s rebuilt=0 meshes=%u cells=%u ents=%u cs=%.1f mask=%.2f sc48=%.1f%%",
+            activeTrack->id, stats.meshCount, stats.origCells, stats.origEntries,
+            static_cast<double>(stats.origCellSize),
+            static_cast<double>(stats.origMaskBitsAvg),
+            static_cast<double>(stats.origPctScGe48));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "ac-pvs-opt", 0, 0, diag);
+        return false;
+    }
+
+    ensureDirectory(kCacheRoot);
+    ensureDirectory(kPvsCacheDir);
+    std::string outStr(reinterpret_cast<const char*>(outPvs.data()), outPvs.size());
+    int writeErrno = 0;
+    if (!writeVerifiedCacheFile(cachePath, outStr, writeErrno)) {
+        std::snprintf(diag, sizeof(diag),
+                      "mod=%s rebuilt=1 write_fail errno=%d path=%s",
+                      activeTrack->id, writeErrno, cachePath);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "ac-pvs-opt", 0, 0, diag);
+        return false;
+    }
+    if (std::FILE* mf = std::fopen(metaPath, "wb")) {
+        std::fwrite(expectedMeta, 1, std::strlen(expectedMeta), mf);
+        std::fclose(mf);
+        sdStatCacheInvalidate(metaPath);
+    }
+    sdStatCacheInvalidate(cachePath);
+    mutexLock(&s_pvsOptMutex);
+    if (std::strcmp(s_lastAttemptId, activeTrack->id) == 0 &&
+        s_lastM3gSize == srcM3gSize &&
+        s_lastM3gMtime == srcM3gMtime) {
+        s_lastAttemptUsedCache = true;
+    }
+    mutexUnlock(&s_pvsOptMutex);
+    std::snprintf(resolution.primary, sizeof(resolution.primary), "%s", cachePath);
+    resolution.fallback[0] = '\0';
+    resolution.readOnly = true;
+
+    std::snprintf(
+        diag, sizeof(diag),
+        "mod=%s rebuilt=1 meshes=%u cells=%u->%u ents=%u->%u bytes=%u->%u "
+        "cs=%.1f->%.1f mask=%.2f->%.2f sc48=%.1f%%->%.1f%%",
+        activeTrack->id, stats.meshCount, stats.origCells, stats.newCells,
+        stats.origEntries, stats.newEntries, stats.origBytes, stats.newBytes,
+        static_cast<double>(stats.origCellSize),
+        static_cast<double>(stats.newCellSize),
+        static_cast<double>(stats.origMaskBitsAvg),
+        static_cast<double>(stats.newMaskBitsAvg),
+        static_cast<double>(stats.origPctScGe48),
+        static_cast<double>(stats.newPctScGe48));
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "ac-pvs-opt", stats.newCells, stats.newBytes, diag);
+    return true;
 }
 
 void buildDeviceProfileFromSettings() {
@@ -10057,6 +11331,75 @@ bool bionicDirentLayoutSelfTest() {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "hd-vehicles-pack", 0, 2, "loose=1");
     }
+
+    // Optional HD Tracks Pack (guardrails, catchfences, walls, signs, grandstands)
+    for (size_t i = 0; i < kHdTrackVolumeCount; ++i) {
+        gHdTracksMounted[i] = false;
+    }
+    gHdTracksAnyMounted = false;
+    gHdTracksLoose = false;
+    for (size_t i = 0; i < kHdTrackVolumeCount; ++i) {
+        const auto& spec = kHdTrackVolumes[i];
+        if (!pathExists(spec.path)) {
+            continue;
+        }
+        const Result rc = romfsMountFromFsdev(spec.path, 0, spec.device);
+        if (R_SUCCEEDED(rc)) {
+            gHdTracksMounted[i] = true;
+            gHdTracksAnyMounted = true;
+        }
+        char diag[192];
+        std::snprintf(diag, sizeof(diag),
+                      "dev=%s romfs=%d rc=0x%08x path=%s", spec.device,
+                      gHdTracksMounted[i] ? 1 : 0, static_cast<unsigned>(rc),
+                      spec.path);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-tracks-pack", static_cast<uint32_t>(i),
+                            gHdTracksMounted[i] ? 1 : 0, diag);
+    }
+    std::snprintf(looseDir, sizeof(looseDir), "%s/files/.depot/Tracks",
+                  kHdTracksLooseRoot);
+    if (pathExists(looseDir)) {
+        gHdTracksLoose = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-tracks-pack", 0, 2, "loose=1");
+    }
+
+    // Optional HD 3D Models Pack (PN-Triangle curved-subdivided LOD-A .m3g meshes)
+    for (size_t i = 0; i < kHdModelVolumeCount; ++i) {
+        gHdModelsMounted[i] = false;
+    }
+    gHdModelsAnyMounted = false;
+    gHdModelsLoose = false;
+    for (size_t i = 0; i < kHdModelVolumeCount; ++i) {
+        const auto& spec = kHdModelVolumes[i];
+        if (!pathExists(spec.path)) {
+            continue;
+        }
+        const Result rc = romfsMountFromFsdev(spec.path, 0, spec.device);
+        if (R_SUCCEEDED(rc)) {
+            gHdModelsMounted[i] = true;
+            gHdModelsAnyMounted = true;
+        }
+        char diag[192];
+        std::snprintf(diag, sizeof(diag),
+                      "dev=%s romfs=%d rc=0x%08x path=%s", spec.device,
+                      gHdModelsMounted[i] ? 1 : 0, static_cast<unsigned>(rc),
+                      spec.path);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-models-pack", static_cast<uint32_t>(i),
+                            gHdModelsMounted[i] ? 1 : 0, diag);
+    }
+    char looseModelUpper[0x300]{};
+    std::snprintf(looseDir, sizeof(looseDir), "%s/files/.depot/vehicles",
+                  kHdModelsLooseRoot);
+    std::snprintf(looseModelUpper, sizeof(looseModelUpper),
+                  "%s/files/.depot/Vehicles", kHdModelsLooseRoot);
+    if (pathExists(looseDir) || pathExists(looseModelUpper)) {
+        gHdModelsLoose = true;
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "hd-models-pack", 0, 2, "loose=1");
+    }
 }
 
 ExternalDataStatus mountExternalData() {
@@ -10068,6 +11411,7 @@ ExternalDataStatus mountExternalData() {
     gStatus.saveReady = ensureWritableRoots();
     gStatus.cacheReady = gStatus.saveReady;
     fsTrace("[rr3fs] writable roots checked\n");
+    loadEditsBinOverlay();
 
     char looseSentinel[0x400]{};
     std::snprintf(looseSentinel, sizeof(looseSentinel),
@@ -10083,7 +11427,53 @@ ExternalDataStatus mountExternalData() {
         mountOptionalHdVehiclesPack();
         return gStatus;
     }
-    if (pathExists(looseSentinel)) {
+    // Prefer embedded modular/unified NSP RomFS + mounted AOC DLCs BEFORE checking
+    // legacy loose SD files/, so upgrading players with leftover old SD files never
+    // accidentally shadow their new NSP data (unless debug-force-loose.flag is set).
+    aocMountsInit();
+
+    char embeddedSentinel[0x400]{};
+    std::snprintf(embeddedSentinel, sizeof(embeddedSentinel),
+                  "%s/files/.depot/langs.utf8", kEmbeddedDataRoot);
+    if (pathExists(embeddedSentinel)) {
+        fsTrace("[rr3fs] unified/modular nsp romfs data detected\n");
+        constexpr const char* kEmbeddedChecks[] = {
+            "files/.depot/gui_assets/2048x1536",
+            "files/.depot/gui_assets/960x640",
+            "files/.depot/Tracks/Menu",
+            "files/.depot/vehicles/2013_bentley_cgtspeed",
+            "files/.depot/vehicles/2018_porsche_911_gt2_rs",
+            "files/.depot/vehicles/2024_toyota_yaris_wrc",
+        };
+        unsigned okCount = 1;
+        for (const char* relative : kEmbeddedChecks) {
+            char check[0x500]{};
+            std::snprintf(check, sizeof(check), "%s/%s",
+                          aocResolveEmbeddedDataRoot(relative), relative);
+            if (pathExists(check)) ++okCount;
+        }
+        if (okCount == kExternalDataVolumeCount) {
+            gUnifiedRomfsData = true;
+            gStatus.mountedVolumes = kExternalDataVolumeCount;
+            gStatus.ready = gStatus.saveReady && gStatus.cacheReady;
+            gStatus.error[0] = '\0';
+            for (size_t i = 0; i < kExternalDataVolumeCount; ++i) {
+                gStatus.volumeResults[i] = 0;
+            }
+            char det[160]{};
+            std::snprintf(det, sizeof(det),
+                          "mounted=7/7 root=romfs:/rr3data aoc_mounts=%d sd_volumes=skipped",
+                          aocMountedCount());
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "unified-nsp-romfs", 0, okCount, det);
+            // Always mount optional SD card HD packs (hd-vehicles*.romfs / hd-tracks.romfs /
+            // hd-models*.romfs / loose data/hd-vehicles/) even in Unified/Modular NSP mode so
+            // external 2K texture packs ALWAYS override cleanly!
+            mountOptionalHdVehiclesPack();
+        }
+    }
+
+    if (!gUnifiedRomfsData && pathExists(looseSentinel)) {
         fsTrace("[rr3fs] loose scan begin\n");
         constexpr const char* kLooseChecks[] = {
             "files/.depot/gui_assets/2048x1536",
@@ -10113,33 +11503,35 @@ ExternalDataStatus mountExternalData() {
         return gStatus;
     }
 
-    for (size_t index = 0; index < kExternalDataVolumeCount; ++index) {
-        fsTrace("[rr3fs] volume mount call\n");
-        char path[0x400]{};
-        std::snprintf(path, sizeof(path), "%s/%s", kDataBase, kVolumes[index].file);
-        gStatus.volumeResults[index] =
-            romfsMountFromFsdev(path, 0, kVolumes[index].device);
-        if (R_SUCCEEDED(gStatus.volumeResults[index])) {
-            gMounted[index] = true;
-            if (pathExists(kVolumes[index].sentinel)) {
-                ++gStatus.mountedVolumes;
+    if (!gUnifiedRomfsData) {
+        for (size_t index = 0; index < kExternalDataVolumeCount; ++index) {
+            fsTrace("[rr3fs] volume mount call\n");
+            char path[0x400]{};
+            std::snprintf(path, sizeof(path), "%s/%s", kDataBase, kVolumes[index].file);
+            gStatus.volumeResults[index] =
+                romfsMountFromFsdev(path, 0, kVolumes[index].device);
+            if (R_SUCCEEDED(gStatus.volumeResults[index])) {
+                gMounted[index] = true;
+                if (pathExists(kVolumes[index].sentinel)) {
+                    ++gStatus.mountedVolumes;
+                }
+                else {
+                    std::snprintf(gStatus.error, sizeof(gStatus.error),
+                                  "volume %s mounted but sentinel is missing",
+                                  kVolumes[index].file);
+                }
             }
-            else {
+            else if (gStatus.error[0] == '\0') {
                 std::snprintf(gStatus.error, sizeof(gStatus.error),
-                              "volume %s mounted but sentinel is missing",
-                              kVolumes[index].file);
+                              "could not mount %s (0x%08x)", kVolumes[index].file,
+                              gStatus.volumeResults[index]);
             }
         }
-        else if (gStatus.error[0] == '\0') {
-            std::snprintf(gStatus.error, sizeof(gStatus.error),
-                          "could not mount %s (0x%08x)", kVolumes[index].file,
-                          gStatus.volumeResults[index]);
-        }
+        gStatus.ready = gStatus.mountedVolumes == kExternalDataVolumeCount &&
+            gStatus.saveReady && gStatus.cacheReady;
+        if (gStatus.ready) gStatus.error[0] = '\0';
+        mountOptionalHdVehiclesPack();
     }
-    gStatus.ready = gStatus.mountedVolumes == kExternalDataVolumeCount &&
-        gStatus.saveReady && gStatus.cacheReady;
-    if (gStatus.ready) gStatus.error[0] = '\0';
-    mountOptionalHdVehiclesPack();
     // Volumes are mounted, so the resolver can now be exercised for real.
     // One bounded line, once per process. Loose mode returns above and skips it.
     logApkResReachabilityOnce();
@@ -10288,6 +11680,24 @@ ExternalDataStatus mountExternalData() {
 }
 
 void unmountExternalData() {
+    unloadEditsBinOverlay();
+    gUnifiedRomfsData = false;
+    for (size_t i = kHdModelVolumeCount; i-- > 0;) {
+        if (gHdModelsMounted[i]) {
+            romfsUnmount(kHdModelVolumes[i].device);
+            gHdModelsMounted[i] = false;
+        }
+    }
+    gHdModelsAnyMounted = false;
+    gHdModelsLoose = false;
+    for (size_t i = kHdTrackVolumeCount; i-- > 0;) {
+        if (gHdTracksMounted[i]) {
+            romfsUnmount(kHdTrackVolumes[i].device);
+            gHdTracksMounted[i] = false;
+        }
+    }
+    gHdTracksAnyMounted = false;
+    gHdTracksLoose = false;
     for (size_t i = kHdVehicleVolumeCount; i-- > 0;) {
         if (gHdVehiclesMounted[i]) {
             romfsUnmount(kHdVehicleVolumes[i].device);
@@ -10305,7 +11715,19 @@ void unmountExternalData() {
 }
 
 bool hdVehiclesPackMounted() {
-    return gHdVehiclesAnyMounted || gHdVehiclesLoose;
+    return gUnifiedRomfsData || gHdVehiclesAnyMounted || gHdVehiclesLoose;
+}
+
+bool hdTracksPackMounted() {
+    return gUnifiedRomfsData || gHdTracksAnyMounted || gHdTracksLoose;
+}
+
+bool hdModelsPackMounted() {
+    return gUnifiedRomfsData || gHdModelsAnyMounted || gHdModelsLoose;
+}
+
+bool unifiedRomfsData() {
+    return gUnifiedRomfsData;
 }
 
 const ExternalDataStatus& externalDataStatus() { return gStatus; }
@@ -10345,13 +11767,41 @@ uint64_t guestFilesystemSelfTest() {
         // otherwise survive into the first one.
         value = {};
     }
+    const char* expCore = gUnifiedRomfsData
+        ? "romfs:/rr3data/files/.depot/langs.utf8"
+        : "rr3core:/files/.depot/langs.utf8";
+    const char* expGui0 = gUnifiedRomfsData
+        ? "romfs:/rr3data/files/.depot/gui_assets/2048x1536/"
+        : "rr3gui0:/files/.depot/gui_assets/2048x1536/";
+    const char* expGui1 = gUnifiedRomfsData
+        ? "romfs:/rr3data/files/.depot/gui_assets/960x640/"
+        : "rr3gui1:/files/.depot/gui_assets/960x640/";
+    char expTrackBuf[96]{};
+    char expVeh0Buf[96]{};
+    char expVeh1Buf[96]{};
+    char expVeh2Buf[96]{};
+    if (gUnifiedRomfsData) {
+        std::snprintf(expTrackBuf, sizeof(expTrackBuf), "%s/files/.depot/Tracks/",
+                      aocResolveEmbeddedDataRoot("files/.depot/Tracks/Menu"));
+        std::snprintf(expVeh0Buf, sizeof(expVeh0Buf), "%s/files/.depot/vehicles/",
+                      aocResolveEmbeddedDataRoot("files/.depot/vehicles/2013_bentley_cgtspeed/a"));
+        std::snprintf(expVeh1Buf, sizeof(expVeh1Buf), "%s/files/.depot/vehicles/",
+                      aocResolveEmbeddedDataRoot("files/.depot/vehicles/2018_porsche_911_gt2_rs/a"));
+        std::snprintf(expVeh2Buf, sizeof(expVeh2Buf), "%s/files/.depot/vehicles/",
+                      aocResolveEmbeddedDataRoot("files/.depot/vehicles/2024_toyota_yaris_wrc/a"));
+    }
+    const char* expTrack = gUnifiedRomfsData ? expTrackBuf : "rr3track:/";
+    const char* expVeh0 = gUnifiedRomfsData ? expVeh0Buf : "rr3veh0:/";
+    const char* expVeh1 = gUnifiedRomfsData ? expVeh1Buf : "rr3veh1:/";
+    const char* expVeh2 = gUnifiedRomfsData ? expVeh2Buf : "rr3veh2:/";
+
     if (resolvePath("/storage/emulated/0/Android/data/com.ea.games.r3_row/files/.depot/langs.utf8", false, value) &&
-        std::strcmp(value.primary, "rr3core:/files/.depot/langs.utf8") == 0) bits |= 1;
+        std::strcmp(value.primary, expCore) == 0) bits |= 1;
     value = {};
     if (resolvePath(".depot/gui_assets/2048x1536/probe.bin", false, value) &&
         // THE VOLUME'S COPY IS THE PRIMARY: it is the file the guest's own
         // runtime read serves and the file the port publishes the digest of.
-        startsWith(value.primary, "rr3gui0:/files/.depot/gui_assets/2048x1536/") &&
+        startsWith(value.primary, expGui0) &&
         // AND THE CARD'S INSTALLED COPY IS THE FALLBACK, for the assets the
         // volumes do not ship (the live weekly-event tree).
         startsWith(value.fallback, "sdmc:/switch/rr3-native-rehost/.depot/assets_2048x1536/")) {
@@ -10377,12 +11827,12 @@ uint64_t guestFilesystemSelfTest() {
     // assets, which no volume ships.
     bool spellingsMeet = false;
     if (resolvePath(".depot/gui_assets/960x640/probe.bin", false, value) &&
-        startsWith(value.primary, "rr3gui1:/files/.depot/gui_assets/960x640/") &&
+        startsWith(value.primary, expGui1) &&
         startsWith(value.fallback, "sdmc:/switch/rr3-native-rehost/.depot/assets_960x640/")) {
         Resolution alias{};
         if (resolvePath(".depot/assets_960x640/probe.bin", false, alias) &&
             // THE SAME FILE, from the other spelling.
-            startsWith(alias.primary, "rr3gui1:/files/.depot/gui_assets/960x640/") &&
+            startsWith(alias.primary, expGui1) &&
             startsWith(alias.fallback, "sdmc:/switch/rr3-native-rehost/.depot/assets_960x640/")) {
             spellingsMeet = true;
         }
@@ -10421,16 +11871,16 @@ uint64_t guestFilesystemSelfTest() {
     }
     value = {};
     if (resolvePath("Tracks/Menu/processed/menu_transition.banim", false, value) &&
-        startsWith(value.primary, "rr3track:/")) bits |= 8;
+        startsWith(value.primary, expTrack)) bits |= 8;
     value = {};
     if (resolvePath("vehicles/2013_bentley_cgtspeed/a", false, value) &&
-        startsWith(value.primary, "rr3veh0:/")) bits |= 16;
+        startsWith(value.primary, expVeh0)) bits |= 16;
     value = {};
     if (resolvePath("vehicles/2018_porsche_911_gt2_rs/a", false, value) &&
-        startsWith(value.primary, "rr3veh1:/")) bits |= 32;
+        startsWith(value.primary, expVeh1)) bits |= 32;
     value = {};
     if (resolvePath("vehicles/2024_toyota_yaris_wrc/a", false, value) &&
-        startsWith(value.primary, "rr3veh2:/")) bits |= 64;
+        startsWith(value.primary, expVeh2)) bits |= 64;
     value = {};
     if (resolvePath("/data/data/com.ea.games.r3_row/files/doc/profile", true, value) &&
         startsWith(value.primary, kSaveRoot)) bits |= 128;
@@ -10470,7 +11920,9 @@ uint64_t guestFilesystemSelfTest() {
         char saveBak[0x200];
         std::snprintf(saveBak, sizeof(saveBak), "%s/.depot/sv.2.dat.bak", kAppRoot);
         if (resolvePath(saveBak, true, value) &&
-            std::strncmp(value.primary, "rr3", 3) != 0) bits |= 4096;
+            std::strncmp(value.primary, "rr3", 3) != 0 &&
+            std::strncmp(value.primary, "romfs:", 6) != 0 &&
+            std::strncmp(value.primary, "aoc", 3) != 0) bits |= 4096;
     }
     value = {};
     if (resolvePath("/dev/null", true, value) &&
@@ -10675,6 +12127,7 @@ std::FILE* guestFopen(const char* path, const char* mode) {
     const char* served = nullptr;
     if (writing) {
         sdStatCacheInvalidate(resolution.primary);
+        bulkCacheInvalidate(resolution.primary);
         file = std::fopen(resolution.primary, mode);
         served = (file != nullptr) ? resolution.primary : nullptr;
         if (file != nullptr) {
@@ -10727,7 +12180,8 @@ std::FILE* guestFopen(const char* path, const char* mode) {
                 errno = ENOENT;
                 return -1;
             }
-            if (!probeAstStream(path, candidate, mode, &file) &&
+            if (!editsBinOpenPatchedStream(path, candidate, &file) &&
+                !probeAstStream(path, candidate, mode, &file) &&
                 !bulkOpenFile(candidate, mode, &file)) {
                 file = std::fopen(candidate, mode);
                 if (file != nullptr) {
@@ -10743,6 +12197,9 @@ std::FILE* guestFopen(const char* path, const char* mode) {
             std::snprintf(servedPath, sizeof(servedPath), "%s", candidate);
             return 0;
         });
+        if (file == nullptr && editsBinOpenReplacementStream(path, &file)) {
+            std::snprintf(servedPath, sizeof(servedPath), "%s", path ? path : "");
+        }
         if (file != nullptr) served = servedPath;
         // THE DIGEST OF THE BYTES THE GUEST WILL READ ON THIS STREAM.
         //
@@ -10873,6 +12330,7 @@ int guestOpen(const char* path, int flags, ...) {
     int fd = -1;
     if (writing) {
         sdStatCacheInvalidate(resolution.primary);
+        bulkCacheInvalidate(resolution.primary);
         fd = (flags & O_CREAT) != 0
             ? ::open(resolution.primary, flags, mode)
             : ::open(resolution.primary, flags);
@@ -11387,6 +12845,16 @@ int guestFstat(int fd, void* guestOutput) {
         errno = EFAULT;
         return -1;
     }
+#ifdef __SWITCH__
+    if (gEditsBinActive.load(std::memory_order_acquire)) {
+        char fdPath[256]{};
+        size_t repSize = 0;
+        if (bionicLookupOpenedFdPath(fd, fdPath, sizeof(fdPath)) &&
+            gEditsBin.findReplacement(fdPath, nullptr, &repSize)) {
+            host.st_size = static_cast<off_t>(repSize);
+        }
+    }
+#endif
     writeBionicStat(host, guestOutput);
     return 0;
 }
@@ -11452,8 +12920,21 @@ int guestStat(const char* path, struct stat* output) {
     // rather than written there directly. Passing `output` straight to ::stat
     // is what put st_atim.tv_nsec where the guest reads its file size.
     struct stat host{};
-    const int rc = withVehicleLiveryReadFallback(resolution, path, "stat",
+    int rc = withVehicleLiveryReadFallback(resolution, path, "stat",
         [&host](const char* candidate) { return cachedRomfsStat(candidate, &host); });
+    if (gEditsBinActive.load(std::memory_order_acquire)) {
+        size_t repSize = 0;
+        if (gEditsBin.findReplacement(path, nullptr, &repSize) ||
+            gEditsBin.findReplacement(resolution.primary, nullptr, &repSize)) {
+            if (rc != 0) {
+                host = {};
+                host.st_mode = S_IFREG | 0444;
+                host.st_nlink = 1;
+                rc = 0;
+            }
+            host.st_size = static_cast<off_t>(repSize);
+        }
+    }
     const bool ok = rc == 0 && output != nullptr;
     if (ok) {
         writeBionicStat(host, output);
@@ -11565,15 +13046,15 @@ DIR* guestOpendir(const char* path) {
         }
         return nullptr;
     }
+    const char* openedPath = resolution.primary;
     DIR* directory = ::opendir(resolution.primary);
     if (directory == nullptr && errno == ENOENT && resolution.fallback[0] != '\0') {
         directory = ::opendir(resolution.fallback);
+        if (directory != nullptr) {
+            openedPath = resolution.fallback;
+        }
     }
     if (isAssetListPath(path)) {
-        // A directory request is a request too: the guest can find its asset
-        // lists by listing a directory instead of naming a file, and this is
-        // the only path-taking entry point that does not go through
-        // withReadFallback.
         logAssetListRequest(path, resolution, false,
                             directory != nullptr ? 0 : -1,
                             directory != nullptr ? 0 : errno);
@@ -11584,27 +13065,41 @@ DIR* guestOpendir(const char* path) {
                                 directory != nullptr ? "opendir-ok" : "opendir-fail",
                                 0,
                                 static_cast<unsigned long long>(directory != nullptr ? 0 : errno),
-                                resolution.primary);
+                                openedPath);
         }
-        if (directory != nullptr) {
-            static char s_lastGuiDir[0x400]{};
-            std::snprintf(s_lastGuiDir, sizeof(s_lastGuiDir), "%.1000s", resolution.primary);
-            g_lastOpendirPath = s_lastGuiDir;
-            // Only the bare gui_assets root, not 960x640 itself.
-            const char* leaf = resolution.primary;
-            const char* slash = nullptr;
-            for (const char* p = resolution.primary; *p; ++p) {
-                if (*p == '/') slash = p;
+    }
+    if (directory != nullptr) {
+        const char* leaf = openedPath;
+        const char* slash = nullptr;
+        for (const char* p = openedPath; *p; ++p) {
+            if (*p == '/') slash = p;
+        }
+        if (slash != nullptr) leaf = slash + 1;
+        const bool isGuiAssetsRoot =
+            (path != nullptr && std::strstr(path, "gui") != nullptr &&
+             leaf != nullptr && std::strcmp(leaf, "gui_assets") == 0);
+        mutexLock(&s_dirStateMutex);
+        DirListingState* slot = findDirStateLocked(directory);
+        if (slot == nullptr) {
+            for (DirListingState& cand : g_dirStates) {
+                if (cand.dir == nullptr) {
+                    slot = &cand;
+                    break;
+                }
             }
-            if (slash != nullptr) leaf = slash + 1;
-            // Only the bare gui_assets root, not 960x640 itself.
-            g_injectGui2048 = (leaf != nullptr &&
-                               std::strcmp(leaf, "gui_assets") == 0);
-            g_injectIndex = 0;
-            g_guiListingChildren[0] = '\0';
-            g_guiListingInjected[0] = '\0';
-            g_guiListingOpen = g_injectGui2048;
         }
+        if (slot == nullptr) {
+            slot = &g_dirStates[g_dirStateNext];
+            g_dirStateNext = (g_dirStateNext + 1) % kDirStateSlots;
+        }
+        slot->dir = directory;
+        std::snprintf(slot->path, sizeof(slot->path), "%.1000s", openedPath);
+        slot->injectGui2048 = isGuiAssetsRoot;
+        slot->injectIndex = 0;
+        slot->guiListingOpen = isGuiAssetsRoot;
+        slot->guiListingChildren[0] = '\0';
+        slot->guiListingInjected[0] = '\0';
+        mutexUnlock(&s_dirStateMutex);
     }
     return directory;
 }
@@ -11613,144 +13108,101 @@ void* guestReaddir(DIR* directory) {
     ScopedFsTimer fsTimer;
     gResolveApi = "guestReaddir";
     struct dirent* entry = ::readdir(directory);
-    if (entry != nullptr && g_injectGui2048 && entry->d_name[0] != '\0') {
-        noteGuiListingChild(entry->d_name);
+    struct dirent localCopy{};
+    bool haveEntry = false;
+    bool injected2048 = false;
+    bool logListing = false;
+    char dirPath[0x400]{};
+    char listChildren[512]{};
+    char listInjected[64]{};
+
+    mutexLock(&s_dirStateMutex);
+    DirListingState* state = findDirStateLocked(directory);
+    if (state != nullptr) {
+        std::snprintf(dirPath, sizeof(dirPath), "%s", state->path);
     }
-    // THE INJECTION: 2048x1536 ONLY.
-    //
-    // WHY 2048x1536 AND NOT 1280x720. 2048x1536 is the one resolution the
-    // SD volume (rr3gui1) does not list: it lives on the HD volume
-    // (rr3gui0), and AndroidHigh.plist selects High -> 2048x1536, so the
-    // guest has to be able to SEE it. That reason is unchanged by anything
-    // below, so the injection stays.
-    //
-    // WHY 1280x720 IS GONE. It was injected because "1280x720 is the Switch
-    // panel size", and the guest runs at 1280x720 -- but a folder the port
-    // invents is a folder the volumes do not ship, and the guest's own
-    // banner then shows what that costs. MEASURED on the baseline run
-    // (archive 20261023-175553-eden-vptr, guest-view.log L2236-L2242), the
-    // guest printed:
-    //
-    //     Res order:
-    //     (1280.000000, 720.000000) - 1.777778 - gui_assets/1280x720/
-    //     (960.000000, 640.000000)   - 1.500000 - gui_assets/960x640/
-    //     (480.000000, 320.000000)   - 1.500000 - gui_assets/480x320/
-    //
-    // and it then asked for THAT tree's texture leaves:
-    //
-    //     .depot/gui_assets/1280x720/splash/sprites_0.dxt.dds.z   rc=-1
-    //     .depot/gui_assets/1280x720/splash/sprites_0.etc.dds.z   rc=-1
-    //     ... 108 such requests, 0 of them served.
-    //
-    // The reason it asked for ".dxt.dds.z" and not ".rgb.pvr.z" is that the
-    // guest has NO published leaf name for 1280x720: the base asset list
-    // names 8,472 gui_assets files and NOT ONE of them is under 1280x720
-    // (MEASURED on the card, cache/asset_list_base.txtCache.txt). So the
-    // guest falls back to probing the texture formats its GL stack claims
-    // (S3TC + ETC1, no PVRTC), and every one of those probes misses,
-    // because the volumes ship .rgb.pvr.z and .rgb.pvr.z is not in the
-    // probe list.
-    //
-    // The entry is not the current resolution by itself. MEASURED in the
-    // archives from BEFORE the bionic-dirent fix (20261021-165605-eden-
-    // assetalias and its three neighbours): the guest printed
-    //
-    //     Res order:
-    //     share) Current res: 1280, 720
-    //     original [2] (960.000000, 640.000000) - 1.500000
-    //
-    // -- an EMPTY "Res order:" next to a printed current resolution. The
-    // "Res order:" list is therefore built OUT OF THE LISTING, and the
-    // 1280x720 entry in it was this injection and nothing else.
-    //
-    // WITHOUT THE ENTRY the guest's own table takes over, and it already
-    // ranks the resolution the volumes ship first ("actual [2] (960.000000,
-    // 640.000000)"), so the guest reads the 960x640 tree and takes its leaf
-    // names from the atlas it finds there (texture_formats=".rgb.pvr") --
-    // the names the volumes actually ship.
-    //
-    // The resolution ALIAS is untouched: rewriteGuiResolutionPath() still
-    // answers a guest path that names 1280x720 (or 1024x768, 768x576,
-    // 1920x1080, 1080p, 720p) from the 960x640 tree, so a guest that asks
-    // for 1280x720 ANYWAY still gets served.
-    //
-    // AND THE INJECTION NO LONGER DUPLICATES A REAL ENTRY: it adds
-    // 2048x1536 only when the listing does not already contain it (the core
-    // tree really does ship one, and the baseline run showed it twice:
-    // guest-view.log L2228 and L2232).
-    if (entry == nullptr && g_injectIndex < 1 &&
-        g_lastOpendirPath != nullptr &&
-        std::strstr(g_lastOpendirPath, "gui_assets") != nullptr) {
-        if (!g_injectGui2048 || guiListingHasChild("2048x1536")) {
-            g_injectIndex = 1;
-            entry = nullptr;
+    if (entry != nullptr) {
+        localCopy = *entry;
+        haveEntry = true;
+        if (state != nullptr && state->injectGui2048 && localCopy.d_name[0] != '\0') {
+            noteDirListingChild(state->guiListingChildren,
+                                sizeof(state->guiListingChildren),
+                                localCopy.d_name);
         }
-        else {
-            ++g_injectIndex;
-            std::memset(&g_fakeGuiEntry, 0, sizeof(g_fakeGuiEntry));
-            std::strcpy(g_fakeGuiEntry.d_name, "2048x1536");
-            g_fakeGuiEntry.d_type = DT_DIR;
-            std::snprintf(g_guiListingInjected, sizeof(g_guiListingInjected),
+    } else if (state != nullptr && state->injectIndex < 1 &&
+               std::strstr(state->path, "gui_assets") != nullptr) {
+        if (!state->injectGui2048 ||
+            dirListingHasChild(state->guiListingChildren, "2048x1536")) {
+            state->injectIndex = 1;
+        } else {
+            ++state->injectIndex;
+            std::memset(&localCopy, 0, sizeof(localCopy));
+            std::strcpy(localCopy.d_name, "2048x1536");
+            localCopy.d_type = DT_DIR;
+            std::snprintf(state->guiListingInjected, sizeof(state->guiListingInjected),
                           "2048x1536");
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "readdir-inject", 0,
-                                static_cast<unsigned long long>(DT_DIR),
-                                "2048x1536");
-            entry = &g_fakeGuiEntry;
+            haveEntry = true;
+            injected2048 = true;
         }
     }
-    if (entry == nullptr) {
-        // The listing is over. Say what it contained, once, so the next run
-        // can read the resolution the guest was able to choose from without
-        // having to reconstruct it from the readdir lines.
-        logGuiAssetsListing();
+    if (!haveEntry && state != nullptr) {
+        if (state->guiListingOpen) {
+            state->guiListingOpen = false;
+            logListing = true;
+            std::snprintf(listChildren, sizeof(listChildren), "%s",
+                          state->guiListingChildren);
+            std::snprintf(listInjected, sizeof(listInjected), "%s",
+                          state->guiListingInjected);
+        }
+        state->dir = nullptr;
+    }
+    mutexUnlock(&s_dirStateMutex);
+
+    if (injected2048) {
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "readdir-inject", 0,
+                            static_cast<unsigned long long>(DT_DIR),
+                            "2048x1536");
+    }
+    if (!haveEntry) {
+        if (logListing) {
+            logGuiAssetsListingSnapshot(dirPath, listChildren, listInjected);
+        }
         return nullptr;
     }
-    if (entry->d_name[0] != '\0') {
-        static unsigned s_readdirLog = 0;
-        // RomFS may report DT_UNKNOWN; guests that filter DT_DIR then skip
-        // every child. Recover type via stat on the last gui opendir path.
-        //
-        // NOTE: the recovery writes the HOST's d_type, at the host's offset
-        // 0x08. That is the right place for the host's layout, and the
-        // conversion below copies it to the guest's offset 0x12. Recovering
-        // it into the guest's offset without converting would have been the
-        // same mistake the whole conversion exists to fix.
-        if (entry->d_type == DT_UNKNOWN && g_lastOpendirPath != nullptr) {
+    if (localCopy.d_name[0] != '\0') {
+        static std::atomic<unsigned> s_readdirLog{0};
+        if (localCopy.d_type == DT_UNKNOWN && dirPath[0] != '\0') {
             char full[0x480]{};
-            std::snprintf(full, sizeof(full), "%s/%s", g_lastOpendirPath,
-                          entry->d_name);
-            struct stat info {};
+            std::snprintf(full, sizeof(full), "%s/%s", dirPath, localCopy.d_name);
+            struct stat info{};
             if (::stat(full, &info) == 0) {
-                entry->d_type = S_ISDIR(info.st_mode) ? DT_DIR
+                localCopy.d_type = S_ISDIR(info.st_mode) ? DT_DIR
                     : S_ISREG(info.st_mode) ? DT_REG : DT_UNKNOWN;
             }
         }
-        if (s_readdirLog < 200) {
-            ++s_readdirLog;
-            const bool guiDir = g_lastOpendirPath != nullptr &&
-                std::strstr(g_lastOpendirPath, "gui_assets") != nullptr;
-            if (guiDir || s_readdirLog <= 8) {
-                // The numbers logged here are the ones the GUEST will read:
-                // the converted d_type and the converted d_name.
-                BionicDirent converted{};
-                writeBionicDirent(*entry, converted);
-                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                    guiDir ? "readdir-gui" : "readdir",
-                                    s_readdirLog,
-                                    static_cast<unsigned long long>(converted.d_type),
-                                    converted.d_name);
+        const unsigned prevLog = s_readdirLog.load(std::memory_order_relaxed);
+        if (prevLog < 200u) {
+            const unsigned curLog = s_readdirLog.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (curLog <= 200u) {
+                const bool guiDir = dirPath[0] != '\0' &&
+                    std::strstr(dirPath, "gui_assets") != nullptr;
+                if (guiDir || curLog <= 8u) {
+                    BionicDirent converted{};
+                    writeBionicDirent(localCopy, converted);
+                    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                        guiDir ? "readdir-gui" : "readdir",
+                                        curLog,
+                                        static_cast<unsigned long long>(converted.d_type),
+                                        converted.d_name);
+                }
             }
         }
     }
-    // Publish the entry in BIONIC's layout. The guest reads d_type at 0x12
-    // and d_name at 0x13; the host's entry has d_type at 0x08 and d_name at
-    // 0x09, so handing the host's pointer over would have made every entry
-    // invisible to the guest. See the BionicDirent comment above.
     BionicDirent& slot =
         g_bionicDirentPool[g_bionicDirentNext.fetch_add(1, std::memory_order_relaxed) %
                            kBionicDirentPoolSize];
-    writeBionicDirent(*entry, slot);
+    writeBionicDirent(localCopy, slot);
     return &slot;
 }
 
@@ -11792,6 +13244,7 @@ int guestRemove(const char* path) {
     Resolution resolution{};
     if (!resolvePath(path, true, resolution) || rejectReadOnlyWrite(resolution, true)) return -1;
     sdStatCacheInvalidate(resolution.primary);
+    bulkCacheInvalidate(resolution.primary);
     return ::remove(resolution.primary);
 }
 
@@ -11829,9 +13282,45 @@ int guestRename(const char* oldPath, const char* newPath) {
     // card -- and the ".ast" rule in resolvePath() has already made the OLD
     // path the card's own ".ast", the very file the guest wrote. So ::rename
     // moves THAT file, and never tries to rename a read-only volume path.
+    // libnx fsdev ::rename fails with EEXIST if the destination already exists.
+    // When source != destination and destination exists, safely rotate destination
+    // to a temporary .rr3bak (falling back to ::remove), rename src -> dest, then
+    // remove .rr3bak on success or restore .rr3bak on failure.
     sdStatCacheInvalidate(oldResolution.primary);
     sdStatCacheInvalidate(newResolution.primary);
-    const int rc = ::rename(oldResolution.primary, newResolution.primary);
+    bulkCacheInvalidate(oldResolution.primary);
+    bulkCacheInvalidate(newResolution.primary);
+    int rc = 0;
+    if (std::strcmp(oldResolution.primary, newResolution.primary) == 0) {
+        struct stat sameSt{};
+        rc = (::stat(oldResolution.primary, &sameSt) == 0) ? 0 : -1;
+    } else {
+        char bakPath[0x640]{};
+        bool movedToBak = false;
+        struct stat dstSt{};
+        if (::stat(newResolution.primary, &dstSt) == 0) {
+            std::snprintf(bakPath, sizeof(bakPath), "%s.rr3bak",
+                          newResolution.primary);
+            (void)::remove(bakPath);
+            if (::rename(newResolution.primary, bakPath) == 0) {
+                movedToBak = true;
+            } else {
+                (void)::remove(newResolution.primary);
+            }
+        }
+        rc = ::rename(oldResolution.primary, newResolution.primary);
+        const int savedErr = errno;
+        if (rc == 0) {
+            if (movedToBak) {
+                (void)::remove(bakPath);
+            }
+        } else if (movedToBak) {
+            (void)::rename(bakPath, newResolution.primary);
+            errno = savedErr;
+        }
+    }
+    sdStatCacheInvalidate(oldResolution.primary);
+    sdStatCacheInvalidate(newResolution.primary);
     if (rr3::gfxPerCallLog()) {
         char diag[640];
         std::snprintf(diag, sizeof(diag),
@@ -11851,6 +13340,7 @@ int guestUnlink(const char* path) {
     Resolution resolution{};
     if (!resolvePath(path, true, resolution) || rejectReadOnlyWrite(resolution, true)) return -1;
     sdStatCacheInvalidate(resolution.primary);
+    bulkCacheInvalidate(resolution.primary);
     return ::unlink(resolution.primary);
 }
 
@@ -11892,6 +13382,137 @@ bool guestSaveWritesLocked() {
     return __atomic_load_n(&g_saveWritesLocked, __ATOMIC_ACQUIRE);
 }
 
+int guestActiveSaveSlot() {
+    return g_activeSaveSlot;
+}
+
+bool guestSaveSlotHasData(int slot) {
+    if (slot < 0 || slot >= kSaveSlotCount) {
+        return false;
+    }
+    if (slot == g_activeSaveSlot) {
+        return dirHasRealSavePayload(kDocRoot);
+    }
+    char slotDoc[360];
+    std::snprintf(slotDoc, sizeof(slotDoc), "%s/slot%d/doc", kSaveSlotsRoot, slot);
+    return dirHasRealSavePayload(slotDoc);
+}
+
+bool guestFullSaveTemplateAvailable() {
+    return resolveFullSaveTemplateDocDir() != nullptr;
+}
+
+SaveSlotInfo queryGuestSaveSlotInfo(int slot) {
+    SaveSlotInfo info{};
+    if (slot < 0 || slot >= kSaveSlotCount) {
+        return info;
+    }
+    info.slot = slot;
+    info.isActive = (slot == g_activeSaveSlot);
+    if (info.isActive) {
+        info.bytes = savePayloadSizeBytes(kDocRoot);
+        info.hasData = (info.bytes > 128);
+    } else {
+        char slotDoc[360];
+        std::snprintf(slotDoc, sizeof(slotDoc), "%s/slot%d/doc", kSaveSlotsRoot, slot);
+        info.bytes = savePayloadSizeBytes(slotDoc);
+        info.hasData = (info.bytes > 128);
+    }
+    info.hasMeta = readSlotMetaFile(slot, &info.rs, &info.gold, &info.ms);
+    return info;
+}
+
+void writeActiveSaveSlotMeta(int slot, int64_t rs, int64_t gold, int64_t ms) {
+    writeSlotMetaFile(slot, rs, gold, ms);
+}
+
+SaveSlotCopyReport copyActiveSaveToSlot(int targetSlot, int64_t rs, int64_t gold, int64_t ms) {
+    SaveSlotCopyReport rep{};
+    rep.fromSlot = g_activeSaveSlot;
+    rep.targetSlot = targetSlot;
+    if (targetSlot < 0 || targetSlot >= kSaveSlotCount || targetSlot == g_activeSaveSlot) {
+        return rep;
+    }
+    ensureDirectory(kSaveRoot);
+    ensureDirectory(kSaveSlotsRoot);
+
+    char dstRoot[320], dstDoc[360], dstDepot[360];
+    std::snprintf(dstRoot, sizeof(dstRoot), "%s/slot%d", kSaveSlotsRoot, targetSlot);
+    std::snprintf(dstDoc, sizeof(dstDoc), "%s/doc", dstRoot);
+    std::snprintf(dstDepot, sizeof(dstDepot), "%s/depot", dstRoot);
+    ensureDirectory(dstRoot);
+    ensureDirectory(dstDoc);
+    ensureDirectory(dstDepot);
+
+    sweepSaveDirectory(dstDoc, nullptr, false, false, nullptr, nullptr);
+    sweepSaveDirectory(dstDepot, nullptr, false, false, nullptr, nullptr);
+
+    rep.copiedFiles += copySaveDirectoryFiles(kDocRoot, dstDoc, false);
+    rep.copiedFiles += copySaveDirectoryFiles(kDepotCardRoot, dstDepot, true);
+    rep.bytes = savePayloadSizeBytes(dstDoc);
+    rep.ok = (rep.copiedFiles > 0 && rep.bytes > 128);
+    if (rep.ok) {
+        writeSlotMetaFile(targetSlot, rs, gold, ms);
+    }
+
+    char diag[192];
+    std::snprintf(diag, sizeof(diag), "from=%d to=%d files=%u bytes=%llu ok=%d",
+                  rep.fromSlot, rep.targetSlot, rep.copiedFiles,
+                  static_cast<unsigned long long>(rep.bytes), rep.ok ? 1 : 0);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-slot-copied", 0, 0, diag);
+    flushGuestBootLog("sdmc:/switch/rr3-native-rehost.guest-view.log");
+    return rep;
+}
+
+bool eraseInactiveSaveSlot(int targetSlot) {
+    if (targetSlot < 0 || targetSlot >= kSaveSlotCount || targetSlot == g_activeSaveSlot) {
+        return false;
+    }
+    char dstDoc[360], dstDepot[360];
+    std::snprintf(dstDoc, sizeof(dstDoc), "%s/slot%d/doc", kSaveSlotsRoot, targetSlot);
+    std::snprintf(dstDepot, sizeof(dstDepot), "%s/slot%d/depot", kSaveSlotsRoot, targetSlot);
+    unsigned removed = 0;
+    sweepSaveDirectory(dstDoc, nullptr, false, false, nullptr, &removed);
+    sweepSaveDirectory(dstDepot, nullptr, false, false, nullptr, &removed);
+    removeSlotMetaFile(targetSlot);
+
+    char diag[128];
+    std::snprintf(diag, sizeof(diag), "slot=%d removed=%u", targetSlot, removed);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-slot-erased", 0, 0, diag);
+    flushGuestBootLog("sdmc:/switch/rr3-native-rehost.guest-view.log");
+    return true;
+}
+
+SaveSlotSwitchReport requestGuestSaveSlotSwitch(int targetSlot, bool resetToPreset) {
+    SaveSlotSwitchReport rep{};
+    rep.fromSlot = g_activeSaveSlot;
+    rep.targetSlot = (targetSlot >= 0 && targetSlot < kSaveSlotCount) ? targetSlot : 0;
+    rep.resetToPreset = resetToPreset;
+
+    // Immediately lock guest SaveManager writes so no concurrent save write corrupts the swap.
+    __atomic_store_n(&g_saveWritesLocked, true, __ATOMIC_RELEASE);
+
+    ensureDirectory(kSaveRoot);
+    ensureDirectory(kSaveSlotsRoot);
+
+    if (std::FILE* f = std::fopen(kSaveSlotSwitchPendingFile, "wb")) {
+        std::fprintf(f, "slot=%d reset=%d\n", rep.targetSlot, resetToPreset ? 1 : 0);
+        std::fclose(f);
+        sdStatCacheInvalidate(kSaveSlotSwitchPendingFile);
+        rep.ok = true;
+    }
+
+    char diag[160];
+    std::snprintf(diag, sizeof(diag), "from=%d to=%d reset=%d ok=%d",
+                  rep.fromSlot, rep.targetSlot, resetToPreset ? 1 : 0, rep.ok ? 1 : 0);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "save-slot-switch-queued", 0, 0, diag);
+    flushGuestBootLog("sdmc:/switch/rr3-native-rehost.guest-view.log");
+    return rep;
+}
+
 SaveResetReport resetGuestSaveData() {
     SaveResetReport report{};
     std::snprintf(report.backupDir, sizeof(report.backupDir), "%s",
@@ -11918,6 +13539,7 @@ SaveResetReport resetGuestSaveData() {
     sweepSaveDirectory(kDepotCardRoot, dirsOk ? kSaveResetBackupDepot : nullptr,
                        true, dirsOk, &report.backedUpFiles,
                        &report.removedFiles);
+    removeSlotMetaFile(g_activeSaveSlot);
 
     if (std::FILE* flag = std::fopen(kSaveResetPendingFlag, "wb")) {
         std::fputs("reset-v1\n", flag);
@@ -11934,6 +13556,49 @@ SaveResetReport resetGuestSaveData() {
                         "save-reset", 0, 0, diag);
     flushGuestBootLog("sdmc:/switch/rr3-native-rehost.guest-view.log");
     return report;
+}
+
+bool editsBinActive() {
+    return gEditsBinActive.load(std::memory_order_acquire);
+}
+
+bool editsBinHasOverlay(const char* path) {
+    if (!gEditsBinActive.load(std::memory_order_acquire)) return false;
+    return gEditsBin.hasOverlayForPath(path);
+}
+
+bool editsBinHasReplacement(const char* path, size_t* sizeOut) {
+    if (!gEditsBinActive.load(std::memory_order_acquire)) return false;
+    return gEditsBin.findReplacement(path, nullptr, sizeOut);
+}
+
+bool editsBinCopyReplacement(const char* path, uint64_t offset, void* dst, size_t len,
+                             size_t* copiedOut, size_t* totalSizeOut, const char* via) {
+    if (!gEditsBinActive.load(std::memory_order_acquire)) return false;
+    const uint8_t* data = nullptr;
+    size_t sz = 0;
+    if (!gEditsBin.findReplacement(path, &data, &sz)) return false;
+    if (totalSizeOut) *totalSizeOut = sz;
+    size_t copied = 0;
+    if (dst != nullptr && len > 0u && offset < sz) {
+        copied = std::min(len, static_cast<size_t>(sz - offset));
+        std::memcpy(dst, data + offset, copied);
+    }
+    if (copiedOut) *copiedOut = copied;
+    if (copied > 0u) {
+        logEditsBinHit(via, path, "replace", copied);
+    }
+    return true;
+}
+
+size_t editsBinApplyToMemory(const char* path, uint64_t fileOffset, void* buf, size_t len,
+                             const char* via) {
+    if (!gEditsBinActive.load(std::memory_order_acquire)) return 0u;
+    const size_t patched = gEditsBin.applyPatches(path, fileOffset, buf, len);
+    if (patched > 0u) {
+        logEditsBinHit(via, path, "patch", patched);
+    }
+    return patched;
 }
 
 } // namespace rr3

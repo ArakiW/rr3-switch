@@ -36,3 +36,4 @@ Result audoutStopAudioOut();
 Result audoutAppendAudioOutBuffer(AudioOutBuffer*);
 Result audoutGetReleasedAudioOutBuffer(AudioOutBuffer**,u32*);
 void armDCacheFlush(void*,size_t);
+void armDCacheClean(void*,size_t);

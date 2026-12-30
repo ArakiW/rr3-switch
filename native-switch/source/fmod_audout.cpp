@@ -134,7 +134,10 @@ void work(void*) {
                 guestSession = s.generation != 0;
                 if (!openDevice() || !setStarted(true)) { healthy = false; break; }
                 s.buffer = {nullptr, s.samples, sizeof(s.samples), s.frames * 4ULL, 0};
-                armDCacheFlush(s.samples, s.buffer.data_size);
+                // CPU-written / DSP-read-only DMA ring: clean dirty PCM lines to DRAM
+                // without invalidating CPU L1D/L2 (Chapter 30 light_cache), avoiding
+                // write-allocate cache misses on the next ring wrap.
+                armDCacheClean(s.samples, s.buffer.data_size);
                 if (!check(audoutAppendAudioOutBuffer(&s.buffer), 5)) { healthy = false; break; }
                 ++submittedBlocks;
                 if (s.nonzero) ++nonzeroBlocks;
@@ -170,7 +173,12 @@ uint32_t fmodAudioOutputHeadroom() {
 }
 
 bool fmodAudioOutputStart() {
-    if (joinable) return accepting.load();
+    if (joinable) {
+        if (accepting.load()) return true;
+        // Worker exited after a transient audout error (e.g., sleep/wake):
+        // join the terminated thread cleanly before restarting audio output.
+        if (!fmodAudioOutputShutdown()) return false;
+    }
     quitting = false;
     if (!wakeReady) { ueventCreate(&wake, true); wakeReady = true; }
     int audioCore = -2;
@@ -183,8 +191,10 @@ bool fmodAudioOutputStart() {
 #endif
     if (!check(threadCreate(&worker, work, nullptr, nullptr, 0x20000, 0x2c, audioCore), 1)) return false;
 #ifdef __SWITCH__
-    if (audioCore >= 0 && (allowedMask & ~1ULL) != 0) {
-        svcSetThreadCoreMask(worker.handle, audioCore, static_cast<u32>(allowedMask & ~1ULL));
+    // Restrict audio worker to secondary app cores (Cores 1 & 2 only; never Core 3 / NVDRV).
+    const u64 secondaryAppMask = allowedMask & 0x6ULL;
+    if (audioCore >= 0 && secondaryAppMask != 0) {
+        svcSetThreadCoreMask(worker.handle, audioCore, static_cast<u32>(secondaryAppMask));
     }
 #endif
     accepting = true;

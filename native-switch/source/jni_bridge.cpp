@@ -47,6 +47,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdarg>
+#include <cstdlib>
 
 #include "rr3/elf_preflight.hpp"
 #include "rr3/gfx_backend.hpp"
@@ -313,6 +314,7 @@ struct HostHandle {
     const char* producer;
 };
 constexpr size_t kHostHandleSlots = 8192;
+Mutex g_hostHandleMutex{};
 HostHandle g_hostHandles[kHostHandleSlots]{};
 std::atomic<size_t> g_hostHandleCount{0};
 std::atomic<size_t> g_hostHandleOverflow{0};
@@ -323,59 +325,36 @@ void registerHostHandle(uintptr_t address, const char* producer) {
     if (address == 0 || producer == nullptr) {
         return;
     }
-    // Same address AND same producer is a no-op. Same address with a DIFFERENT
-    // producer updates the label: the shared sentinel is registered at install
-    // as "sentinel/...", and if that first registration were final, every
-    // producer that returns it later would be masked and the diagnostic would
-    // go back to reporting "sentinel/" forever.
-    //
-    // That is not hypothetical. Registering the sentinels at install is what
-    // made archive 20261019-125345-ccreal1 still read "belongs to
-    // sentinel/g_fakeObjectObject" after jniObjectForMethod's catch-all had
-    // already been changed -- the fix may well be correct, the instrument
-    // could not report it. An instrument that cannot see a change is worse
-    // than no instrument.
-    //
-    // Dedup still matters, but only against the SAME producer: registering on
-    // every reuse filled all 8192 slots in one second (hreg1).
-    const char* existing = hostHandleProducer(address);
-    if (existing != nullptr) {
-        bool same = true;
-        for (size_t i = 0; producer[i] != '\0' || existing[i] != '\0'; ++i) {
-            if (producer[i] != existing[i]) {
-                same = false;
-                break;
-            }
-        }
-        if (same) {
+    size_t overflowNum = 0;
+    mutexLock(&g_hostHandleMutex);
+    const size_t count = g_hostHandleCount.load(std::memory_order_relaxed);
+    const size_t limit = count < kHostHandleSlots ? count : kHostHandleSlots;
+    for (size_t i = limit; i-- > 0;) {
+        if (g_hostHandles[i].address == address) {
+            g_hostHandles[i].producer = producer;
+            mutexUnlock(&g_hostHandleMutex);
             return;
         }
-        for (size_t i = kHostHandleSlots; i-- > 0;) {
-            if (g_hostHandles[i].address == address) {
-                g_hostHandles[i].producer = producer;
-                return;
-            }
-        }
     }
-    const size_t index = g_hostHandleCount.fetch_add(1);
-    if (index >= kHostHandleSlots) {
-        // Out of table: NOT silent. A handle that cannot be attributed is
-        // exactly the case this registry exists to surface.
-        const size_t over = ++g_hostHandleOverflow;
-        if (over <= 4) {
+    if (count >= kHostHandleSlots) {
+        overflowNum = g_hostHandleOverflow.fetch_add(1, std::memory_order_relaxed) + 1;
+        mutexUnlock(&g_hostHandleMutex);
+        if (overflowNum <= 4) {
             char details[160];
             __builtin_snprintf(details, sizeof(details),
                                "handle registry full at %u entries; %p from %s "
                                "unattributed (overflow #%u)",
                                (unsigned)kHostHandleSlots, (void *)address, producer,
-                               (unsigned)over);
-            guestViewWideLog("jni-handle-registry", (unsigned long long)over,
+                               (unsigned)overflowNum);
+            guestViewWideLog("jni-handle-registry", (unsigned long long)overflowNum,
                              (unsigned long long)address, details);
         }
         return;
     }
-    g_hostHandles[index].address = address;
-    g_hostHandles[index].producer = producer;
+    g_hostHandles[count].address = address;
+    g_hostHandles[count].producer = producer;
+    g_hostHandleCount.store(count + 1, std::memory_order_release);
+    mutexUnlock(&g_hostHandleMutex);
 }
 
 // Last registration wins, which is right: a shared sentinel produced by a
@@ -398,14 +377,18 @@ const char* hostHandleProducer(uintptr_t address) {
     if (isFakeClassTableAddress(address)) {
         return "classHandleFor/new";
     }
-    const size_t count = g_hostHandleCount.load(std::memory_order_relaxed);
+    mutexLock(&g_hostHandleMutex);
+    const size_t count = g_hostHandleCount.load(std::memory_order_acquire);
     const size_t limit = count < kHostHandleSlots ? count : kHostHandleSlots;
+    const char* found = nullptr;
     for (size_t i = limit; i-- > 0;) {
         if (g_hostHandles[i].address == address) {
-            return g_hostHandles[i].producer;
+            found = g_hostHandles[i].producer;
+            break;
         }
     }
-    return nullptr;
+    mutexUnlock(&g_hostHandleMutex);
+    return found;
 }
 
 // Accepts a jobject only if it is exactly an instance base in this pool AND
@@ -593,6 +576,7 @@ struct FakeTextureInfo {
 };
 constexpr uint32_t kTextureInfoMagic = 0x49584554; // TEXI
 constexpr size_t kMaxTextureInfos = 128;
+Mutex g_textureInfoMutex{};
 FakeTextureInfo g_textureInfos[kMaxTextureInfos]{};
 size_t g_textureInfoCount = 0;
 
@@ -622,7 +606,7 @@ void rawLog(const char* text);
 // single total is the number a run actually needs ("how many per-call writes
 // did we drop"). Which site was suppressed is carried on the cap line.
 constexpr unsigned kPerCallLogBudget = 64;
-std::atomic<unsigned> g_perCallLogBudget{kPerCallLogBudget};
+std::atomic<unsigned> g_perCallLogUsed{0};
 std::atomic<unsigned long long> g_perCallLogSuppressed{0};
 std::atomic<unsigned long long> g_perCallLogEmitted{0};
 
@@ -665,7 +649,8 @@ bool perCallLogAllow(const char* site) {
     if (!rr3::gfxPerCallLog()) {
         return false;
     }
-    if (g_perCallLogBudget.fetch_sub(1, std::memory_order_relaxed) == 0) {
+    if (g_perCallLogUsed.load(std::memory_order_relaxed) >= kPerCallLogBudget ||
+        g_perCallLogUsed.fetch_add(1, std::memory_order_relaxed) >= kPerCallLogBudget) {
         const unsigned long long n =
             g_perCallLogSuppressed.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((n & (n - 1)) == 0) {
@@ -830,18 +815,21 @@ struct FakeByteArray {
     uint32_t magic;   // 'ARRB'
     int32_t length;
     int32_t capacity;
-    uint8_t* data;    // points into g_byteArrayPool
+    uint8_t* data;    // heap-allocated per-array buffer, freed on release/eviction
+    uint16_t localRefs;
+    uint16_t globalRefs;
+    uint16_t elementsPinned;
+    uint8_t pinned;   // non-zero for long-lived host-owned buffers (e.g. Font::bmpData)
 };
 
 constexpr uint32_t kByteArrayMagic = 0x42525241;  // ARRB
-constexpr size_t kMaxByteArrays = 128;
-constexpr size_t kByteArrayPoolSize = 4u * 1024u * 1024u;
+constexpr size_t kMaxByteArrays = 512;
+constexpr size_t kMaxSingleByteArrayBytes = 16u * 1024u * 1024u;
+Mutex g_byteArrayMutex{};
 FakeByteArray g_byteArrays[kMaxByteArrays]{};
-size_t g_byteArrayCount = 0;
-uint8_t g_byteArrayPool[kByteArrayPoolSize]{};
-size_t g_byteArrayPoolUsed = 0;
+size_t g_byteArrayCursor = 0;
 
-FakeByteArray* asByteArray(uintptr_t handle) {
+FakeByteArray* asByteArrayLocked(uintptr_t handle) {
     if (handle == 0) {
         return nullptr;
     }
@@ -858,15 +846,108 @@ FakeByteArray* asByteArray(uintptr_t handle) {
     return array;
 }
 
+FakeByteArray* asByteArray(uintptr_t handle) {
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(handle);
+    mutexUnlock(&g_byteArrayMutex);
+    return array;
+}
+
+void retainByteArray(uintptr_t handle, bool global) {
+    if (handle == 0) {
+        return;
+    }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_byteArrays[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_byteArrays[kMaxByteArrays]);
+    if (handle < start || handle >= end) {
+        return;
+    }
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(handle);
+    if (array != nullptr) {
+        if (global) {
+            if (array->globalRefs < 0xFFFEu) ++array->globalRefs;
+        } else {
+            if (array->localRefs < 0xFFFEu) ++array->localRefs;
+        }
+    }
+    mutexUnlock(&g_byteArrayMutex);
+}
+
+void releaseByteArray(uintptr_t handle, bool global) {
+    if (handle == 0) {
+        return;
+    }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(&g_byteArrays[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_byteArrays[kMaxByteArrays]);
+    if (handle < start || handle >= end) {
+        return;
+    }
+    uint8_t* toFree = nullptr;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(handle);
+    if (array != nullptr) {
+        if (global) {
+            if (array->globalRefs > 0) --array->globalRefs;
+        } else {
+            if (array->localRefs > 0) --array->localRefs;
+        }
+        if (array->localRefs == 0 && array->globalRefs == 0 &&
+            array->elementsPinned == 0 && array->pinned == 0) {
+            toFree = array->data;
+            array->magic = 0;
+            array->length = 0;
+            array->capacity = 0;
+            array->data = nullptr;
+        }
+    }
+    mutexUnlock(&g_byteArrayMutex);
+    if (toFree != nullptr) {
+        std::free(toFree);
+    }
+}
+
+void pinByteArray(uintptr_t handle, bool pinned) {
+    if (handle == 0) {
+        return;
+    }
+    uint8_t* toFree = nullptr;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(handle);
+    if (array != nullptr) {
+        array->pinned = pinned ? 1u : 0u;
+        if (!pinned && array->localRefs == 0 && array->globalRefs == 0 &&
+            array->elementsPinned == 0) {
+            toFree = array->data;
+            array->magic = 0;
+            array->length = 0;
+            array->capacity = 0;
+            array->data = nullptr;
+        }
+    }
+    mutexUnlock(&g_byteArrayMutex);
+    if (toFree != nullptr) {
+        std::free(toFree);
+    }
+}
+
 const uint8_t* byteArrayBytes(uintptr_t handle, int32_t* outLength) {
-    FakeByteArray* array = asByteArray(handle);
-    if (array == nullptr || array->data == nullptr || array->length <= 0) {
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(handle);
+    const uint8_t* data = nullptr;
+    int32_t len = 0;
+    if (array != nullptr && array->data != nullptr && array->length > 0) {
+        data = array->data;
+        len = array->length;
+    }
+    mutexUnlock(&g_byteArrayMutex);
+    if (data == nullptr) {
         return nullptr;
     }
     if (outLength != nullptr) {
-        *outLength = array->length;
+        *outLength = len;
     }
-    return array->data;
+    return data;
 }
 
 uintptr_t jniNewByteArray(uintptr_t /*env*/, int32_t length) {
@@ -874,100 +955,171 @@ uintptr_t jniNewByteArray(uintptr_t /*env*/, int32_t length) {
     if (length < 0) {
         return 0;
     }
-    if (static_cast<size_t>(length) > kByteArrayPoolSize) {
-        rawLog("[jni] NewByteArray: length exceeds pool\n");
+    if (static_cast<size_t>(length) > kMaxSingleByteArrayBytes) {
+        rawLog("[jni] NewByteArray: length exceeds cap\n");
         return 0;
     }
-    // Recycle the whole pool when the bump pointer cannot satisfy the request.
     const size_t needed = (static_cast<size_t>(length) + 7u) & ~size_t{7};
-    if (g_byteArrayPoolUsed + needed > kByteArrayPoolSize) {
-        g_byteArrayPoolUsed = 0;
-        g_byteArrayCount = 0;
-        for (size_t index = 0; index < kMaxByteArrays; ++index) {
-            g_byteArrays[index].magic = 0;
-            g_byteArrays[index].length = 0;
-            g_byteArrays[index].capacity = 0;
-            g_byteArrays[index].data = nullptr;
+    const size_t allocBytes = needed > 0 ? needed : 8u;
+    uint8_t* newBuf = static_cast<uint8_t*>(std::calloc(1, allocBytes));
+    if (newBuf == nullptr) {
+        return 0;
+    }
+
+    uint8_t* evictedBuf = nullptr;
+    FakeByteArray* chosen = nullptr;
+    size_t chosenIndex = 0;
+
+    mutexLock(&g_byteArrayMutex);
+    // 1. Prefer a genuinely free slot (never wipes other live handles).
+    for (size_t i = 0; i < kMaxByteArrays; ++i) {
+        const size_t idx = (g_byteArrayCursor + i) % kMaxByteArrays;
+        if (g_byteArrays[idx].magic == 0) {
+            chosen = &g_byteArrays[idx];
+            chosenIndex = idx;
+            g_byteArrayCursor = (idx + 1) % kMaxByteArrays;
+            break;
         }
     }
-    if (g_byteArrayCount >= kMaxByteArrays) {
-        g_byteArrayCount = 0;  // overwrite oldest slot
+    // 2. If all slots are occupied, evict ONLY a single released/unpinned slot
+    //    (never wiping the entire table at once).
+    if (chosen == nullptr) {
+        for (int pass = 0; pass < 3 && chosen == nullptr; ++pass) {
+            for (size_t i = 0; i < kMaxByteArrays; ++i) {
+                const size_t idx = (g_byteArrayCursor + i) % kMaxByteArrays;
+                FakeByteArray& cand = g_byteArrays[idx];
+                if (cand.pinned != 0 || cand.elementsPinned != 0) {
+                    continue;
+                }
+                if (pass == 0 && (cand.globalRefs != 0 || cand.localRefs != 0)) {
+                    continue;
+                }
+                if (pass == 1 && cand.globalRefs != 0) {
+                    continue;
+                }
+                evictedBuf = cand.data;
+                chosen = &cand;
+                chosenIndex = idx;
+                g_byteArrayCursor = (idx + 1) % kMaxByteArrays;
+                break;
+            }
+        }
     }
-    FakeByteArray& array = g_byteArrays[g_byteArrayCount++];
-    array.magic = kByteArrayMagic;
-    array.length = length;
-    array.capacity = static_cast<int32_t>(needed);
-    array.data = g_byteArrayPool + g_byteArrayPoolUsed;
-    g_byteArrayPoolUsed += needed;
-    // Zero so GetByteArrayElements callers see deterministic contents.
-    for (int32_t i = 0; i < length; ++i) {
-        array.data[i] = 0;
+    if (chosen == nullptr) {
+        mutexUnlock(&g_byteArrayMutex);
+        std::free(newBuf);
+        return 0;
+    }
+    chosen->magic = kByteArrayMagic;
+    chosen->length = length;
+    chosen->capacity = static_cast<int32_t>(allocBytes);
+    chosen->data = newBuf;
+    chosen->localRefs = 1;
+    chosen->globalRefs = 0;
+    chosen->elementsPinned = 0;
+    chosen->pinned = 0;
+    mutexUnlock(&g_byteArrayMutex);
+
+    if (evictedBuf != nullptr) {
+        std::free(evictedBuf);
     }
     if (perCallLogAllow("NewByteArray")) {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "NewByteArray",
                             static_cast<unsigned long long>(length),
-                            static_cast<unsigned long long>(g_byteArrayCount));
+                            static_cast<unsigned long long>(chosenIndex + 1));
     }
-    return reinterpret_cast<uintptr_t>(&array);
+    return reinterpret_cast<uintptr_t>(chosen);
 }
 
 int32_t jniGetArrayLength(uintptr_t /*env*/, uintptr_t arrayHandle) {
     ScopedJniTimer jniTimer;
-    FakeByteArray* array = asByteArray(arrayHandle);
-    return array != nullptr ? array->length : 0;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(arrayHandle);
+    const int32_t len = array != nullptr ? array->length : 0;
+    mutexUnlock(&g_byteArrayMutex);
+    return len;
 }
 
 uintptr_t jniGetByteArrayElements(uintptr_t /*env*/, uintptr_t arrayHandle,
                                   uintptr_t isCopy) {
     ScopedJniTimer jniTimer;
-    FakeByteArray* array = asByteArray(arrayHandle);
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(arrayHandle);
     if (array == nullptr) {
+        mutexUnlock(&g_byteArrayMutex);
         return 0;
     }
+    if (array->elementsPinned < 0xFFFEu) {
+        ++array->elementsPinned;
+    }
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(array->data);
+    mutexUnlock(&g_byteArrayMutex);
     if (isCopy != 0) {
         *reinterpret_cast<int32_t*>(isCopy) = 0;  // JNI_FALSE: direct pointer
     }
-    return reinterpret_cast<uintptr_t>(array->data);
+    return ptr;
 }
 
 void jniReleaseByteArrayElements(uintptr_t /*env*/, uintptr_t arrayHandle,
                                  uintptr_t /*elems*/, int32_t /*mode*/) {
     ScopedJniTimer jniTimer;
-    // Direct pointer: nothing to copy back or free.
-    (void)arrayHandle;
+    uint8_t* toFree = nullptr;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(arrayHandle);
+    if (array != nullptr) {
+        if (array->elementsPinned > 0) {
+            --array->elementsPinned;
+        }
+        if (array->localRefs == 0 && array->globalRefs == 0 &&
+            array->elementsPinned == 0 && array->pinned == 0) {
+            toFree = array->data;
+            array->magic = 0;
+            array->length = 0;
+            array->capacity = 0;
+            array->data = nullptr;
+        }
+    }
+    mutexUnlock(&g_byteArrayMutex);
+    if (toFree != nullptr) {
+        std::free(toFree);
+    }
 }
 
 void jniGetByteArrayRegion(uintptr_t /*env*/, uintptr_t arrayHandle,
                            int32_t start, int32_t length, uintptr_t buf) {
     ScopedJniTimer jniTimer;
-    FakeByteArray* array = asByteArray(arrayHandle);
-    if (array == nullptr || buf == 0 || length <= 0 || start < 0) {
+    if (buf == 0 || length <= 0 || start < 0) {
         return;
     }
-    if (static_cast<int64_t>(start) + length > array->length) {
-        return;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(arrayHandle);
+    if (array != nullptr && array->data != nullptr &&
+        static_cast<int64_t>(start) + length <= array->length) {
+        uint8_t* destination = reinterpret_cast<uint8_t*>(buf);
+        for (int32_t i = 0; i < length; ++i) {
+            destination[i] = array->data[start + i];
+        }
     }
-    uint8_t* destination = reinterpret_cast<uint8_t*>(buf);
-    for (int32_t i = 0; i < length; ++i) {
-        destination[i] = array->data[start + i];
-    }
+    mutexUnlock(&g_byteArrayMutex);
 }
 
 void jniSetByteArrayRegion(uintptr_t /*env*/, uintptr_t arrayHandle,
                            int32_t start, int32_t length, uintptr_t buf) {
     ScopedJniTimer jniTimer;
-    FakeByteArray* array = asByteArray(arrayHandle);
-    if (array == nullptr || buf == 0 || length <= 0 || start < 0) {
+    if (buf == 0 || length <= 0 || start < 0) {
         return;
     }
-    if (static_cast<int64_t>(start) + length > array->length) {
-        return;
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray* array = asByteArrayLocked(arrayHandle);
+    if (array != nullptr && array->data != nullptr &&
+        static_cast<int64_t>(start) + length <= array->length) {
+        const uint8_t* source = reinterpret_cast<const uint8_t*>(buf);
+        for (int32_t i = 0; i < length; ++i) {
+            array->data[start + i] = source[i];
+        }
     }
-    const uint8_t* source = reinterpret_cast<const uint8_t*>(buf);
-    for (int32_t i = 0; i < length; ++i) {
-        array->data[start + i] = source[i];
-    }
+    mutexUnlock(&g_byteArrayMutex);
 }
 
 struct JniFieldRecord {
@@ -1258,25 +1410,28 @@ void uploadPlaceholderTexture(GLuint texture) {
 }
 
 uintptr_t makeTextureInfoHandle() {
+    GLuint texture = 0;
+    ::glGenTextures(1, &texture);
+    if (texture != 0) {
+        uploadPlaceholderTexture(texture);
+    }
+    mutexLock(&g_textureInfoMutex);
     if (g_textureInfoCount >= kMaxTextureInfos) {
         g_textureInfoCount = 0;
     }
     FakeTextureInfo& info = g_textureInfos[g_textureInfoCount++];
+    const size_t slotCount = g_textureInfoCount;
     info.magic = kTextureInfoMagic;
-    GLuint texture = 0;
-    ::glGenTextures(1, &texture);
     info.texId = static_cast<int32_t>(texture);
     info.width = 64;
     info.height = 64;
     info.texWidth = 64;
     info.texHeight = 64;
-    if (texture != 0) {
-        uploadPlaceholderTexture(texture);
-    }
+    mutexUnlock(&g_textureInfoMutex);
     if (perCallLogAllow("load-texture")) {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "load-texture", static_cast<unsigned long long>(texture),
-                            static_cast<unsigned long long>(g_textureInfoCount));
+                            static_cast<unsigned long long>(slotCount));
     }
     return reinterpret_cast<uintptr_t>(&info);
 }
@@ -1323,6 +1478,7 @@ uintptr_t makeTextureInfoFromPng(const uint8_t* bytes, size_t size) {
                           GL_UNSIGNED_BYTE, row);
     }
 
+    mutexLock(&g_textureInfoMutex);
     if (g_textureInfoCount >= kMaxTextureInfos) {
         g_textureInfoCount = 0;
     }
@@ -1333,6 +1489,7 @@ uintptr_t makeTextureInfoFromPng(const uint8_t* bytes, size_t size) {
     info.height = static_cast<int32_t>(session.height);
     info.texWidth = static_cast<int32_t>(session.width);
     info.texHeight = static_cast<int32_t>(session.height);
+    mutexUnlock(&g_textureInfoMutex);
     if (perCallLogAllow("load-texture-png")) {
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "load-texture-png", static_cast<unsigned long long>(texture),
@@ -1682,13 +1839,14 @@ struct GuestNativeMethod {
 };
 
 constexpr size_t kMaxJniNativeBindings = 64;
+Mutex g_jniNativeBindingsMutex{};
 JniNativeBinding g_jniNativeBindings[kMaxJniNativeBindings]{};
 size_t g_jniNativeBindingCount = 0;
 bool g_jniNativeBindingOverflow = false;
 
 // The registration's own clock, in milliseconds since boot. 0 = never.
-uint64_t g_jniNativeRegisteredAtMs = 0;
-bool g_jniJavaSideStarted = false;
+std::atomic<uint64_t> g_jniNativeRegisteredAtMs{0};
+std::atomic<bool> g_jniJavaSideStarted{false};
 
 // How long after the registration the Java side runs.
 //
@@ -1737,7 +1895,8 @@ void jniJavaSideWorker(void* opaque) {
 // guest TLS installed -- but it only STARTS a thread; the guest is called
 // from that thread, not from here.
 void jniNativeJavaSideTick() {
-    if (g_jniJavaSideStarted || g_jniNativeRegisteredAtMs == 0) {
+    const uint64_t registeredAt = g_jniNativeRegisteredAtMs.load(std::memory_order_acquire);
+    if (g_jniJavaSideStarted.load(std::memory_order_acquire) || registeredAt == 0) {
         return;
     }
     const uint64_t freq = armGetSystemTickFreq();
@@ -1745,10 +1904,12 @@ void jniNativeJavaSideTick() {
         return;
     }
     const uint64_t now = armGetSystemTick() * 1000ULL / freq;
-    if (now < g_jniNativeRegisteredAtMs + kJavaSideDelayMs) {
+    if (now < registeredAt + kJavaSideDelayMs) {
         return;
     }
-    g_jniJavaSideStarted = true;
+    if (g_jniJavaSideStarted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     static Thread g_jniJavaSideThread;
     s32 targetCore = -2;
     u64 allowedMask = 0;
@@ -1763,8 +1924,9 @@ void jniNativeJavaSideTick() {
         rawLog("[jni] eventbus: java-side threadCreate failed\n");
         return;
     }
-    if (targetCore >= 0 && (allowedMask & ~1ULL) != 0) {
-        svcSetThreadCoreMask(g_jniJavaSideThread.handle, targetCore, static_cast<u32>(allowedMask & ~1ULL));
+    const u64 secondaryAppMask = allowedMask & 0x6ULL;
+    if (targetCore >= 0 && secondaryAppMask != 0) {
+        svcSetThreadCoreMask(g_jniJavaSideThread.handle, targetCore, static_cast<u32>(secondaryAppMask));
     }
     threadStart(&g_jniJavaSideThread);
     rawLog("[jni] eventbus: java-side thread started\n");
@@ -1788,6 +1950,8 @@ uintptr_t jniRegisterNatives(uintptr_t env, uintptr_t clazz, const void* methods
 
     size_t recorded = 0;
     const GuestNativeMethod* first = nullptr;
+    bool overflowed = false;
+    mutexLock(&g_jniNativeBindingsMutex);
     for (int32_t index = 0; index < count; ++index) {
         const GuestNativeMethod& method = table[index];
         if (method.name == nullptr) {
@@ -1798,6 +1962,7 @@ uintptr_t jniRegisterNatives(uintptr_t env, uintptr_t clazz, const void* methods
         }
         if (g_jniNativeBindingCount >= kMaxJniNativeBindings) {
             g_jniNativeBindingOverflow = true;
+            overflowed = true;
             continue;
         }
         JniNativeBinding& binding = g_jniNativeBindings[g_jniNativeBindingCount++];
@@ -1809,6 +1974,8 @@ uintptr_t jniRegisterNatives(uintptr_t env, uintptr_t clazz, const void* methods
         binding.env = env;
         ++recorded;
     }
+    overflowed = g_jniNativeBindingOverflow;
+    mutexUnlock(&g_jniNativeBindingsMutex);
 
     char details[288];
     __builtin_snprintf(
@@ -1819,7 +1986,7 @@ uintptr_t jniRegisterNatives(uintptr_t env, uintptr_t clazz, const void* methods
         first != nullptr && first->signature != nullptr ? ":" : "",
         first != nullptr && first->signature != nullptr ? first->signature : "",
         first != nullptr ? first->fn : nullptr,
-        g_jniNativeBindingOverflow ? 1 : 0);
+        overflowed ? 1 : 0);
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                         "jni-regnatives",
                         static_cast<unsigned long long>(count), clazz, details);
@@ -1827,10 +1994,12 @@ uintptr_t jniRegisterNatives(uintptr_t env, uintptr_t clazz, const void* methods
     rawLog(classLabel);
     rawLog("\n");
 
-    if (g_jniNativeRegisteredAtMs == 0) {
+    if (g_jniNativeRegisteredAtMs.load(std::memory_order_acquire) == 0) {
         const uint64_t freq = armGetSystemTickFreq();
-        g_jniNativeRegisteredAtMs =
-            freq != 0 ? armGetSystemTick() * 1000ULL / freq : 0;
+        const uint64_t nowMs = freq != 0 ? armGetSystemTick() * 1000ULL / freq : 0;
+        uint64_t expected = 0;
+        g_jniNativeRegisteredAtMs.compare_exchange_strong(expected, nowMs,
+                                                          std::memory_order_acq_rel);
     }
     return 0;  // JNI_OK
 }
@@ -1841,6 +2010,7 @@ uintptr_t jniUnregisterNatives(uintptr_t /*env*/, uintptr_t clazz) {
     const char* classText = className(clazz);
     const char* classLabel = classText != nullptr ? classText : "(unknown)";
     size_t removed = 0;
+    mutexLock(&g_jniNativeBindingsMutex);
     for (size_t index = 0; index < g_jniNativeBindingCount;) {
         if (g_jniNativeBindings[index].clazz == clazz) {
             g_jniNativeBindings[index] =
@@ -1851,6 +2021,7 @@ uintptr_t jniUnregisterNatives(uintptr_t /*env*/, uintptr_t clazz) {
         }
         ++index;
     }
+    mutexUnlock(&g_jniNativeBindingsMutex);
     char details[128];
     __builtin_snprintf(details, sizeof(details),
                        "class=%s removed=%u", classLabel,
@@ -1995,17 +2166,19 @@ constexpr uint32_t kFakeFontMagic = 0x4F544E46;  // FNTO
 // whole run and hands it back on every initWithParagraph, while the pool
 // recycles a slot every 512 objects.
 constexpr size_t kMaxFakeFonts = 512;
+Mutex g_fakeFontMutex{};
 FakeFont g_fakeFonts[kMaxFakeFonts]{};
-size_t g_fakeFontCount = 0;
+std::atomic<size_t> g_fakeFontCount{0};
 
 FakeFont* allocateFakeFont() {
-    size_t index = g_fakeFontCount;
+    mutexLock(&g_fakeFontMutex);
+    size_t index = g_fakeFontCount.load(std::memory_order_relaxed);
     if (index >= kMaxFakeFonts) {
         // The table is full. Reuse the first slot rather than refusing: a
         // stale Font costs the wrong text size, not a crash.
         index = 0;
     } else {
-        ++g_fakeFontCount;
+        g_fakeFontCount.store(index + 1, std::memory_order_release);
     }
     FakeFont& font = g_fakeFonts[index];
     font.magic = kFakeFontMagic;
@@ -2035,6 +2208,7 @@ FakeFont* allocateFakeFont() {
     font.bmpPitch = kFontBmpPitch;
     font.hasBmpMetrics = 0;
     font.path[0] = '\0';
+    mutexUnlock(&g_fakeFontMutex);
     return &font;
 }
 
@@ -2042,8 +2216,8 @@ FakeFont* asFontObject(uintptr_t handle) {
     if (handle == 0) {
         return nullptr;
     }
-    const size_t limit = g_fakeFontCount < kMaxFakeFonts ? g_fakeFontCount
-                                                          : kMaxFakeFonts;
+    const size_t count = g_fakeFontCount.load(std::memory_order_acquire);
+    const size_t limit = count < kMaxFakeFonts ? count : kMaxFakeFonts;
     const uintptr_t start = reinterpret_cast<uintptr_t>(&g_fakeFonts[0]);
     const uintptr_t end = reinterpret_cast<uintptr_t>(&g_fakeFonts[limit]);
     if (handle < start || handle >= end ||
@@ -2089,19 +2263,30 @@ uintptr_t fontBmpDataForSize(FakeFont* font, int32_t neededBytes) {
         neededBytes = kFontBmpBytes;
     }
     if (font->bmpData != 0) {
-        FakeByteArray* existing = asByteArray(font->bmpData);
+        mutexLock(&g_byteArrayMutex);
+        FakeByteArray* existing = asByteArrayLocked(font->bmpData);
         if (existing != nullptr && existing->capacity >= neededBytes) {
             existing->length = neededBytes;
+            mutexUnlock(&g_byteArrayMutex);
             return font->bmpData;
         }
+        mutexUnlock(&g_byteArrayMutex);
+        pinByteArray(font->bmpData, false);
+        releaseByteArray(font->bmpData, false);
+        font->bmpData = 0;
     }
     // Allocate with generous initial capacity so subsequent glyphs of varying
     // sizes reuse the same FakeByteArray slot without churning the pool.
     const int32_t allocSize = neededBytes < 8192 ? 8192 : neededBytes;
     font->bmpData = jniNewByteArray(0, allocSize);
-    FakeByteArray* created = asByteArray(font->bmpData);
-    if (created != nullptr) {
-        created->length = neededBytes;
+    if (font->bmpData != 0) {
+        pinByteArray(font->bmpData, true);
+        mutexLock(&g_byteArrayMutex);
+        FakeByteArray* created = asByteArrayLocked(font->bmpData);
+        if (created != nullptr) {
+            created->length = neededBytes;
+        }
+        mutexUnlock(&g_byteArrayMutex);
     }
     return font->bmpData;
 }
@@ -2488,12 +2673,14 @@ struct FakeNamedObject {
 
 constexpr uint32_t kNamedObjectMagic = 0x4F504D43; // CMPO
 constexpr size_t kMaxNamedObjects = 64;
+Mutex g_namedObjectMutex{};
 FakeNamedObject g_namedObjects[kMaxNamedObjects]{};
-size_t g_namedObjectCount = 0;
+std::atomic<size_t> g_namedObjectCount{0};
 
 bool isNamedObject(uintptr_t handle) {
+    const size_t count = g_namedObjectCount.load(std::memory_order_acquire);
     const uintptr_t start = reinterpret_cast<uintptr_t>(&g_namedObjects[0]);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_namedObjects[g_namedObjectCount]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&g_namedObjects[count]);
     return handle >= start && handle < end &&
            ((handle - start) % sizeof(FakeNamedObject)) == 0;
 }
@@ -2512,25 +2699,35 @@ uintptr_t namedObjectFor(const char* key) {
                            "namedObjectFor/empty-sentinel");
         return reinterpret_cast<uintptr_t>(&g_fakeObjectObject);
     }
-    for (size_t index = 0; index < g_namedObjectCount; ++index) {
+    uintptr_t created = 0;
+    bool full = false;
+    mutexLock(&g_namedObjectMutex);
+    const size_t count = g_namedObjectCount.load(std::memory_order_relaxed);
+    for (size_t index = 0; index < count; ++index) {
         if (g_namedObjects[index].magic == kNamedObjectMagic &&
             rawEquals(g_namedObjects[index].key, key)) {
-            // Registered once at creation; see the note in classHandleFor.
-            return reinterpret_cast<uintptr_t>(&g_namedObjects[index]);
+            const uintptr_t found = reinterpret_cast<uintptr_t>(&g_namedObjects[index]);
+            mutexUnlock(&g_namedObjectMutex);
+            return found;
         }
     }
-    if (g_namedObjectCount >= kMaxNamedObjects) {
-        // Table full: fall back to the shared sentinel rather than hand out a
-        // duplicate, so identity stays consistent with the earlier request.
+    if (count >= kMaxNamedObjects) {
+        full = true;
+    } else {
+        FakeNamedObject& object = g_namedObjects[count];
+        rawCopy(object.key, sizeof(object.key), key);
+        object.magic = kNamedObjectMagic;
+        g_namedObjectCount.store(count + 1, std::memory_order_release);
+        created = reinterpret_cast<uintptr_t>(&object);
+    }
+    mutexUnlock(&g_namedObjectMutex);
+    if (full) {
         registerHostHandle(reinterpret_cast<uintptr_t>(&g_fakeObjectObject),
                            "namedObjectFor/table-full-sentinel");
         return reinterpret_cast<uintptr_t>(&g_fakeObjectObject);
     }
-    FakeNamedObject& object = g_namedObjects[g_namedObjectCount++];
-    object.magic = kNamedObjectMagic;
-    rawCopy(object.key, sizeof(object.key), key);
-    registerHostHandle(reinterpret_cast<uintptr_t>(&object), "namedObjectFor/new");
-    return reinterpret_cast<uintptr_t>(&object);
+    registerHostHandle(created, "namedObjectFor/new");
+    return created;
 }
 
 // First variadic JNI argument, read only when it is one of our own string
@@ -2716,8 +2913,24 @@ const char* platformStringForMethod(const char* name) {
     // getExternalStorageState is an int method (mounted閳?) 閳?see
     // platformIntForMethod; do not answer it from the string path.
     if (rawEquals(name, "getExternalStorageDir")) return "sdmc:/switch/rr3-native-rehost";
-    if (rawEquals(name, "getLocale")) return "zh_CN";
-    if (rawEquals(name, "getCountry")) return "CN";
+    if (rawEquals(name, "getLocale")) {
+        switch (platform::effectiveOverlayLanguage(switchPlatformSettings())) {
+            case platform::OverlayLanguage::ZhHant: return "zh_TW";
+            case platform::OverlayLanguage::En:     return "en_US";
+            case platform::OverlayLanguage::Ja:     return "ja_JP";
+            case platform::OverlayLanguage::ZhHans:
+            default:                                return "zh_CN";
+        }
+    }
+    if (rawEquals(name, "getCountry")) {
+        switch (platform::effectiveOverlayLanguage(switchPlatformSettings())) {
+            case platform::OverlayLanguage::ZhHant: return "TW";
+            case platform::OverlayLanguage::En:     return "US";
+            case platform::OverlayLanguage::Ja:     return "JP";
+            case platform::OverlayLanguage::ZhHans:
+            default:                                return "CN";
+        }
+    }
     if (rawEquals(name, "getMobileDataType")) return "";
     if (rawEquals(name, "GetWifiSSID")) return "";
     if (rawEquals(name, "getCarrier")) return "";
@@ -3243,16 +3456,22 @@ int32_t jniGetIntField(uintptr_t /*env*/, uintptr_t object, uintptr_t fieldId) {
     if (glyphvector::readIntField(object, jniFieldName(fieldId), &glyphValue)) {
         return glyphValue;
     }
-    const FakeTextureInfo* info =
-        reinterpret_cast<const FakeTextureInfo*>(object);
-    if (info->magic == kTextureInfoMagic) {
-        const char* name = jniFieldName(fieldId);
-        if (name == nullptr) return 0;
-        if (rawEquals(name, "texId")) return info->texId;
-        if (rawEquals(name, "width")) return info->width;
-        if (rawEquals(name, "height")) return info->height;
-        if (rawEquals(name, "texWidth")) return info->texWidth;
-        if (rawEquals(name, "texHeight")) return info->texHeight;
+    const uintptr_t texStart = reinterpret_cast<uintptr_t>(&g_textureInfos[0]);
+    const uintptr_t texEnd = reinterpret_cast<uintptr_t>(&g_textureInfos[kMaxTextureInfos]);
+    if (object >= texStart && object < texEnd &&
+        ((object - texStart) % sizeof(FakeTextureInfo)) == 0) {
+        mutexLock(&g_textureInfoMutex);
+        const FakeTextureInfo snap = *reinterpret_cast<const FakeTextureInfo*>(object);
+        mutexUnlock(&g_textureInfoMutex);
+        if (snap.magic == kTextureInfoMagic) {
+            const char* name = jniFieldName(fieldId);
+            if (name == nullptr) return 0;
+            if (rawEquals(name, "texId")) return snap.texId;
+            if (rawEquals(name, "width")) return snap.width;
+            if (rawEquals(name, "height")) return snap.height;
+            if (rawEquals(name, "texWidth")) return snap.texWidth;
+            if (rawEquals(name, "texHeight")) return snap.texHeight;
+        }
     }
     return 0;
 }
@@ -3281,21 +3500,25 @@ float jniGetFloatField(uintptr_t /*env*/, uintptr_t object, uintptr_t fieldId) {
 
 uintptr_t jniNewGlobalRef(uintptr_t /*env*/, uintptr_t object) {
     retainFakeObject(object, true);
+    retainByteArray(object, true);
     return object;
 }
 
 void jniDeleteGlobalRef(uintptr_t /*env*/, uintptr_t object) {
     releaseFakeObject(object, true);
+    releaseByteArray(object, true);
 }
 
 uintptr_t jniNewLocalRef(uintptr_t /*env*/, uintptr_t object) {
     ScopedJniTimer jniTimer;
     retainFakeObject(object, false);
+    retainByteArray(object, false);
     return object;
 }
 
 void jniDeleteLocalRef(uintptr_t /*env*/, uintptr_t object) {
     releaseFakeObject(object, false);
+    releaseByteArray(object, false);
 }
 
 uintptr_t jniIsSameObject(uintptr_t /*env*/, uintptr_t a, uintptr_t b) {
@@ -3668,11 +3891,19 @@ void jniPairMark(const char* phase, const char* name, uintptr_t methodId,
     (void)phase; (void)name; (void)methodId; (void)value;
 #else
     static constexpr unsigned kJniPairBudget = 4096;
-    static std::atomic<unsigned> g_jniPairEnter{kJniPairBudget};
-    static std::atomic<unsigned> g_jniPairExit{kJniPairBudget};
+    static std::atomic<unsigned> g_jniPairEnterUsed{0};
+    static std::atomic<unsigned> g_jniPairExitUsed{0};
     const bool entering = phase[0] == 'e' && phase[1] == 'n';
-    std::atomic<unsigned>& budget = entering ? g_jniPairEnter : g_jniPairExit;
-    const bool ok = budget.fetch_sub(1, std::memory_order_relaxed) != 0;
+    std::atomic<unsigned>& used = entering ? g_jniPairEnterUsed : g_jniPairExitUsed;
+    const unsigned prev = used.load(std::memory_order_relaxed);
+    if (prev > kJniPairBudget) {
+        return;
+    }
+    const unsigned idx = used.fetch_add(1, std::memory_order_relaxed);
+    if (idx > kJniPairBudget) {
+        return;
+    }
+    const bool ok = idx < kJniPairBudget;
     char line[176];
     __builtin_snprintf(line, sizeof(line), "site=%s method=%s mid=0x%llx v=0x%llx",
                        phase, name != nullptr ? name : "<null>",
@@ -3735,7 +3966,8 @@ uintptr_t jniCallObjectMethodV(uintptr_t /*env*/, uintptr_t object,
     // hot path and logs nothing at all until the sentinel is actually handed
     // over. ra is the guest's own return address, minus the load bias, which is
     // what turns "somewhere in 33 MB" into a callable site.
-    if (result == reinterpret_cast<uintptr_t>(&g_fakeObjectObject)) {
+    if (rr3::gfxPerCallLog() &&
+        result == reinterpret_cast<uintptr_t>(&g_fakeObjectObject)) {
         const uintptr_t bias = resolveMainImageLoadBias();
         const uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         char details[192];
@@ -3806,19 +4038,23 @@ uintptr_t jniCallStaticObjectMethodV(uintptr_t /*env*/, uintptr_t /*clazz*/,
     // with the exit log, and exhaustion is announced on a line of its own
     // rather than by dropping the name silently.
     static constexpr unsigned kJniStaticEnterBudget = 4096;
-    static std::atomic<unsigned> g_jniStaticEnterBudget{kJniStaticEnterBudget};
-    {
-        const bool enterOk =
-            g_jniStaticEnterBudget.fetch_sub(1, std::memory_order_relaxed) != 0;
-        char enter[176];
-        __builtin_snprintf(enter, sizeof(enter),
-                           "method=%s mid=0x%llx returns=%s budget=%u", name,
-                           (unsigned long long)methodId,
-                           returnsString ? "string" : "object",
-                           kJniStaticEnterBudget);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            enterOk ? "jni-static-enter" : "jni-static-enter-CAPPED",
-                            0, static_cast<unsigned long long>(methodId), enter);
+    static std::atomic<unsigned> g_jniStaticEnterUsed{0};
+    if (rr3::gfxPerCallLog() &&
+        g_jniStaticEnterUsed.load(std::memory_order_relaxed) <= kJniStaticEnterBudget) {
+        const unsigned idx =
+            g_jniStaticEnterUsed.fetch_add(1, std::memory_order_relaxed);
+        if (idx <= kJniStaticEnterBudget) {
+            const bool enterOk = idx < kJniStaticEnterBudget;
+            char enter[176];
+            __builtin_snprintf(enter, sizeof(enter),
+                               "method=%s mid=0x%llx returns=%s budget=%u", name,
+                               (unsigned long long)methodId,
+                               returnsString ? "string" : "object",
+                               kJniStaticEnterBudget);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                enterOk ? "jni-static-enter" : "jni-static-enter-CAPPED",
+                                0, static_cast<unsigned long long>(methodId), enter);
+        }
     }
 
     uintptr_t result;
@@ -3837,7 +4073,8 @@ uintptr_t jniCallStaticObjectMethodV(uintptr_t /*env*/, uintptr_t /*clazz*/,
     ::rr3::censusNoteImportFrom(__builtin_return_address(0), "jni:CallStaticObjectMethod");
     // Same probe as jniCallObjectMethodV: a sentinel return here names its own
     // guest call site, which is the half of the answer the registry cannot give.
-    if (result == reinterpret_cast<uintptr_t>(&g_fakeObjectObject)) {
+    if (rr3::gfxPerCallLog() &&
+        result == reinterpret_cast<uintptr_t>(&g_fakeObjectObject)) {
         const uintptr_t bias = resolveMainImageLoadBias();
         const uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
         char details[192];
@@ -3849,24 +4086,26 @@ uintptr_t jniCallStaticObjectMethodV(uintptr_t /*env*/, uintptr_t /*clazz*/,
                          static_cast<unsigned long long>(ra), details);
     }
 
-    // EXIT MARKER, own budget again. The entry log above says a call started;
-    // this says it finished. Without the pair, "the last method named was X"
-    // cannot be distinguished from "the call for X is the one that hung", which
-    // is the whole question. Cheap, and it is the difference between naming the
-    // culprit and naming its victim.
+    // EXIT MARKER, own saturated budget, gated behind gfxPerCallLog().
     {
         static constexpr unsigned kJniStaticExitBudget = 4096;
-        static std::atomic<unsigned> g_jniStaticExitBudget{kJniStaticExitBudget};
-        const bool exitOk =
-            g_jniStaticExitBudget.fetch_sub(1, std::memory_order_relaxed) != 0;
-        char exitLine[160];
-        __builtin_snprintf(exitLine, sizeof(exitLine),
-                           "method=%s mid=0x%llx ret=0x%llx", name,
-                           (unsigned long long)methodId,
-                           (unsigned long long)result);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            exitOk ? "jni-static-exit" : "jni-static-exit-CAPPED",
-                            0, static_cast<unsigned long long>(methodId), exitLine);
+        static std::atomic<unsigned> g_jniStaticExitUsed{0};
+        if (rr3::gfxPerCallLog() &&
+            g_jniStaticExitUsed.load(std::memory_order_relaxed) <= kJniStaticExitBudget) {
+            const unsigned idx =
+                g_jniStaticExitUsed.fetch_add(1, std::memory_order_relaxed);
+            if (idx <= kJniStaticExitBudget) {
+                const bool exitOk = idx < kJniStaticExitBudget;
+                char exitLine[160];
+                __builtin_snprintf(exitLine, sizeof(exitLine),
+                                   "method=%s mid=0x%llx ret=0x%llx", name,
+                                   (unsigned long long)methodId,
+                                   (unsigned long long)result);
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    exitOk ? "jni-static-exit" : "jni-static-exit-CAPPED",
+                                    0, static_cast<unsigned long long>(methodId), exitLine);
+            }
+        }
     }
 
     if (!perCallLogAllow("jni-static-obj")) {
@@ -4361,7 +4600,7 @@ int32_t jniCallBooleanMethodV(uintptr_t env, uintptr_t object,
     }
     if (name != nullptr) {
         if (rawEquals(name, "isAccelerometerAvailable")) {
-            return 1u;
+            return rr3::switchPlatformSettings().gyroEnabled ? 1u : 0u;
         }
         if (rawEquals(name, "isKeyboardInputShown")) {
             return switchKeyboardActive() ? 1u : 0u;
@@ -4576,9 +4815,11 @@ ShowMessageCall gateTraceShowMessage(void* args) {
             static_cast<long long>(call.idNegative),
             static_cast<long long>(call.idNeutral),
             static_cast<long long>(call.idPositive));
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "gate-show-message", static_cast<unsigned long long>(call.idPositive),
-                            static_cast<unsigned long long>(call.idNegative), details);
+        if (rr3::gfxPerCallLog()) {
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "gate-show-message", static_cast<unsigned long long>(call.idPositive),
+                                static_cast<unsigned long long>(call.idNegative), details);
+        }
     }
     return call;
 }
@@ -4729,7 +4970,7 @@ void cloudcellNativesResolveSelfTest() {
 // 80 ms: fast enough that the guest's next AssetDownloadService poll sees the
 // answer, slow enough that a permanently empty queue costs ~12 wakeups a
 // second and nothing else.
-constexpr int64_t kAlertPumpIntervalNanos = 8000000;
+constexpr int64_t kAlertPumpIntervalNanos = 80000000;
 
 // 0xEA01: the value libnx's condvarWaitTimeout documents for a wait that expired
 // on its own (switch/kernel/condvar.h: "@return Result code (0xEA01 on
@@ -5116,8 +5357,9 @@ void startAlertPump() {
         rawLog("alert-pump: threadCreate failed; queued alerts have no drain\n");
         return;
     }
-    if (alertCore >= 0 && (allowedMask & ~1ULL) != 0) {
-        svcSetThreadCoreMask(g_alertPumpThread.handle, alertCore, static_cast<u32>(allowedMask & ~1ULL));
+    const u64 secondaryAppMask = allowedMask & 0x6ULL;
+    if (alertCore >= 0 && secondaryAppMask != 0) {
+        svcSetThreadCoreMask(g_alertPumpThread.handle, alertCore, static_cast<u32>(secondaryAppMask));
     }
     // Never joined, on the census reporter's reasoning (pthread_bridge.cpp:2361):
     // the handoff must not block on a diagnostic thread. The process exit
@@ -5317,6 +5559,7 @@ struct CloudcellHttpRequestSlot {
     uint64_t callback;
 };
 constexpr size_t kCloudcellHttpRequestSlots = 64;
+Mutex g_ccHttpSlotsMutex{};
 CloudcellHttpRequestSlot g_ccHttpSlots[kCloudcellHttpRequestSlots]{};
 
 // Which host table, if any, an address belongs to.
@@ -5749,22 +5992,24 @@ void jniCallVoidMethodV(uintptr_t env, uintptr_t object,
                         ? static_cast<uint64_t>(
                               reinterpret_cast<uintptr_t>(decoded[5].l))
                         : 0;
-                CloudcellHttpRequestSlot* slot = nullptr;
+                int capturedSlot = -1;
+                mutexLock(&g_ccHttpSlotsMutex);
                 for (size_t i = 0; i < kCloudcellHttpRequestSlots; ++i) {
                     if (g_ccHttpSlots[i].object == object ||
                         g_ccHttpSlots[i].object == 0) {
-                        slot = &g_ccHttpSlots[i];
+                        g_ccHttpSlots[i].object = object;
+                        g_ccHttpSlots[i].callback = callback;
+                        capturedSlot = static_cast<int>(i);
                         break;
                     }
                 }
-                if (slot != nullptr) {
-                    slot->object = object;
-                    slot->callback = callback;
+                mutexUnlock(&g_ccHttpSlotsMutex);
+                if (capturedSlot >= 0) {
                     char got[128];
                     __builtin_snprintf(got, sizeof(got),
                                        "init-captured callback=0x%llx slot=%d",
                                        (unsigned long long)callback,
-                                       (int)(slot - g_ccHttpSlots));
+                                       capturedSlot);
                     guestViewWideLog("cc-http-callback",
                                      static_cast<unsigned long long>(callback),
                                      static_cast<unsigned long long>(object), got);
@@ -5777,57 +6022,38 @@ void jniCallVoidMethodV(uintptr_t env, uintptr_t object,
             }
         } else if (isHttpRequest && isPost) {
             uint64_t callback = 0;
+            mutexLock(&g_ccHttpSlotsMutex);
             for (size_t i = 0; i < kCloudcellHttpRequestSlots; ++i) {
                 if (g_ccHttpSlots[i].object == object) {
                     callback = g_ccHttpSlots[i].callback;
                     break;
                 }
             }
+            mutexUnlock(&g_ccHttpSlotsMutex);
             guestViewWideLog("cc-http-callback",
                              static_cast<unsigned long long>(callback),
                              static_cast<unsigned long long>(object),
                              callback != 0 ? "post has a callback"
                                            : "post has NO callback (init never seen)");
         } else if (isHttpRequest && isClose) {
-            // THE SLOT IS RELEASED HERE, AND IT HAS TO BE.
-            //
-            // A slot is only needed between the init that captures the
-            // callback and the post that uses it. The guest closes the
-            // request object afterwards, and until it does, the slot stays
-            // bound to that object.
-            //
-            // MEASURED 2026-10-27, archive 20261027-120631-eden-f1i: the table
-            // had EIGHT slots, the guest captured all eight, and 41 of its
-            // posts then found no callback at all - "post has NO callback
-            // (init never seen)" - because a ninth init had no free slot to
-            // take. The unanswered post was the MTX product catalogue
-            // request, so the guest got an EMPTY catalogue, the SKU list it
-            // builds from it had null fields, and NimbleMTX::
-            // RefreshNimbleCatalog() dereferenced one of them: "Unmapped
-            // Read64 @ 0x28".
-            //
-            // The table was sized for a guest that makes a handful of
-            // requests. Fixing the asset digests made the guest download
-            // 309 asset lists instead of 220 and finish the whole download,
-            // so the request count went past the table and the failure
-            // appeared - it had been hiding behind the digest storm.
-            //
-            // Releasing the slot on close is the real fix (the table is a
-            // window, not a ledger); the table is also bigger now, so a
-            // guest that opens many requests at once still fits.
+            int releasedSlot = -1;
+            mutexLock(&g_ccHttpSlotsMutex);
             for (size_t i = 0; i < kCloudcellHttpRequestSlots; ++i) {
                 if (g_ccHttpSlots[i].object == object) {
                     g_ccHttpSlots[i].object = 0;
                     g_ccHttpSlots[i].callback = 0;
-                    char got[96];
-                    __builtin_snprintf(got, sizeof(got),
-                                       "slot-released slot=%d",
-                                       (int)(&g_ccHttpSlots[i] - g_ccHttpSlots));
-                    guestViewWideLog("cc-http-callback",
-                                     static_cast<unsigned long long>(object),
-                                     static_cast<unsigned long long>(methodId), got);
+                    releasedSlot = static_cast<int>(i);
                     break;
                 }
+            }
+            mutexUnlock(&g_ccHttpSlotsMutex);
+            if (releasedSlot >= 0) {
+                char got[96];
+                __builtin_snprintf(got, sizeof(got),
+                                   "slot-released slot=%d", releasedSlot);
+                guestViewWideLog("cc-http-callback",
+                                 static_cast<unsigned long long>(object),
+                                 static_cast<unsigned long long>(methodId), got);
             }
         }
     }
@@ -6580,32 +6806,33 @@ void glyphFontRequest(uintptr_t fontHandle, float* sizePx, float* widthScale,
 // 176; 0x1ce37e8: SetByteArrayRegion, slot 208) put there.
 bool rr3ByteArrayView(uintptr_t handle, int32_t *outLength,
                       const uint8_t **outData) {
-    FakeByteArray *array = asByteArray(handle);
-    if (array == nullptr || outLength == nullptr || outData == nullptr) {
+    if (outLength == nullptr || outData == nullptr) {
         return false;
     }
-    if (array->data == nullptr || array->length <= 0) {
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray *array = asByteArrayLocked(handle);
+    if (array == nullptr || array->data == nullptr || array->length <= 0) {
+        mutexUnlock(&g_byteArrayMutex);
         return false;
     }
     *outLength = array->length;
     *outData = array->data;
+    mutexUnlock(&g_byteArrayMutex);
     return true;
 }
 
-// The raw first four bytes of a handle, for the one-line probe that says
-// whether a handle really is one of these records. Reads four bytes only when
-// the handle is a known record; otherwise it answers with the low bytes of
-// the handle itself, so the caller can tell "not a record" from "a record
-// whose magic is wrong".
 bool rr3ByteArrayMagic(uintptr_t handle, uint32_t *outMagic) {
     if (outMagic == nullptr) {
         return false;
     }
-    FakeByteArray *array = asByteArray(handle);
+    mutexLock(&g_byteArrayMutex);
+    FakeByteArray *array = asByteArrayLocked(handle);
     if (array != nullptr) {
         *outMagic = array->magic;
+        mutexUnlock(&g_byteArrayMutex);
         return true;
     }
+    mutexUnlock(&g_byteArrayMutex);
     *outMagic = static_cast<uint32_t>(handle & 0xffffffffu);
     return false;
 }
@@ -6684,10 +6911,75 @@ void perCallLogSiteCensus() {
                      details);
 }
 
+namespace {
+
+// Raise RR3's built-in streaming decompression buffer override (libRealRacing3.so
+// GOT 0x1F70AB0 -> .bss int32_t at 0x1FB517C, read by 0x13FB9E0) to RR3's own
+// official high-RAM tier value (0x1400000 = 20 MiB, matching 0xD00750).
+// Without this, RR3 falls back to 3,072,000 B (3 MiB) and fails decompression on
+// 1,850+ HD assets (5.59 MiB 2024 F1 liveries like Red Bull RB20 #11, 11.18 MiB
+// 4K WRC/GT3 masks, 5.59 MiB Monaco/Richmond track textures, 16.74 MiB GUI atlases).
+void applyGuestStreamingBufferFloor() {
+    constexpr uintptr_t kStreamingBufGotElfVa = 0x1F70AB0ULL;
+    constexpr uintptr_t kStreamingBufVarElfVa = 0x1FB517CULL;
+    constexpr int32_t kStreamingBufTargetBytes = 0x1400000;  // 20 MiB
+
+    const uintptr_t bias = resolveMainImageLoadBias();
+    if (bias == 0) {
+        return;
+    }
+    auto queryPerm = [](uintptr_t addr, size_t len, u32 reqPerm) -> bool {
+        if (addr == 0 || len == 0) return false;
+        MemoryInfo info{};
+        u32 pageInfo = 0;
+        if (R_FAILED(svcQueryMemory(&info, &pageInfo, addr))) return false;
+        if (info.type == MemType_Unmapped) return false;
+        if ((info.perm & reqPerm) != reqPerm) return false;
+        return (addr + len) <= (info.addr + info.size);
+    };
+
+    const uintptr_t gotAddr = bias + kStreamingBufGotElfVa;
+    if (!queryPerm(gotAddr, sizeof(uintptr_t), Perm_R)) {
+        return;
+    }
+    const uintptr_t varAddr = *reinterpret_cast<const uintptr_t*>(gotAddr);
+    if (varAddr != bias + kStreamingBufVarElfVa) {
+        char diag[160];
+        std::snprintf(diag, sizeof(diag),
+                      "skip=got-mismatch got=0x%llx expect=0x%llx",
+                      static_cast<unsigned long long>(varAddr),
+                      static_cast<unsigned long long>(bias + kStreamingBufVarElfVa));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "streaming-buffer-cap", 0, 0, diag);
+        return;
+    }
+    if (!queryPerm(varAddr, sizeof(int32_t), Perm_Rw)) {
+        return;
+    }
+    int32_t* pCap = reinterpret_cast<int32_t*>(varAddr);
+    const int32_t prev = *pCap;
+    if (prev < kStreamingBufTargetBytes) {
+        *pCap = kStreamingBufTargetBytes;
+    }
+    char diag[128];
+    std::snprintf(diag, sizeof(diag), "prev=%d new=%d got=0x%llx",
+                  static_cast<int>(prev), static_cast<int>(*pCap),
+                  static_cast<unsigned long long>(varAddr));
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "streaming-buffer-cap",
+                        static_cast<unsigned long long>(*pCap),
+                        static_cast<unsigned long long>(prev), diag);
+}
+
+}  // namespace
+
 GuestJniOnLoadProbe runGuestJniOnLoad(const char* progressPath) {
     GuestJniOnLoadProbe probe{};
     probe.attempted = true;
     ensureInitialized();
+    // Apply the 20 MiB streaming decompression buffer floor before JNI_OnLoad
+    // or any guest asset loader allocates the singleton streaming buffer.
+    applyGuestStreamingBufferFloor();
     // First guest-facing entry point of the run, and the first point at which
     // the loader has mapped the guest images, so it is where the alert-answer
     // export can be checked for real. One line, guarded, and it happens before
@@ -6854,14 +7146,18 @@ const JniNativeBinding* findJniNativeBinding(const char* className,
     if (className == nullptr || name == nullptr) {
         return nullptr;
     }
+    mutexLock(&g_jniNativeBindingsMutex);
+    const JniNativeBinding* found = nullptr;
     for (size_t index = 0; index < g_jniNativeBindingCount; ++index) {
         const JniNativeBinding& binding = g_jniNativeBindings[index];
         if (rawEquals(binding.className, className) &&
             rawEquals(binding.name, name)) {
-            return &binding;
+            found = &binding;
+            break;
         }
     }
-    return nullptr;
+    mutexUnlock(&g_jniNativeBindingsMutex);
+    return found;
 }
 
 void* guestActivityObject() {

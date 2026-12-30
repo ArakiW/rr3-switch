@@ -68,6 +68,7 @@
 #include "../../../include/rr3/gfx_text_probe.hpp"
 #include "../../../include/rr3/glyph_wrap.hpp"
 #include "../../../include/rr3/guest_filesystem.hpp"
+#include "../../../include/rr3/switch_platform.hpp"
 #include "../jni.h"
 #include "../jni_internals.h"
 #include "glyph_vector.h"
@@ -126,24 +127,69 @@ constexpr FaceChoice kGameFaces[] = {
     {"LCD.ttf", "romfs:/ui/LCD.ttf"},
     {"minion_pro_italic.otf", "romfs:/ui/minion_pro_italic.otf"},
     {"myriadp0.otf", "romfs:/ui/myriadp0.otf"},
-    // THE GAME'S ICON FONT.  It is opened as itself, and that is a MEASURED
-    // change -- see the note on kNonTextFaces below.
+    // THE GAME'S ICON AND DECAL ART FONTS.  Both are opened as themselves
+    // (never silently substituted with Latin text faces).
     {"r3_symbols.ttf", "romfs:/ui/r3_symbols.ttf"},
+    {"r3_decals.ttf", "romfs:/ui/r3_decals.ttf"},
 };
 
-// A slot for every exact game face plus the embedded CJK fallback. The cache
-// avoids resolving a face on every GlyphVector reused at a different size.
-constexpr size_t kFaceSlots = sizeof(kGameFaces) / sizeof(kGameFaces[0]) + 1;
+// A slot for every exact game face plus the embedded CJK fallback and room
+// for any dynamically discovered depot font.  The cache avoids resolving a
+// face on every GlyphVector reused at a different size.
+constexpr size_t kFaceSlots = sizeof(kGameFaces) / sizeof(kGameFaces[0]) + 8;
 struct FaceSlot {
     FT_Face face;
-    const char* request;
-    char path[96];
+    unsigned char* memBuf;
+    char request[96];
+    char path[128];
 };
 
 FT_Library g_library = nullptr;
 FaceSlot g_faces[kFaceSlots];
 size_t g_faceCount = 0;
 FT_Face g_cjkFace = nullptr;
+unsigned char* g_cjkMemBuf = nullptr;
+
+// Load font file into RAM once so FreeType never issues hundreds of random
+// small fseek()+fread() calls directly into LZ4-compressed romfs:/ blocks.
+bool openFaceMemoryBacked(const char* path, FT_Face* outFace, unsigned char** outBuf) {
+    if (path == nullptr || outFace == nullptr) return false;
+    *outFace = nullptr;
+    if (outBuf != nullptr) *outBuf = nullptr;
+#ifdef __SWITCH__
+    std::FILE* fp = std::fopen(path, "rb");
+    if (fp != nullptr) {
+        if (std::fseek(fp, 0, SEEK_END) == 0) {
+            const long sz = std::ftell(fp);
+            if (sz > 0 && sz <= 32 * 1024 * 1024 && std::fseek(fp, 0, SEEK_SET) == 0) {
+                unsigned char* buf = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(sz)));
+                if (buf != nullptr) {
+                    size_t done = 0;
+                    const size_t total = static_cast<size_t>(sz);
+                    while (done < total) {
+                        const size_t want = (total - done > 512u * 1024u) ? (512u * 1024u) : (total - done);
+                        const size_t got = std::fread(buf + done, 1, want, fp);
+                        if (got == 0) break;
+                        done += got;
+                    }
+                    std::fclose(fp);
+                    if (done == total &&
+                        FT_New_Memory_Face(g_library, buf, static_cast<FT_Long>(total), 0, outFace) == 0 &&
+                        *outFace != nullptr) {
+                        if (outBuf != nullptr) *outBuf = buf;
+                        return true;
+                    }
+                    std::free(buf);
+                    *outFace = nullptr;
+                    return false;
+                }
+            }
+        }
+        std::fclose(fp);
+    }
+#endif
+    return FT_New_Face(g_library, path, 0, outFace) == 0 && *outFace != nullptr;
+}
 
 // FreeType faces are not thread-safe. One lock covers faces and rasterization.
 Mutex g_glyphMutex;
@@ -199,9 +245,17 @@ Mutex g_glyphMutex;
 // LCD.ttf is NOT in this list, even though its upem is 2048 too: it is the
 // game's display face for the HUD's digits, and its digit advances 0.71 em
 // with an ink box 0.62 x 1.00 em. It is used as it is.
-constexpr const char* kNonTextFaces[] = {
+// Art/symbol fonts whose codepoints map to vector icons or vehicle livery
+// vinyls rather than Latin/CJK prose.  They are opened as themselves (never
+// replaced with Conduit/CJK letters), and missing codepoints in them must
+// never fall back to CJK/shared text fonts.
+constexpr const char* kArtFaces[] = {
+    "r3_symbols.ttf",
     "r3_decals.ttf",
 };
+
+// Kept empty: no RR3 depot font is blacklisted into text substitution.
+constexpr const char* const* kNonTextFaces = nullptr;
 
 const char* basenameOf(const char* path) {
     if (path == nullptr) {
@@ -247,15 +301,12 @@ const char* basenameOf(const char* path) {
 FT_Face openFace(const char* romfsPath, bool allowDepot = true);
 FT_Face cjkFace();
 
-// Is this face one of the game's SYMBOL fonts, which the port deliberately
-// replaces with a text face?  (See kNonTextFaces.  r3_symbols.ttf is NOT
-// one of them any more: it is the game's ICON font and it is opened as
-// itself, so its icons are the game's icons.)
-bool isNonTextFace(const char* base) {
+// True when `base` is one of RR3's vector art/icon/decal faces.
+bool isArtFaceName(const char* base) {
     if (base == nullptr) {
         return false;
     }
-    for (const char* name : kNonTextFaces) {
+    for (const char* name : kArtFaces) {
         if (strcmp(base, name) == 0) {
             return true;
         }
@@ -263,20 +314,47 @@ bool isNonTextFace(const char* base) {
     return false;
 }
 
-// The game's ICON font.  It is opened as itself, unless "iconfont=0" in
-// rr3-gfx.conf puts the old behaviour back for an A/B.
+bool isNonTextFace(const char* base) {
+    return isArtFaceName(base);
+}
+
+bool hasFontExtension(const char* base) {
+    if (base == nullptr) {
+        return false;
+    }
+    const size_t len = strlen(base);
+    if (len < 5) {
+        return false;
+    }
+    const char* ext = base + (len - 4);
+    auto eqCi = [](const char* a, const char* b) {
+        for (int i = 0; i < 4; ++i) {
+            char ca = a[i];
+            char cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    return eqCi(ext, ".ttf") || eqCi(ext, ".otf");
+}
+
+// The game's ICON and DECAL art fonts.  r3_symbols.ttf is opened as itself,
+// unless "iconfont=0" in rr3-gfx.conf puts the old behaviour back for an A/B.
+// r3_decals.ttf is ALWAYS opened as itself (never replaced with Latin letters).
 constexpr const char* kIconFaceFile = "r3_symbols.ttf";
+constexpr const char* kDecalFaceFile = "r3_decals.ttf";
 
 // The face the port draws with, for a face the guest asked for.
 //
 // THE ORDER MATTERS:
-//   1. the game's own face, by EXACT name -- the one the guest measured
-//      its layout with;
-//   2. the Conduit pair, in the requested weight, for everything else.
-//
-// A face that is staged but not present in this build fails to open and
-// falls through to (2), which is what the port did before this table
-// existed.
+//   1. the game's own face, by EXACT name in kGameFaces -- the one the guest
+//      measured its layout with;
+//   2. dynamic depot lookup for any other *.ttf / *.otf requested by the guest
+//      (romfs:/ui/<base> -> sidecar ui/<base> -> rr3core:/files/.depot/<base>);
+//   3. the Conduit pair, in the requested weight, for genuinely absent text
+//      faces only (NEVER for art/icon/decal faces).
 FT_Face openFaceFor(const char* requestedPath, bool bold) {
     const char* base = basenameOf(requestedPath);
     for (const FaceChoice& choice : kGameFaces) {
@@ -290,10 +368,22 @@ FT_Face openFaceFor(const char* requestedPath, bool bold) {
             break;
         }
         FT_Face face = openFace(choice.romfs);
-        if (face != nullptr || strcmp(choice.file, kIconFaceFile) == 0) {
+        if (face != nullptr || strcmp(choice.file, kIconFaceFile) == 0 ||
+            strcmp(choice.file, kDecalFaceFile) == 0) {
             return face;
         }
         break;
+    }
+    if (base[0] != '\0' && hasFontExtension(base)) {
+        char dynamicRomfs[96]{};
+        const int written =
+            snprintf(dynamicRomfs, sizeof(dynamicRomfs), "romfs:/ui/%s", base);
+        if (written > 0 && static_cast<size_t>(written) < sizeof(dynamicRomfs)) {
+            FT_Face dyn = openFace(dynamicRomfs);
+            if (dyn != nullptr) {
+                return dyn;
+            }
+        }
     }
     FT_Face face = openFace(bold ? "romfs:/ui/ConduitITCPro-Bold.otf"
                                   : "romfs:/ui/ConduitITCPro-Regular.otf");
@@ -311,8 +401,9 @@ FT_Face openFace(const char* romfsPath, bool allowDepot) {
     }
     char path[sizeof(FaceSlot::path)]{};
     FT_Face face = nullptr;
+    unsigned char* memBuf = nullptr;
     bool opened = rr3::resolvePortAssetPath(romfsPath, path, sizeof(path)) &&
-                  FT_New_Face(g_library, path, 0, &face) == 0 && face != nullptr;
+                  openFaceMemoryBacked(path, &face, &memBuf);
     if (!opened && allowDepot && rr3::externalDataReady()) {
         // A clean NRO already mounts the user's original fonts in its core
         // data volume (or the equivalent loose depot layout).
@@ -321,17 +412,30 @@ FT_Face openFace(const char* romfsPath, bool allowDepot) {
             : "rr3core:/files/.depot";
         const int written = snprintf(path, sizeof(path), "%s/%s", depot, basenameOf(romfsPath));
         opened = written > 0 && static_cast<size_t>(written) < sizeof(path) &&
-                 FT_New_Face(g_library, path, 0, &face) == 0 && face != nullptr;
+                 openFaceMemoryBacked(path, &face, &memBuf);
     }
     if (!opened) {
         return nullptr;
     }
     FaceSlot& slot = g_faces[g_faceCount];
     slot.face = face;
-    slot.request = romfsPath;
+    slot.memBuf = memBuf;
+    snprintf(slot.request, sizeof(slot.request), "%s", romfsPath);
     snprintf(slot.path, sizeof(slot.path), "%s", path);
     ++g_faceCount;
     return face;
+}
+
+bool isArtFace(FT_Face face) {
+    if (face == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < g_faceCount; ++i) {
+        if (g_faces[i].face == face) {
+            return isArtFaceName(basenameOf(g_faces[i].request));
+        }
+    }
+    return false;
 }
 
 // The romfs path of a face that is already open, or "" when it is not one
@@ -362,11 +466,17 @@ const char* facePath(FT_Face face) {
 
 // The Chinese face, opened on demand. It is a big file, so it is only
 // touched when the Latin face has no glyph for a codepoint.
+constexpr const char* kCjkSdFacePath = "sdmc:/switch/rr3-native-rehost/ui/NotoSansCJKsc-RR3Bootstrap.otf";
 constexpr const char* kCjkFacePath = "romfs:/ui/NotoSansCJKsc-RR3Bootstrap.otf";
 
 FT_Face cjkFace() {
     if (g_cjkFace == nullptr) {
-        g_cjkFace = openFace(kCjkFacePath, false);
+        // Prefer SD-card hotfix full 44,810-glyph Noto CJK font (so v0.43.0-v0.43.4 Hotfix ZIP
+        // upgraders also receive complete zh_tw/ja coverage without redownloading Base.nsp).
+        if (!openFaceMemoryBacked(kCjkSdFacePath, &g_cjkFace, &g_cjkMemBuf)) {
+            g_cjkFace = nullptr;
+            g_cjkFace = openFace(kCjkFacePath, false);
+        }
     }
     return g_cjkFace;
 }
@@ -438,8 +548,60 @@ struct SharedFontSlot {
     PlFontData data;
     bool hasData;
     bool triedFace;
+    bool verifiedRam;
     FT_Face face;
 };
+
+bool verifySharedRamFace(FT_Face face, PlSharedFontType type) {
+    if (face == nullptr || face->num_glyphs < 3000) {
+        return false;
+    }
+    uint32_t probeCp = 0x4E2Du;  // '中'
+    bool requireCenter = true;
+    if (type == PlSharedFontType_Standard) {
+        probeCp = 0x0041u;  // 'A'
+        requireCenter = false;
+    } else if (type == PlSharedFontType_ExtChineseSimplified) {
+        probeCp = 0x3400u;
+        requireCenter = false;
+    } else if (type == PlSharedFontType_KO) {
+        probeCp = 0xAC00u;  // '가'
+        requireCenter = false;
+    } else if (type == PlSharedFontType_NintendoExt) {
+        return false;  // Symbol-only font; never preempt text faces
+    }
+    const FT_UInt gi = FT_Get_Char_Index(face, probeCp);
+    if (gi == 0) {
+        return false;
+    }
+    if (FT_Set_Pixel_Sizes(face, 0, 20) != 0 ||
+        FT_Load_Glyph(face, gi, FT_LOAD_RENDER) != 0) {
+        return false;
+    }
+    const FT_Bitmap& bm = face->glyph->bitmap;
+    if (bm.buffer == nullptr || bm.width < 6 || bm.rows < 6) {
+        return false;
+    }
+    const int pitch = bm.pitch >= 0 ? bm.pitch : -bm.pitch;
+    unsigned nonZero = 0;
+    for (unsigned r = 0; r < bm.rows; ++r) {
+        const uint8_t* row = bm.buffer + r * pitch;
+        for (unsigned c = 0; c < bm.width; ++c) {
+            if (row[c] > 32) ++nonZero;
+        }
+    }
+    if (nonZero < 12) {
+        return false;
+    }
+    if (requireCenter) {
+        const uint8_t center =
+            bm.buffer[(bm.rows / 2) * pitch + (bm.width / 2)];
+        if (center < 48) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool g_sharedFontsProbed = false;
 SharedFontSlot g_sharedFonts[kSharedFontCount]{};
@@ -486,9 +648,18 @@ FT_Face sharedFontFace(size_t index) {
                 static_cast<FT_Long>(slot.data.size), 0, &face) == 0 &&
             face != nullptr) {
             slot.face = face;
+            slot.verifiedRam = verifySharedRamFace(face, kSharedFontOrder[index]);
         }
     }
     return slot.face;
+}
+
+FT_Face verifiedSharedFontFace(size_t index) {
+    FT_Face f = sharedFontFace(index);
+    if (f == nullptr || index >= kSharedFontCount || !g_sharedFonts[index].verifiedRam) {
+        return nullptr;
+    }
+    return f;
 }
 
 // Zero-width formatting / control codepoints that must never fall through to
@@ -590,12 +761,11 @@ FT_UInt glyphIndex(FT_Face face, FT_Face fallback, uint32_t codepoint,
     if (index != 0) {
         return index;
     }
-    if (fallback != nullptr && fallback != face) {
-        const FT_UInt alt = FT_Get_Char_Index(fallback, codepoint);
-        if (alt != 0) {
-            *used = fallback;
-            return alt;
-        }
+    // Art/icon/decal fonts (r3_symbols.ttf, r3_decals.ttf) must NEVER fall back
+    // to CJK or Horizon OS text faces for unmapped slots, or missing art glyphs
+    // turn into mojibake Latin/Kanji letters.
+    if (isArtFace(face)) {
+        return 0;
     }
     if (codepoint >= 0xF000u && codepoint <= 0xF0FFu && rr3::gfxIconFontEnabled()) {
         FT_Face sym = openFace("romfs:/ui/r3_symbols.ttf");
@@ -607,8 +777,45 @@ FT_UInt glyphIndex(FT_Face face, FT_Face fallback, uint32_t codepoint,
             }
         }
     }
+    // Prefer verified in-RAM Switch OS shared TrueType fonts BEFORE hitting
+    // file-backed 16.4 MB CFF NotoSansCJKsc-RR3Bootstrap.otf (~15x faster cold
+    // CJK menu text rasterization on real Switch; emulator stub fonts fail
+    // verifySharedRamFace() and fall through cleanly to Noto OTF below!).
+    const rr3::platform::OverlayLanguage lang =
+        rr3::platform::effectiveOverlayLanguage(rr3::switchPlatformSettings());
+    auto orderedSlot = [&](size_t i) -> size_t {
+        if (lang == rr3::platform::OverlayLanguage::ZhHant) {
+            static constexpr size_t kTwOrder[kSharedFontCount] = {3, 2, 0, 1, 4, 5};
+            return kTwOrder[i];
+        }
+        if (lang == rr3::platform::OverlayLanguage::Ja) {
+            static constexpr size_t kJaOrder[kSharedFontCount] = {2, 3, 0, 1, 4, 5};
+            return kJaOrder[i];
+        }
+        return i;
+    };
+    if (!(codepoint >= 0xF000u && codepoint <= 0xF0FFu)) {
+        for (size_t i = 0; i < kSharedFontCount; ++i) {
+            FT_Face shared = verifiedSharedFontFace(orderedSlot(i));
+            if (shared == nullptr || shared == face) {
+                continue;
+            }
+            const FT_UInt alt = FT_Get_Char_Index(shared, codepoint);
+            if (alt != 0) {
+                *used = shared;
+                return alt;
+            }
+        }
+    }
+    if (fallback != nullptr && fallback != face) {
+        const FT_UInt alt = FT_Get_Char_Index(fallback, codepoint);
+        if (alt != 0) {
+            *used = fallback;
+            return alt;
+        }
+    }
     for (size_t i = 0; i < kSharedFontCount; ++i) {
-        FT_Face shared = sharedFontFace(i);
+        FT_Face shared = sharedFontFace(orderedSlot(i));
         if (shared == nullptr || shared == face) {
             continue;
         }
@@ -1608,7 +1815,7 @@ void renderText(uintptr_t self, uintptr_t fontHandle, const char* text,
             const FT_Error sizeError = sizeFace(face, request.sizePx);
             noteFace(request.path, face, 0, request.sizePx, sizeError);
         }
-        fallback = cjkFace();
+        fallback = isArtFace(face) ? nullptr : cjkFace();
         if (fallback != nullptr) {
             const FT_Error sizeError = sizeFace(fallback, request.sizePx);
             noteFace(kCjkFacePath, fallback, 0, request.sizePx, sizeError);
@@ -1930,7 +2137,7 @@ bool uploadTexture(uintptr_t self) {
         const FT_Error sizeError = sizeFace(face, state->sizePx);
         noteFace(state->fontPath, face, 0, state->sizePx, sizeError);
     }
-    FT_Face fallback = cjkFace();
+    FT_Face fallback = isArtFace(face) ? nullptr : cjkFace();
     if (fallback != nullptr) {
         const FT_Error sizeError = sizeFace(fallback, state->sizePx);
         noteFace(kCjkFacePath, fallback, 0, state->sizePx, sizeError);
@@ -2130,41 +2337,29 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
     }
     FT_Face face = nullptr;
     FT_Face fallback = nullptr;
-    // The guest's scale factor.  A scale outside this range is a bug in the
-    // caller, not something to honour: the Java would produce a texture with
-    // no visible text, and so would the port.
-    const float f = (scale > 0.f && scale < 64.f) ? scale : 1.f;
+    // The guest's scale factor.  High-res customisation decal textures
+    // (1024/2048 px) can pass large scales (> 64.0) for small-point vinyl
+    // vectors, so accept any positive finite scale up to 1024.0.
+    const float f =
+        (scale > 0.f && scale <= 1024.f && isfinite(scale)) ? scale : 1.f;
     if (g_library != nullptr) {
         face = openFaceFor(state->fontPath, state->bold);
         if (face != nullptr) {
-            // THE GUEST'S OWN CONTRACT, VERBATIM.
+            // THE GUEST'S OWN CONTRACT, VERBATIM (GlyphVector.java:356-367):
             //
-            // GlyphVector.renderToTexture(int texId, int w, int h, float f):
-            //
-            //     float fWidth = (i2 - (this.m_bounds.width() * f)) * 0.5f;
+            //     canvas.translate(0.0f, h);
+            //     canvas.scale(1.0f, -1.0f);
+            //     float fWidth = (w - (this.m_bounds.width() * f)) * 0.5f;
             //     canvas.translate(fWidth - (rect.left * f),
-            //                      ((f2 - (rect.height() * f)) * 0.5f) - (this.m_bounds.top * f));
+            //                      ((h - (rect.height() * f)) * 0.5f) - (rect.top * f));
             //     canvas.scale(f, f);
             //     canvas.drawText(this.m_text, 0.0f, 0.0f, this.m_paint);
-            //
-            // THREE THINGS THAT MATTER, AND THE PORT HAD NONE OF THEM RIGHT:
-            //
-            //  1. THE GLYPHS ARE SCALED BY f.  The canvas is scaled before
-            //     drawText, so the text is rendered at textSize*f.  The port
-            //     used `scale` ONLY to compute the origin and then rasterised
-            //     the glyphs at their FULL size, so the text came out 1/f too
-            //     big.  (Rendering at textSize*f is geometrically the same as
-            //     scaling the canvas; only the hinting differs.)
-            //  2. THE TEXT IS CENTRED BY ITS INK BOX, not by the ascent.
-            //  3. THE PEN IS AT fWidth - rect.left*f, i.e. the INK-left
-            //     minus the left bearing -- not the ink-left itself.
-            //
-            // This path had NO LOG LINE at all, so a wrong answer here was
-            // invisible; the log line below is what makes it checkable.
+            //     GLUtils.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bitmap,
+            //                           GL_LUMINANCE (6409), GL_UNSIGNED_BYTE (5121));
             const float scaledSize = state->sizePx * f;
             const FT_Error sizeError = sizeFace(face, scaledSize);
             noteFace(state->fontPath, face, 0, scaledSize, sizeError);
-            fallback = cjkFace();
+            fallback = isArtFace(face) ? nullptr : cjkFace();
             if (fallback != nullptr && fallback != face) {
                 const FT_Error fallbackSizeError = sizeFace(fallback, scaledSize);
                 noteFace(kCjkFacePath, fallback, 0, scaledSize, fallbackSizeError);
@@ -2175,19 +2370,51 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
         mutexUnlock(&g_glyphMutex);
         return 0;
     }
-    // The Java centres the text by its INK BOX and draws it at textSize*f.
-    // The ink box is boundsW x boundsH; the left bearing is -offsetX and the
-    // ink top (relative to the baseline) is -offsetY - boundsH.
+    // Centre by ink box exactly as GlyphVector.java:359-362:
+    //   rect.left = -facade->offsetX
+    //   rect.top  = -facade->offsetY - facade->boundsH  (negative: above baseline)
+    //   penX      = (w - boundsW * f) * 0.5f - rect.left * f
+    //   baselineY = (h - boundsH * f) * 0.5f - rect.top  * f
     const float inkW = facade->boundsW * f;
     const float inkH = facade->boundsH * f;
     const float inkLeft = (static_cast<float>(w) - inkW) * 0.5f;
     const float penX = inkLeft + facade->offsetX * f;
-    const float inkTop = -facade->offsetY - facade->boundsH;
-    const float baselineY = static_cast<float>(h) * 0.5f + inkH * 0.5f + inkTop * f;
+    const float rectTop = -facade->offsetY - facade->boundsH;
+    const float baselineY =
+        (static_cast<float>(h) - inkH) * 0.5f - rectTop * f;
     rasterizeLine(face, fallback, state->sizePx * f, state->text, state->textLen,
                   state->widthScale, penX, baselineY, w, h, coverage, true);
+
+    // Match GlyphVector.java:357-358 (canvas.translate(0, h); canvas.scale(1, -1);)
+    // by flipping the rasterized coverage rows vertically before upload.
+    for (int y = 0; y < h / 2; ++y) {
+        uint8_t* topRow = coverage + static_cast<size_t>(y) * static_cast<size_t>(w);
+        uint8_t* botRow =
+            coverage + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const uint8_t tmp = topRow[x];
+            topRow[x] = botRow[x];
+            botRow[x] = tmp;
+        }
+    }
+
+    size_t inkedPixels = 0;
+    const size_t totalPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < totalPixels; ++i) {
+        if (coverage[i] != 0) {
+            ++inkedPixels;
+        }
+    }
+
+    ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texId));
+    ::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    // Match GlyphVector.java:367 (6409 = GL_LUMINANCE, 5121 = GL_UNSIGNED_BYTE)
+    // and RR3's BAKE_DECAL_* fragment shaders, which sample decalTexture.r.
+    ::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_LUMINANCE,
+                      GL_UNSIGNED_BYTE, coverage);
+    const GLenum glErr = ::glGetError();
     {
-        char details[256];
+        char details[320];
         char preview[48];
         size_t n = 0;
         for (size_t i = 0; i < state->textLen && n + 1 < sizeof(preview); ++i) {
@@ -2198,16 +2425,14 @@ jboolean gv_renderToTexture(JNIEnv*, jobject self, jint texId, jint width,
         snprintf(details, sizeof(details),
                  "texId=%d w=%d h=%d scale=%.4f size=%.1f scaledSize=%.1f "
                  "boundsW=%.1f boundsH=%.1f inkW=%.1f inkH=%.1f penX=%.1f "
-                 "baselineY=%.1f textLen=%u text=\"%s\"",
+                 "baselineY=%.1f inked=%zu glerr=0x%x face=%s textLen=%u text=\"%s\"",
                  static_cast<int>(texId), w, h, f, state->sizePx,
                  state->sizePx * f, facade->boundsW, facade->boundsH, inkW, inkH,
-                 penX, baselineY, static_cast<unsigned>(state->textLen), preview);
+                 penX, baselineY, inkedPixels, static_cast<unsigned>(glErr),
+                 basenameOf(facePath(face)), static_cast<unsigned>(state->textLen),
+                 preview);
         rr3::guestViewWideLog("glyph-rtt", 0, 0, details);
     }
-    ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texId));
-    ::glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    ::glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_ALPHA, GL_UNSIGNED_BYTE,
-                      coverage);
     // Restore the shared faces for the next caller.
     sizeFace(face, state->sizePx);
     if (fallback != nullptr && fallback != face) {
@@ -2439,7 +2664,7 @@ bool measureSingleGlyph(const char* path, bool bold, float sizePx,
         mutexUnlock(&g_glyphMutex);
         return false;
     }
-    FT_Face fallback = cjkFace();
+    FT_Face fallback = isArtFace(face) ? nullptr : cjkFace();
     const GlyphMetricEntry& gm =
         resolveGlyphMetrics(face, fallback, sizePx, codepoint);
     if (gm.hasBitmap) {
@@ -2501,7 +2726,7 @@ bool rasterizeSingleGlyph(const char* path, bool bold, float sizePx,
         mutexUnlock(&g_glyphMutex);
         return false;
     }
-    FT_Face fallback = cjkFace();
+    FT_Face fallback = isArtFace(face) ? nullptr : cjkFace();
     const GlyphMetricEntry& gm =
         resolveGlyphMetrics(face, fallback, sizePx, codepoint);
 
@@ -2529,8 +2754,8 @@ bool rasterizeSingleGlyph(const char* path, bool bold, float sizePx,
     int32_t bmpH = static_cast<int32_t>(fCeil2 - fFloor2);
     if (bmpW < 1) bmpW = 1;
     if (bmpH < 1) bmpH = 1;
-    if (bmpW > 512) bmpW = 512;
-    if (bmpH > 512) bmpH = 512;
+    if (bmpW > 2048) bmpW = 2048;
+    if (bmpH > 2048) bmpH = 2048;
     const int32_t byteCount = bmpW * bmpH;
 
     uint8_t* dst = allocFn(allocCtx, byteCount);

@@ -141,6 +141,20 @@ class SwitchPlatformContractTest(unittest.TestCase):
         inp_text = GUEST_INPUT.read_text(encoding="utf-8", errors="replace")
         self.assertIn("sampleSwitchGyro(", inp_text)
         self.assertIn("updateSwitchRumble(", inp_text)
+        self.assertNotIn(
+            "Java_com_firemint_realracing_Input_updateAccelValues",
+            inp_text,
+            "Raw Switch gravity must never be forwarded into RR3 Input_updateAccelValues",
+        )
+
+        sw_text = (REPO / "native-switch" / "source" / "switch_platform.cpp").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertNotIn(
+            "g_settings.gyroEnabled || g_guestAccelRequested",
+            sw_text,
+            "SixAxis sensors must only poll when user enables gyroEnabled",
+        )
 
         jni_text = JNI_BRIDGE.read_text(encoding="utf-8", errors="replace")
         for token in (

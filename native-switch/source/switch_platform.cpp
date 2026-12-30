@@ -1,15 +1,19 @@
 #include "rr3/switch_platform.hpp"
+#include "rr3/switch_recorder.hpp"
 
 #include "rr3/elf_preflight.hpp"
 #include "rr3/fmod_audout.hpp"
 #include "rr3/gfx_backend.hpp"
 #include "rr3/jni_bridge.hpp"
+#include "rr3/mod_manager.hpp"
+#include "rr3/next_shaders.hpp"
 #include "rr3/player_name_patch.hpp"
 #include "rr3/recovery_guard.hpp"
 
 #include <switch.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -33,6 +37,7 @@ std::atomic<bool> g_pendingPauseGuest{false};
 std::atomic<bool> g_pendingResumeGuest{false};
 std::atomic<bool> g_vibResyncNeeded{true};
 std::atomic<bool> g_sixAxisResyncNeeded{true};
+std::atomic<bool> g_gyroNeutralResetRequested{true};
 std::atomic<bool> g_guestAccelRequested{false};
 bool g_guestPausedByHost = false;
 
@@ -54,6 +59,8 @@ HidNpadStyleTag g_sixAxisStyle = static_cast<HidNpadStyleTag>(0);
 bool g_sixAxisRunning = false;
 
 // Software keyboard request queue (populated from JNI, serviced at frame top)
+bool g_deferSettingsSave = false;
+bool g_settingsSavePending = false;
 Mutex g_kbdMutex = 0;
 struct KeyboardRequest {
     bool pending{false};
@@ -81,7 +88,7 @@ void loadSettingsFromDisk() {
 }
 
 void saveSettingsToDisk() {
-    char buf[768];
+    char buf[4096];
     const size_t len =
         platform::formatSwitchConfig(g_settings, buf, sizeof(buf));
     if (len == 0) {
@@ -93,6 +100,18 @@ void saveSettingsToDisk() {
     }
     std::fwrite(buf, 1, len, fp);
     std::fclose(fp);
+}
+
+void applyJoyConHoldType(bool wheelMode) {
+    if (wheelMode) {
+        hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+        hidSetNpadJoyAssignmentModeSingleByDefault(HidNpadIdType_No1);
+    } else {
+        hidSetNpadJoyHoldType(HidNpadJoyHoldType_Vertical);
+        hidSetNpadJoyAssignmentModeDual(HidNpadIdType_No1);
+    }
+    g_sixAxisResyncNeeded.store(true, std::memory_order_release);
+    g_vibResyncNeeded.store(true, std::memory_order_release);
 }
 
 HidNpadStyleTag primaryStyleFromSet(u32 styleSet, bool isHandheld) {
@@ -257,6 +276,7 @@ void onAppletHookCallback(AppletHookType hook, void* /*param*/) {
                 if (!g_isSuspended.exchange(true, std::memory_order_acq_rel)) {
                     audout::setSuspended(true);
                     sendZeroVibrationNow();
+                    switchPlatformFlushDeferredSave();
                     g_pendingResumeGuest.store(false, std::memory_order_release);
                     g_pendingPauseGuest.store(true, std::memory_order_release);
                 }
@@ -294,6 +314,7 @@ void onAppletHookCallback(AppletHookType hook, void* /*param*/) {
         case AppletHookType_OnExitRequest: {
             g_exitRequested.store(true, std::memory_order_release);
             sendZeroVibrationNow();
+            switchPlatformFlushDeferredSave();
             break;
         }
         default:
@@ -357,7 +378,13 @@ void initSwitchPlatform() {
     }
     g_initialized = true;
     loadSettingsFromDisk();
+    modManagerInit();
+    next_shaders::syncLiveParamsFromSettings(g_settings);
     setCustomPlayerName(g_settings.playerName);
+    hidEnableUsbFullKeyController(true);
+    if (g_settings.joyconWheelMode) {
+        applyJoyConHoldType(true);
+    }
 
     const bool docked =
         (appletGetOperationMode() == AppletOperationMode_Console);
@@ -375,25 +402,42 @@ void initSwitchPlatform() {
         g_hookInstalled = true;
     }
 
+    initSwitchRecording(g_settings.videoCaptureEnabled);
+
     int targetW = 1280;
     int targetH = 720;
     resolveSwitchStartupSurfaceSize(&targetW, &targetH);
-    char diag[192];
+    char diag[288];
     std::snprintf(
         diag, sizeof(diag),
-        "op=%s res=%s target=%dx%d rumble=%s gyro=%s sens=%d",
+        "op=%s res=%s target=%dx%d rumble=%s gyro=%s sens=%d smoke=%s "
+        "next=%s aces=%s bloom=%s cc=%s road=%s gi=%s metal=%s",
         docked ? "docked" : "handheld",
         platform::resolutionModeName(g_settings.resolutionMode),
         targetW, targetH,
         platform::rumbleLevelName(g_settings.rumbleLevel),
         g_settings.gyroEnabled ? "on" : "off",
-        g_settings.gyroSensitivityPct);
+        g_settings.gyroSensitivityPct,
+        platform::smokeLevelName(g_settings.smokeLevel),
+        platform::nextLookStyleName(g_settings.nextStyle),
+        platform::acesToneMapName(g_settings.acesToneMap),
+        platform::bloomLevelName(g_settings.bloomLevel),
+        platform::clearcoatLevelName(g_settings.clearcoatLevel),
+        platform::trackSurfaceName(g_settings.trackSurface),
+        platform::fakeGiLevelName(g_settings.fakeGiLevel),
+        platform::metalPbrLevelName(g_settings.metalPbrLevel));
     appendGuestBootLine(kSwitchLogPath, "switch-platform-init", 0, 0, diag);
 }
 
 void shutdownSwitchPlatform() {
+    switchPlatformSetDeferredSave(false);
+    switchPlatformFlushDeferredSave();
+    shutdownSwitchRecording();
     sendZeroVibrationNow();
     stopSixAxisSensors();
+    if (g_settings.joyconWheelMode) {
+        applyJoyConHoldType(false);
+    }
     audout::setSuspended(false);
     if (g_hookInstalled) {
         appletUnhook(&g_appletHookCookie);
@@ -411,6 +455,8 @@ const platform::SwitchSettings& switchPlatformSettings() {
 
 void updateSwitchPlatformSettings(const platform::SwitchSettings& settings,
                                   bool saveToDisk) {
+    const bool prevWheelMode = g_settings.joyconWheelMode;
+    const bool prevVideoCap = g_settings.videoCaptureEnabled;
     g_settings = settings;
     platform::sanitizePlayerName(settings.playerName, g_settings.playerName,
                                  sizeof(g_settings.playerName));
@@ -419,6 +465,31 @@ void updateSwitchPlatformSettings(const platform::SwitchSettings& settings,
         platform::clampInt(g_settings.gyroSensitivityPct, 40, 200);
     g_settings.gyroDeadzonePct =
         platform::clampInt(g_settings.gyroDeadzonePct, 0, 20);
+    g_settings.rewardMultiplier =
+        platform::normalizeRewardMultiplier(g_settings.rewardMultiplier);
+    g_settings.steerDeadzonePct =
+        platform::clampInt(g_settings.steerDeadzonePct, 0, 25);
+    g_settings.steerCurvePct =
+        platform::clampInt(g_settings.steerCurvePct, 100, 200);
+    g_settings.recordDurationSec =
+        platform::normalizeRecordDurationSec(g_settings.recordDurationSec);
+    g_settings.nfsCamDistPct =
+        platform::clampInt(g_settings.nfsCamDistPct, 65, 140);
+    g_settings.nfsCamHeightPct =
+        platform::clampInt(g_settings.nfsCamHeightPct, 65, 140);
+    g_settings.nfsCamFovOffset =
+        platform::clampInt(g_settings.nfsCamFovOffset, -12, 18);
+    g_settings.nfsCamDriftSwingPct =
+        platform::clampInt(g_settings.nfsCamDriftSwingPct, 0, 150);
+    g_settings.nfsCamRollPct =
+        platform::clampInt(g_settings.nfsCamRollPct, 0, 150);
+    next_shaders::syncLiveParamsFromSettings(g_settings);
+    if (g_settings.joyconWheelMode != prevWheelMode) {
+        applyJoyConHoldType(g_settings.joyconWheelMode);
+    }
+    if (g_settings.videoCaptureEnabled != prevVideoCap) {
+        setNative30sRecordingEnabled(g_settings.videoCaptureEnabled);
+    }
     if (g_settings.rumbleLevel == platform::RumbleLevel::Off) {
         sendZeroVibrationNow();
     }
@@ -426,6 +497,22 @@ void updateSwitchPlatformSettings(const platform::SwitchSettings& settings,
         stopSixAxisSensors();
     }
     if (saveToDisk) {
+        if (g_deferSettingsSave) {
+            g_settingsSavePending = true;
+        } else {
+            saveSettingsToDisk();
+            g_settingsSavePending = false;
+        }
+    }
+}
+
+void switchPlatformSetDeferredSave(bool defer) {
+    g_deferSettingsSave = defer;
+}
+
+void switchPlatformFlushDeferredSave() {
+    if (g_settingsSavePending) {
+        g_settingsSavePending = false;
         saveSettingsToDisk();
     }
 }
@@ -634,9 +721,10 @@ bool sampleSwitchGyro(const void* padHandle, float* outSteerAxis,
     if (outAccelY != nullptr) *outAccelY = -9.81f;
     if (outAccelZ != nullptr) *outAccelZ = 0.0f;
 
-    const bool wantGyro =
-        g_settings.gyroEnabled || g_guestAccelRequested.load(std::memory_order_acquire);
-    if (!wantGyro || g_isSuspended.load(std::memory_order_acquire)) {
+    if (!g_settings.gyroEnabled || g_isSuspended.load(std::memory_order_acquire)) {
+        if (g_sixAxisRunning) {
+            stopSixAxisSensors();
+        }
         return false;
     }
 
@@ -672,21 +760,73 @@ bool sampleSwitchGyro(const void* padHandle, float* outSteerAxis,
     const float ax = state.acceleration.x;
     const float ay = state.acceleration.y;
     const float az = state.acceleration.z;
-    if (outAccelX != nullptr) *outAccelX = ax * 9.81f;
-    if (outAccelY != nullptr) *outAccelY = ay * 9.81f;
-    if (outAccelZ != nullptr) *outAccelZ = az * 9.81f;
+    const float gz = state.angular_velocity.z;
+
+    platform::JoyConWheelOrientation orient =
+        platform::JoyConWheelOrientation::Upright;
+    if (g_sixAxisStyle == HidNpadStyleTag_NpadJoyLeft ||
+        g_sixAxisStyle == HidNpadStyleTag_NpadJoyRight) {
+        HidNpadJoyHoldType holdType = HidNpadJoyHoldType_Vertical;
+        const bool horizHold =
+            g_settings.joyconWheelMode ||
+            (R_SUCCEEDED(hidGetNpadJoyHoldType(&holdType)) &&
+             holdType == HidNpadJoyHoldType_Horizontal);
+        if (horizHold) {
+            orient = (g_sixAxisStyle == HidNpadStyleTag_NpadJoyLeft)
+                         ? platform::JoyConWheelOrientation::HorizontalLeft
+                         : platform::JoyConWheelOrientation::HorizontalRight;
+        }
+    }
+
+    const platform::GyroSteerInput gi =
+        platform::mapGyroForOrientation(ax, ay, az, gz, orient);
+
+    if (outAccelX != nullptr) *outAccelX = gi.accelX * 9.81f;
+    if (outAccelY != nullptr) *outAccelY = gi.accelY * 9.81f;
+    if (outAccelZ != nullptr) *outAccelZ = gi.accelZ * 9.81f;
 
     if (outSteerAxis != nullptr) {
-        platform::GyroSteerInput gi{};
-        gi.accelX = ax;
-        gi.accelY = ay;
-        gi.accelZ = az;
-        gi.gyroZ = state.angular_velocity.z;
+        // Auto-capture neutral holding tilt on race start / gyro activation so
+        // holding the handheld or Joy-Con at a slight natural roll never causes
+        // subtle steering pull.
+        const float rawTiltRad = std::atan2(
+            gi.accelX, std::sqrt(gi.accelY * gi.accelY + gi.accelZ * gi.accelZ));
+        static bool s_gyroNeutralCalibrated = false;
+        static float s_gyroNeutralTiltRad = 0.0f;
+        if (g_gyroNeutralResetRequested.exchange(false, std::memory_order_acq_rel)) {
+            s_gyroNeutralCalibrated = false;
+        }
+        if (!s_gyroNeutralCalibrated) {
+            // Clamp neutral offset to +/-25 deg (+/-0.436 rad) so extreme twists don't latch.
+            s_gyroNeutralTiltRad = platform::clampFloat(rawTiltRad, -0.436f, 0.436f);
+            s_gyroNeutralCalibrated = true;
+        }
+        const float relTilt = rawTiltRad - s_gyroNeutralTiltRad;
+        // Re-project accelX/accelYZ for computeGyroSteering using calibrated tilt angle.
+        platform::GyroSteerInput calGi = gi;
+        const float yzMag = std::sqrt(gi.accelY * gi.accelY + gi.accelZ * gi.accelZ);
+        const float totalMag = std::sqrt(gi.accelX * gi.accelX + yzMag * yzMag);
+        if (totalMag > 0.1f) {
+            calGi.accelX = std::sin(relTilt) * totalMag;
+            const float cosMag = std::cos(relTilt) * totalMag;
+            if (yzMag > 0.01f) {
+                const float ratio = cosMag / yzMag;
+                calGi.accelY = gi.accelY * ratio;
+                calGi.accelZ = gi.accelZ * ratio;
+            } else {
+                calGi.accelY = -cosMag;
+                calGi.accelZ = 0.0f;
+            }
+        }
         *outSteerAxis = platform::computeGyroSteering(
-            gi, g_settings.gyroSensitivityPct, g_settings.gyroDeadzonePct,
+            calGi, g_settings.gyroSensitivityPct, g_settings.gyroDeadzonePct,
             g_settings.gyroInvert);
     }
     return true;
+}
+
+void resetSwitchGyroNeutral() {
+    g_gyroNeutralResetRequested.store(true, std::memory_order_release);
 }
 
 void queueSwitchKeyboardRequest(uint64_t callbackPtr, int maxLength,

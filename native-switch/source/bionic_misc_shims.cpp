@@ -92,11 +92,12 @@ constexpr size_t kFdPathRingSize = 64;
 struct FdPathNote {
     int fd;
     unsigned long long sequence;   // monotonic; 0 = never written
-    char path[112];
+    char path[256];
 };
 FdPathNote gFdPaths[kFdPathRingSize]{};
 unsigned gFdPathCursor = 0;
 unsigned long long gFdPathSequence = 0;
+Mutex gFdPathMutex{};
 
 struct BionicStatfs {
     uint64_t type;
@@ -321,7 +322,9 @@ unsigned int bionicIfNametoindex(const char* name) {
     return 0;
 }
 
-off_t bionicLseek64(int fd, off_t offset, int origin) { return ::lseek(fd, offset, origin); }
+off_t bionicLseek64(int fd, off_t offset, int origin) {
+    return ::lseek(fd, offset, origin);
+}
 int bionicMadvise(void*, size_t, int) { return 0; }
 int bionicMlock(const void*, size_t) { return 0; }
 
@@ -433,7 +436,27 @@ void* bionicMmap(void*, size_t length, int protection, int flags, int fd, off_t 
         const off_t original = ::lseek(fd, 0, SEEK_CUR);
         const bool positioned =
             original >= 0 && (original == offset || ::lseek(fd, offset, SEEK_SET) >= 0);
-        readBytes = positioned ? ::read(fd, allocation, length) : -1;
+        if (positioned) {
+            size_t totalRead = 0;
+            constexpr size_t kMmapChunk = 512u * 1024u;
+            unsigned char* dst = static_cast<unsigned char*>(allocation);
+            bool failed = false;
+            while (totalRead < length) {
+                const size_t want = std::min(kMmapChunk, length - totalRead);
+                const ssize_t got = ::read(fd, dst + totalRead, want);
+                if (got < 0) {
+                    failed = true;
+                    break;
+                }
+                if (got == 0) {
+                    break;
+                }
+                totalRead += static_cast<size_t>(got);
+            }
+            readBytes = failed ? -1 : static_cast<ssize_t>(totalRead);
+        } else {
+            readBytes = -1;
+        }
         if (original >= 0 && (readBytes < 0 || offset + readBytes != original)) {
             ::lseek(fd, original, SEEK_SET);
         }
@@ -453,6 +476,23 @@ void* bionicMmap(void*, size_t length, int protection, int flags, int fd, off_t 
         if (filled < allocationSize) {
             std::memset(static_cast<unsigned char*>(allocation) + filled, 0,
                         allocationSize - filled);
+        }
+        if (rr3::editsBinActive()) {
+            char fdPath[256]{};
+            if (bionicLookupOpenedFdPath(fd, fdPath, sizeof(fdPath))) {
+                size_t copied = 0;
+                size_t totalRep = 0;
+                if (rr3::editsBinCopyReplacement(fdPath, static_cast<uint64_t>(offset),
+                                                 allocation, length, &copied, &totalRep, "mmap")) {
+                    if (copied < allocationSize) {
+                        std::memset(static_cast<unsigned char*>(allocation) + copied, 0,
+                                    allocationSize - copied);
+                    }
+                } else {
+                    rr3::editsBinApplyToMemory(fdPath, static_cast<uint64_t>(offset),
+                                               allocation, filled, "mmap");
+                }
+            }
         }
     } else {
         std::memset(allocation, 0, allocationSize);
@@ -575,13 +615,62 @@ int bionicSigaction(int, const void*, void*) { return 0; }
 // has internal linkage and would not match the header declaration.
 void bionicNoteOpenedFd(int fd, const char* path) {
     if (fd < 0 || path == nullptr) return;
-    const size_t index = gFdPathCursor++ % kFdPathRingSize;
-    gFdPaths[index].fd = fd;
-    gFdPaths[index].sequence = ++gFdPathSequence;
+    mutexLock(&gFdPathMutex);
+    // Reuse an existing slot for the same fd if present so lookups never see a stale name.
+    size_t target = kFdPathRingSize;
+    for (size_t i = 0; i < kFdPathRingSize; ++i) {
+        if (gFdPaths[i].fd == fd && gFdPaths[i].sequence != 0) {
+            target = i;
+            break;
+        }
+    }
+    if (target == kFdPathRingSize) {
+        target = gFdPathCursor++ % kFdPathRingSize;
+    }
+    gFdPaths[target].fd = fd;
+    gFdPaths[target].sequence = ++gFdPathSequence;
     const size_t length =
-        std::min(std::strlen(path), sizeof(gFdPaths[index].path) - 1);
-    std::memcpy(gFdPaths[index].path, path, length);
-    gFdPaths[index].path[length] = '\0';
+        std::min(std::strlen(path), sizeof(gFdPaths[target].path) - 1);
+    std::memcpy(gFdPaths[target].path, path, length);
+    gFdPaths[target].path[length] = '\0';
+    mutexUnlock(&gFdPathMutex);
+}
+
+void bionicForgetOpenedFd(int fd) {
+    if (fd < 0) return;
+    mutexLock(&gFdPathMutex);
+    for (size_t i = 0; i < kFdPathRingSize; ++i) {
+        if (gFdPaths[i].fd == fd && gFdPaths[i].sequence != 0) {
+            gFdPaths[i].fd = -1;
+            gFdPaths[i].sequence = 0;
+            gFdPaths[i].path[0] = '\0';
+        }
+    }
+    mutexUnlock(&gFdPathMutex);
+}
+
+bool bionicLookupOpenedFdPath(int fd, char* out, size_t cap) {
+    if (fd < 0 || out == nullptr || cap == 0u) return false;
+    out[0] = '\0';
+    mutexLock(&gFdPathMutex);
+    unsigned long long bestSeq = 0;
+    size_t bestIdx = kFdPathRingSize;
+    for (size_t i = 0; i < kFdPathRingSize; ++i) {
+        if (gFdPaths[i].fd == fd && gFdPaths[i].path[0] != '\0' &&
+            gFdPaths[i].sequence >= bestSeq) {
+            bestSeq = gFdPaths[i].sequence;
+            bestIdx = i;
+        }
+    }
+    bool found = false;
+    if (bestIdx < kFdPathRingSize) {
+        const size_t n = std::min(std::strlen(gFdPaths[bestIdx].path), cap - 1u);
+        std::memcpy(out, gFdPaths[bestIdx].path, n);
+        out[n] = '\0';
+        found = true;
+    }
+    mutexUnlock(&gFdPathMutex);
+    return found;
 }
 
 int bionicStatfs(const char* path, void* output) {

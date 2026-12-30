@@ -275,6 +275,8 @@ const RaceStateSample& raceStateSample();
 // instead of through a second, subtly different one. False when the address
 // cannot be read; the port must never read guest memory any other way.
 bool raceStateReadWord(uintptr_t address, uint64_t* out);
+bool raceStateReadDword(uintptr_t address, uint32_t* out);
+bool raceStateReadByte(uintptr_t address, uint8_t* out);
 
 // The live CGlobal -- the game global G -- resolved the way this file
 // resolves it: the GOT slot at ELF 0x1f6d5d8 -> the .bss cell -> G.

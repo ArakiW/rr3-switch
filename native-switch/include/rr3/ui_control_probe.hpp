@@ -211,7 +211,10 @@ void pumpUiScreenOpen(unsigned long long frame);
 //  2) Automatically clears orphaned spotlights (e.g. CareerGroupScreen's
 //     CALLOUT_F1_GROUP staying modal over EventMapScreen after onExit()
 //     destroys the highlighted F1 card) via HideSpotlight (ELF 0x1384a94).
-void pumpTutorialSpotlightGuard(unsigned long long frame);
+//  3) When inRace is true (or CGlobal scene state == 1), immediately dismisses
+//     any lingering spotlight or CALLOUT_F1_GROUP so it can never render black
+//     over a live Custom Race / Time Trial viewport.
+void pumpTutorialSpotlightGuard(unsigned long long frame, bool inRace = false);
 
 // True while a healthy, non-dismissible tutorial spotlight overlay is active.
 bool guestTutorialSpotlightBlocksBack();
@@ -220,5 +223,9 @@ bool guestTutorialSpotlightBlocksBack();
 // CALLOUT_F1_GROUP component. Must be called on the guest render thread.
 // Returns true if an active spotlight or callout was cleared.
 bool dismissGuestTutorialSpotlight(const char* reason);
+
+// True while an in-race Pause / Settings / Options / Results screen is visible
+// over a race scene (used to suppress 3D weather rain over pause/settings UI).
+bool uiInRaceMenuActive();
 
 }  // namespace rr3

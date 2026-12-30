@@ -828,17 +828,20 @@ struct PresetKeyValue {
 };
 
 // Switch Signature Ultra: crisp HD car liveries (2048 livery / 1024 decal,
-// LOD-A player/garage/menu + Mip 0 player textures + 8x AF) with full HDR,
-// realtime car shadows, AO, PBR water, and high-res UI, while trimming hidden
-// Tegra X1 GPU waste (256 cubemap without dynamic blur/cars-in-cubemap, no
-// garage floor planar double-render or fullscreen DoF blur, balanced distant
+// LOD-A player/garage/menu + Mip 0 player textures + 16x AF) with full HDR,
+// realtime car shadows, AO, PBR water, Photo Mode Depth of Field, and high-res
+// UI, while trimming hidden Tegra X1 GPU waste (256 cubemap without dynamic
+// blur/cars-in-cubemap, no garage floor planar double-render, balanced distant
 // opponent/wheel/driver geometry LODs) for smooth real-Switch framerates.
 constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"AA_LEVEL", "4"},
-    {"CUBE_MAP_DIMENSIONS", "256"},
+    {"CUBE_MAP_DIMENSIONS", "512"},
     {"CUSTOMISATION_DECAL_TEXTURE_SIZE", "1024"},
     {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "2048"},
-    {"MIPMAP_BIAS", "-1.5"},
+    {"TEXTURE_MIPMAP_LEVELS_TO_SKIP", "0"},
+    {"LIGHTMAP_MIPMAP_LEVELS_TO_SKIP", "0"},
+    // Crisp mip bias preserves 2K car liveries, badges & AC track textures cleanly under 16x AF.
+    {"MIPMAP_BIAS", "-0.50"},
     {"USE_ANISOTROPIC_FILTERING", "true"},
     {"USE_PBR_WATER", "true"},
     // Keep USE_PAUSE_BLUR enabled under AAA-SimRigTV-MaxEffects.feats: RR3's
@@ -851,9 +854,9 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"USE_HDR_AUTOMATIC_EXPOSURE", "true"},
     {"ENV_MAP_HDR", "true"},
     {"ENV_MAP_DYNAMIC_BLUR", "false"},
-    {"CAR_PLANAR_REFLECTION", "false"},
+    {"CAR_PLANAR_REFLECTION", "true"},
     {"DYNAMIC_CAR_REFLECTIONS", "true"},
-    {"RENDER_CARS_IN_CUBEMAP", "false"},
+    {"RENDER_CARS_IN_CUBEMAP", "true"},
     {"CAR_AMBIENT_OCCLUSION", "true"},
     {"CAR_INTERIOR_SHADOW_MAPS", "true"},
     {"USE_REALTIME_CAR_SHADOW_MAPS", "true"},
@@ -864,7 +867,11 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"EXTERIOR_SHADOWS_OPPONENT", "true"},
     {"PARTICLE_CAST_SHADOW", "false"},
     {"SKID_MARK_DEFERRED_LIGHTMAP", "true"},
-    {"DEPTH_OF_FIELD_ALLOWED", "false"},
+    // DEPTH_OF_FIELD_ALLOWED (offset 0x68 on DeviceConfig) is ONLY read in
+    // PhotoModeScreen (libRealRacing3.so 0xe71838): setting it false hides/
+    // disables Photo Mode's Depth of Field toggle and makes the DoF focus
+    // slider a no-op, while setting it true has zero cost during normal racing.
+    {"DEPTH_OF_FIELD_ALLOWED", "true"},
     {"LENS_FLARE_SCALE", "12.0"},
     {"PROP_MIN_COVERAGE", "0.005"},
     {"FULL_OPPONENT_DAMAGE", "true"},
@@ -881,15 +888,23 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"FONT_PAGE_SIZE", "2048"},
     {"REDUCED_PNG_BITDEPTH", "false"},
     {"USE_32BIT_COLOR_BUFFER", "true"},
-    {"CAR_LOD_MAPPING_PLAYER", "Player ultra\nA, 0"},
-    {"CAR_LOD_MAPPING_MENU", "Menu ultra\nA, 0"},
-    {"CAR_LOD_MAPPING_GARAGE", "Garage ultra\nA, 0"},
-    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap ultra\nA, 0"},
-    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap ultra\nA, 150\nB, 40\nC, 0"},
-    {"CAR_LOD_MAPPING_OPPONENT", "Opponent ultra\nA, 600\nB, 180\nC, 40\nD, 0"},
-    {"CAR_LOD_MAPPING_WHEELS", "Wheels ultra\nA, 300\nB, 80\nC, 0"},
-    {"CAR_LOD_MAPPING_DRIVER", "Driver ultra\nA, 500\nB, 0"},
-    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap ultra\nC, 2000\nD, 0"},
+    // Keep stock non-zero minimum coverage floors (>= 6 body/wheels/mipmap,
+    // >= 20 cubemap, >= 60 driver): RR3's Bumper Cam (CAM_VIEW_BUMPER /
+    // CAM_VIEW_BUMPER_HIGH) sets player coverage = 0.0f so the LOD selector
+    // (0x117858c) returns LOD_H (7) to hide the player car body. A threshold
+    // of 0 defeats coverage-0 culling and renders LOD_A right around the
+    // bumper camera (blocking the viewport with the front bumper interior on
+    // recessed-nose cars such as Porsche 911 GT3 RS).
+    {"CAR_LOD_MAPPING_PLAYER", "Player ultra\nA, 6"},
+    {"CAR_LOD_MAPPING_MENU", "Menu ultra\nA, 6"},
+    {"CAR_LOD_MAPPING_GARAGE", "Garage ultra\nA, 6"},
+    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap ultra\nA, 6"},
+    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap ultra\nA, 90\nB, 30\nC, 6"},
+    {"CAR_LOD_MAPPING_OPPONENT", "Opponent ultra\nA, 340\nB, 110\nC, 28\nD, 6"},
+    {"CAR_LOD_MAPPING_WHEELS", "Wheels ultra\nA, 140\nB, 42\nC, 6"},
+    {"CAR_LOD_MAPPING_WHEELS_MENU", "Menu wheels ultra\nA, 6"},
+    {"CAR_LOD_MAPPING_DRIVER", "Driver ultra\nA, 240\nB, 60"},
+    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap ultra\nC, 2000\nD, 20"},
     {"PIXEL_THRESHOLD_CUBEMAP_HIGH_DETAIL", "48"},
     {"PIXEL_THRESHOLD_CUBEMAP_NORMAL", "80"},
     {"PIXEL_THRESHOLD_CUBEMAP_LOW_DETAIL", "160"},
@@ -897,32 +912,52 @@ constexpr PresetKeyValue kSwitchUltraOverrides[] = {
     {"Notes:", "Nintendo Switch Signature Ultra"},
 };
 
+// Handheld-only GPU bandwidth overrides applied on top of SwitchUltra when
+// running undocked (saves ~3-4x cubemap/planar/MSAA bandwidth on Tegra X1).
+// Built-in FXAA 3.11 handles edge anti-aliasing cleanly in 720p handheld so
+// disabling 2x MSAA cuts FBO color+depth fill & resolve bandwidth in half!
+constexpr PresetKeyValue kSwitchHandheldOptOverrides[] = {
+    {"AA_LEVEL", "0"},
+    {"CUBE_MAP_DIMENSIONS", "256"},
+    {"CAR_PLANAR_REFLECTION", "false"},
+    {"RENDER_CARS_IN_CUBEMAP", "false"},
+    {"PIXEL_THRESHOLD_CUBEMAP_HIGH_DETAIL", "64"},
+    {"PIXEL_THRESHOLD_CUBEMAP_NORMAL", "120"},
+    {"PIXEL_THRESHOLD_CUBEMAP_LOW_DETAIL", "220"},
+};
+
 // Switch Ceiling Ultra+ (Experimental): keeps player/garage/menu cars and ALL
 // vehicle texture mipmaps permanently at LOD-A / Mip 0 with 4096 livery / 2048
-// decal, 2048x1536 HD UI atlas, planar reflections, cars-in-cubemap, and 16x
-// AF, while trimming purely invisible GPU waste (512 cubemap instead of 1024
-// with dynamic blur & DoF off, sane cubemap prop culling, and far-distance
-// opponent geometry LOD dropoff) for dramatically higher Switch FPS.
+// decal, 1024x1024 live environment cubemap, 2048x1536 HD UI atlas, planar
+// reflections, cars-in-cubemap, Photo Mode Depth of Field, and 16x AF, while
+// trimming purely invisible GPU waste (dynamic cubemap blur off, sane cubemap
+// prop culling, and far-distance opponent geometry LOD dropoff).
 constexpr PresetKeyValue kExperimentalUltraOverrides[] = {
     {"GUI_ATLAS_OVERRIDE", "2048x1536"},
-    {"CUBE_MAP_DIMENSIONS", "512"},
+    {"CUBE_MAP_DIMENSIONS", "1024"},
     {"CAR_PLANAR_REFLECTION", "true"},
     {"RENDER_CARS_IN_CUBEMAP", "true"},
     {"ENV_MAP_DYNAMIC_BLUR", "false"},
-    {"DEPTH_OF_FIELD_ALLOWED", "false"},
-    {"CAR_LOD_MAPPING_PLAYER", "Player max\nA, 0"},
-    {"CAR_LOD_MAPPING_MENU", "Menu max\nA, 0"},
-    {"CAR_LOD_MAPPING_GARAGE", "Garage max\nA, 0"},
-    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap max\nA, 0"},
-    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap max\nA, 0"},
-    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap opt\nB, 2500\nC, 600\nD, 0"},
-    {"CAR_LOD_MAPPING_OPPONENT", "Opponent opt\nA, 250\nB, 60\nC, 15\nD, 0"},
-    {"CAR_LOD_MAPPING_WHEELS", "Wheels opt\nA, 120\nB, 30\nC, 0"},
-    {"CAR_LOD_MAPPING_WHEELS_MENU", "Menu wheels max\nA, 0"},
-    {"CAR_LOD_MAPPING_DRIVER", "Driver opt\nA, 200\nB, 0"},
+    // DEPTH_OF_FIELD_ALLOWED (offset 0x68 on DeviceConfig) is ONLY read in
+    // PhotoModeScreen (libRealRacing3.so 0xe71838): setting it false hides/
+    // disables Photo Mode's Depth of Field toggle and makes the DoF focus
+    // slider a no-op, while setting it true has zero cost during normal racing.
+    {"DEPTH_OF_FIELD_ALLOWED", "true"},
+    // Same non-zero coverage floor contract as Switch Ultra so coverage == 0.0f
+    // in Bumper Cam always resolves to LOD_H (7).
+    {"CAR_LOD_MAPPING_PLAYER", "Player max\nA, 6"},
+    {"CAR_LOD_MAPPING_MENU", "Menu max\nA, 6"},
+    {"CAR_LOD_MAPPING_GARAGE", "Garage max\nA, 6"},
+    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap max\nA, 6"},
+    {"CAR_LOD_MAPPING_MIPMAP_OPPONENTS", "Mipmap max\nA, 6"},
+    {"CAR_LOD_MAPPING_CUBEMAP", "Cubemap opt\nB, 2500\nC, 600\nD, 20"},
+    {"CAR_LOD_MAPPING_OPPONENT", "Opponent opt\nA, 250\nB, 60\nC, 15\nD, 6"},
+    {"CAR_LOD_MAPPING_WHEELS", "Wheels opt\nA, 120\nB, 30\nC, 6"},
+    {"CAR_LOD_MAPPING_WHEELS_MENU", "Menu wheels max\nA, 6"},
+    {"CAR_LOD_MAPPING_DRIVER", "Driver opt\nA, 200\nB, 60"},
     {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "4096"},
     {"CUSTOMISATION_DECAL_TEXTURE_SIZE", "2048"},
-    {"MIPMAP_BIAS", "-2.0"},
+    {"MIPMAP_BIAS", "-0.50"},
     {"PIXEL_THRESHOLD_CUBEMAP_HIGH_DETAIL", "24"},
     {"PIXEL_THRESHOLD_CUBEMAP_NORMAL", "48"},
     {"PIXEL_THRESHOLD_CUBEMAP_LOW_DETAIL", "96"},
@@ -935,8 +970,13 @@ constexpr PresetKeyValue kExperimentalUltraOverrides[] = {
 
 constexpr PresetKeyValue kIosProOverrides[] = {
     {"AA_LEVEL", "4"},
-    {"MIPMAP_BIAS", "-2.0"},
+    {"TEXTURE_MIPMAP_LEVELS_TO_SKIP", "0"},
+    {"LIGHTMAP_MIPMAP_LEVELS_TO_SKIP", "0"},
+    {"CUSTOMISATION_LIVERY_TEXTURE_SIZE", "2048"},
+    {"CAR_LOD_MAPPING_MIPMAP_PLAYER", "Mipmap ios\nA, 6"},
+    {"MIPMAP_BIAS", "-0.50"},
     {"USE_ANISOTROPIC_FILTERING", "true"},
+    {"DEPTH_OF_FIELD_ALLOWED", "true"},
     {"DEVICE_DESCRIPTION", "Switch iOS Pro"},
 };
 
@@ -1047,12 +1087,27 @@ bool guestSettingsComposeProfile(const GuestSettings& settings,
                 sizeof(kExperimentalUltraOverrides) /
                     sizeof(kExperimentalUltraOverrides[0]),
                 base, changed);
+        } else if (settings.handheldOpt) {
+            applyPresetOverrideTable(
+                kSwitchHandheldOptOverrides,
+                sizeof(kSwitchHandheldOptOverrides) /
+                    sizeof(kSwitchHandheldOptOverrides[0]),
+                base, changed);
         }
     } else if (settings.iosProMode) {
         applyPresetOverrideTable(
             kIosProOverrides,
             sizeof(kIosProOverrides) / sizeof(kIosProOverrides[0]), base,
             changed);
+    } else {
+        // Ensure Photo Mode Depth of Field works across stock Android presets
+        // (AndroidHigh / AndroidXtraHigh ship with DEPTH_OF_FIELD_ALLOWED=false)
+        // while still allowing an explicit rr3-settings.txt override below.
+        std::string ignoreErr;
+        if (guestProfileSetKey(base, "DEPTH_OF_FIELD_ALLOWED", "true",
+                               &ignoreErr)) {
+            ++changed;
+        }
     }
 
     bool first = true;

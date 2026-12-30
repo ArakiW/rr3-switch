@@ -92,20 +92,38 @@ bool touchPointerPlausible(uintptr_t address) {
 // A pointer the guest published can point at a page that is no longer there
 // (the guest frees heap objects), and a diagnostic that can crash the run it
 // is measuring is worse than no diagnostic.
+uint64_t g_touchReadableGen = 1;
+
+void invalidateTouchReadableCache() {
+    ++g_touchReadableGen;
+    if (g_touchReadableGen == 0) {
+        g_touchReadableGen = 1;
+    }
+}
+
 bool touchMemoryReadable(uintptr_t address) {
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
     const uintptr_t page = address & kPageMask;
+    const uint64_t curGen = g_touchReadableGen;
     // A FOUR-entry cache, not a one-entry one, because the per-frame touch
     // path reads three distinct pages -- the activity holder, the engine
     // object and the touch object -- in a fixed order. A one-entry cache
     // misses on every one of them, so every frame paid three svcQueryMemory
     // calls; four entries hold all three and a warm frame loop pays none.
+    // Invalidated every frame via g_touchReadableGen with round-robin eviction
+    // so freed heap pages can never return a stale cached true.
     static uintptr_t s_cachedPage[4] = {0, 0, 0, 0};
     static bool s_cachedReadable[4] = {false, false, false, false};
-    static bool s_cachedValid[4] = {false, false, false, false};
+    static uint64_t s_cachedGen[4] = {0, 0, 0, 0};
+    static int s_nextEvict = 0;
+    int freeSlot = -1;
     for (int i = 0; i < 4; ++i) {
-        if (s_cachedValid[i] && page == s_cachedPage[i]) {
-            return s_cachedReadable[i];
+        if (s_cachedGen[i] == curGen) {
+            if (page == s_cachedPage[i]) {
+                return s_cachedReadable[i];
+            }
+        } else if (freeSlot < 0) {
+            freeSlot = i;
         }
     }
     MemoryInfo info{};
@@ -116,16 +134,14 @@ bool touchMemoryReadable(uintptr_t address) {
     } else {
         readable = (info.perm & Perm_R) != 0;
     }
-    int slot = 0;
-    for (int i = 1; i < 4; ++i) {
-        if (!s_cachedValid[i]) {
-            slot = i;
-            break;
-        }
+    int slot = freeSlot;
+    if (slot < 0) {
+        slot = s_nextEvict;
+        s_nextEvict = (s_nextEvict + 1) & 3;
     }
     s_cachedPage[slot] = page;
     s_cachedReadable[slot] = readable;
-    s_cachedValid[slot] = true;
+    s_cachedGen[slot] = curGen;
     return readable;
 }
 
@@ -360,6 +376,32 @@ constexpr int kQueueCapacity = 256;
 TouchEvent g_queue[kQueueCapacity];
 int g_queueHead = 0;
 int g_queueTail = 0;
+constexpr int kMaxScriptPointers = 10;
+int g_scriptActiveIds[kMaxScriptPointers]{};
+int g_scriptActiveCount = 0;
+
+bool scriptPointerAdd(int id) {
+    for (int i = 0; i < g_scriptActiveCount; ++i) {
+        if (g_scriptActiveIds[i] == id) {
+            return false;
+        }
+    }
+    if (g_scriptActiveCount < kMaxScriptPointers) {
+        g_scriptActiveIds[g_scriptActiveCount++] = id;
+        return true;
+    }
+    return false;
+}
+
+void scriptPointerRemove(int id) {
+    for (int i = 0; i < g_scriptActiveCount; ++i) {
+        if (g_scriptActiveIds[i] == id) {
+            g_scriptActiveIds[i] = g_scriptActiveIds[g_scriptActiveCount - 1];
+            --g_scriptActiveCount;
+            return;
+        }
+    }
+}
 
 // How often the control file is read. NOT every frame: the card is emulated
 // and every read is a card access on the frame-loop thread.
@@ -623,19 +665,23 @@ void drainControlFile() {
     }
 
     size_t cursor = 0;
+    size_t consumed = 0;
     while (cursor < complete) {
         const char* line = buffer + cursor;
         const char* newline = std::strchr(line, '\n');
-        size_t length = newline != nullptr
-                            ? static_cast<size_t>(newline - line)
-                            : complete - cursor;
+        const size_t rawLength = newline != nullptr
+                                     ? static_cast<size_t>(newline - line)
+                                     : complete - cursor;
+        const size_t step = (newline != nullptr) ? (rawLength + 1) : rawLength;
+        size_t copyLen = rawLength;
         char text[256];
-        if (length >= sizeof(text)) {
-            length = sizeof(text) - 1;
+        if (copyLen >= sizeof(text)) {
+            copyLen = sizeof(text) - 1;
         }
-        std::memcpy(text, line, length);
-        text[length] = '\0';
-        cursor += length + 1;
+        std::memcpy(text, line, copyLen);
+        text[copyLen] = '\0';
+        const size_t lineStart = cursor;
+        cursor += step;
 
         TouchEvent event{};
         char why[96] = {0};
@@ -645,6 +691,7 @@ void drainControlFile() {
                 std::snprintf(detail, sizeof(detail), "line='%s' %s", text, why);
                 logControl("touch-control-badline", detail);
             }
+            consumed = cursor;
             continue;
         }
         if (!queueEvent(event)) {
@@ -658,11 +705,12 @@ void drainControlFile() {
             // with no error anywhere -- the log says "overflow" once and
             // the guest simply never gets the later clicks.
             //
-            // So the counter is advanced only over the lines that were
+            // So the counter is advanced only ONCE, over the lines that were
             // actually queued, and the rest is re-read on the next poll.
-            g_controlConsumed += cursor - (length + 1);
+            consumed = lineStart;
             break;
         }
+        consumed = cursor;
         g_controlFilePresent = true;
         char detail[192];
         std::snprintf(detail, sizeof(detail),
@@ -671,12 +719,13 @@ void drainControlFile() {
                       event.dueAt);
         logControl("touch-control-queued", detail);
     }
-    g_controlConsumed += complete;
+    g_controlConsumed += consumed;
 }
 
 }  // namespace
 
 bool prepareGuestTouchInput() {
+    invalidateTouchReadableCache();
     g_begin = reinterpret_cast<TouchBeginFn>(resolveMainImageExport(
         "Java_com_firemint_realracing_MainActivity_onTouchBeginJNI"));
     g_move = reinterpret_cast<TouchMoveFn>(resolveMainImageExport(
@@ -697,6 +746,7 @@ bool prepareGuestTouchInput() {
     g_pumpCount = 0;
     g_queueHead = 0;
     g_queueTail = 0;
+    g_scriptActiveCount = 0;
     return g_ready;
 }
 
@@ -822,6 +872,7 @@ void yieldGuestTouchControlToHuman() {
     g_controlInjectedThisFrame = false;
     g_queueHead = 0;
     g_queueTail = 0;
+    g_scriptActiveCount = 0;
     logControl("touch-control-yield",
                "human finger touched screen; yielding rr3-touch.txt to hardware touch");
 }
@@ -831,6 +882,8 @@ bool guestTouchControlYieldedToHuman() {
 }
 
 void pumpGuestTouchInput(void* jniEnvironment, void* activityObject) {
+    // Invalidate per-frame page readability cache before any guest touch read.
+    invalidateTouchReadableCache();
     // Cleared first, and before the early-out below: this flag says "the
     // file control injected in THIS frame", and the hardware path is pumped
     // right after this one, in the same frame.
@@ -911,22 +964,10 @@ void pumpGuestTouchInput(void* jniEnvironment, void* activityObject) {
     // guest and to whoever reads the log.
     switch (event.action) {
     case kActionDown:
-        // RELEASE A STUCK POINTER FIRST.
-        //
-        // The guest's touch handler stores a new point ONLY when no finger is
-        // down (ELF 0x12b4624: ldrb w8, [x20, #0x20] ; cbz w8, <store>), and
-        // the guest's touch object ships with down=1 and x=y=-1. A "down"
-        // that arrives while the guest still believes a finger is down is
-        // therefore dropped by the guest, and MEASURED: the first injection
-        // of a run changed nothing in the guest's touch state, while the
-        // same injection preceded by an "up" left the guest holding
-        // gx=652 gy=567 down=1.
-        //
-        // A real touch stack does the same thing: Android sends the
-        // ACTION_UP for a pointer it still believes is down before the next
-        // ACTION_DOWN. So the port asks the GUEST which pointer is down
-        // (its own state, read back above) and releases exactly that one.
-        {
+        // Release a stale pointer ONLY when no scripted pointer is currently
+        // held; otherwise we are adding a second simultaneous finger (e.g.
+        // Photo Mode two-finger camera pan / pinch).
+        if (g_scriptActiveCount == 0) {
             const TouchState before = readTouchState();
             if (before.valid && before.down != 0) {
                 g_end(jniEnvironment, activityObject, before.pointerId,
@@ -943,6 +984,7 @@ void pumpGuestTouchInput(void* jniEnvironment, void* activityObject) {
                                     release);
             }
         }
+        scriptPointerAdd(event.id);
         injectGuestTouchEvent(jniEnvironment, activityObject,
                               GuestTouchAction::Begin, event.id, event.x,
                               event.y, false, "touch-inject");
@@ -953,12 +995,13 @@ void pumpGuestTouchInput(void* jniEnvironment, void* activityObject) {
                               event.y, false, "touch-inject");
         break;
     case kActionUp:
-        // `last` = 1 is what Android's ACTION_UP produces: GLView.java:290
-        // passes motionEvent.getActionMasked() == 1, which is true for
-        // ACTION_UP and false for ACTION_POINTER_UP.
+        // `last` = 1 ONLY when the last active finger lifts (ACTION_UP);
+        // `last` = 0 when another finger remains held (ACTION_POINTER_UP).
+        scriptPointerRemove(event.id);
         injectGuestTouchEvent(jniEnvironment, activityObject,
                               GuestTouchAction::End, event.id, event.x,
-                              event.y, true, "touch-inject");
+                              event.y, g_scriptActiveCount == 0,
+                              "touch-inject");
         break;
     default:
         break;

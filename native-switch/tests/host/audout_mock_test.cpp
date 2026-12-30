@@ -11,7 +11,7 @@ using namespace std::chrono_literals;
 namespace rr3 { GuestTlsScope::GuestTlsScope() {} GuestTlsScope::~GuestTlsScope() {} }
 namespace {
 std::atomic<bool> releaseTags{}, badTag{};
-std::atomic<unsigned> deviceRate{48000}, initCalls{}, exits{}, appendError{}, callbacks{};
+std::atomic<unsigned> deviceRate{48000}, initCalls{}, exits{}, appendError{}, callbacks{}, cacheCleans{}, cacheFlushes{};
 std::atomic<int> sampledLeft{}, sampledRight{};
 std::deque<AudioOutBuffer*> held; // worker only
 bool open{}, started{};
@@ -45,7 +45,8 @@ u32 audoutGetChannelCount(){return 2;}
 u32 audoutGetPcmFormat(){return 2;}
 Result audoutStartAudioOut(){assert(open && !started); started=true; return 0;}
 Result audoutStopAudioOut(){assert(started); started=false; return 0;}
-void armDCacheFlush(void*,size_t){}
+void armDCacheFlush(void*,size_t){ ++cacheFlushes; }
+void armDCacheClean(void*,size_t){ ++cacheCleans; }
 Result audoutAppendAudioOutBuffer(AudioOutBuffer* b){
     assert(started && uintptr_t(b->buffer)%4096==0 && b->buffer_size%4096==0);
     assert(b->data_size>0 && b->data_size<=b->buffer_size && b->data_offset==0);
@@ -79,6 +80,7 @@ int main(){
     releaseTags=false;
     assert(fmodAudioStubEnqueuePcmInterleaved(p,1,2)==4);
     await([]{return fmodAudioStubStats().outSubmitted==18;});
+    assert(cacheCleans >= 18 && cacheFlushes == 0);
     fmodAudioOutputShutdown();
     assert(exits==1 && fmodAudioStubStats().outDrops==3 && !fmodAudioOutputStats().inFlight);
 

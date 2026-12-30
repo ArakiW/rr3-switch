@@ -8,7 +8,7 @@
 
 [English](README_EN.md) | 简体中文
 
-![Status](https://img.shields.io/badge/status-v0.27.2-brightgreen)
+![Status](https://img.shields.io/badge/status-v0.88.0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch-red)
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -16,9 +16,9 @@
 
 ---
 
-## 现在能干什么
+## 现在能干什么（`v0.88.0` 年终收官终极版）
 
-**开机 1 秒内出图、进菜单、简体中文与图标正常显示、Switch Ultra 超高画质与自定义车手名、选车进比赛、手柄/触屏/陀螺仪开车、声音输出与内置改钱均已可用。**
+**全天候雨雪大风与挡风玻璃双雨刷、双路径湿滑路面 SSR 倒影、真实分段路面抓地力与 4 档漂移手感、追尾/NFS19/座舱全视角可调、自定义杯赛（`P1–P22`）与独立计时赛、242 辆 AC 赛车 + 305 条 AC 赛道转换与零重启热挂载、7 槽 GBA 风格存档管理、四语（简/繁/英/日）`L + R + -` 增强菜单、三套字体内存化 + 547 缩略图秒开、20 MiB 流式解压扩容，以及 Cortex-A57 底层 `order.ld` 22.07 KiB L1I 重排 + FMOD 多车 5.28× 混音 + `edits.bin` 热补丁均已就绪！**
 
 | | |
 |---|---|
@@ -37,7 +37,7 @@
 
 ## 怎么装
 
-1. 去 [Releases](https://github.com/ArakiW/rr3-switch/releases/latest) 下载 **`rr3-native-rehost.nsp`**（`v0.27.2` 为 `50,907,352` 字节）
+1. 去 [Releases](https://github.com/ArakiW/rr3-switch/releases/latest) 下载 **`rr3-native-rehost.nsp`**（`v0.88.0` 轻量程序本体为 `74,599,640` 字节，SHA-256 `D0CB2F7005A54F4A3B570B1A6ADA5CA716118DF8FDBEBB22C0BA93BA42C97C1E`）
 2. 用 NSP 安装器装上（DBI / Tinfoil / Awoo / NSz，或 hbloader + sigpatches）。装完它就是一个「游戏」，从主菜单直接点开
 3. **游戏的数据不在包里**——7 个基础数据卷（单个均 `< 2 GiB`，原生兼容 FAT32 与 exFAT）需要用你自己的数据包制作并放到 TF 卡 `/switch/rr3-native-rehost/data/`，见**[tools/README-hardware-test.md](tools/README-hardware-test.md)** §10.8；如需全 547 车 2K 车身涂装/1K 车标 AI 超分，可按需在同一目录放置 `hd-vehicles-1.romfs` 与 `hd-vehicles-2.romfs`（单卷 `< 2 GiB`，自动挂载为 `rr3hd0:`/`rr3hd1:`，详见 `tools/build_hd_vehicles_romfs.py`）
 4. 不想装 NSP 就用同一个 Release 里的 **`rr3-switch-app-20261205-v0.27.2.zip`**（`98,502,896` 字节：NSP + NRO + `rr3.romfs` + 卡片控制脚本与安装说明），解压覆盖到 TF 卡根目录，再用 Homebrew Launcher 启动
@@ -70,7 +70,19 @@ powershell -File .build\gate.ps1                           # 构建 + 自检
 
 **两个发布物都不含游戏数据**：7 个数据卷要使用者用自己的数据包做。
 
-## 最近修好了什么（v0.27.2）
+## 最近修好了什么（`v0.88.0` 年终终极版）
+
+- **全天候动态天气、挡风玻璃雨滴双雨刷与双路径湿滑路面 SSR**：座舱多层雨滴凝结/拉丝与自动/快速/关闭双雨刷、Reversed-Z 两阶段座舱防穿雨遮罩、实时 3D 三面后视镜、程序化积云/日落丁达尔光晕/大风/夜空星月，以及零过爆双路径湿滑路面 SSR 倒影。
+- **分段路面抓地力物理、拉力尘土与 4 档漂移手感**：逐轮读取 FMC 路面材质（沥青/路肩/砂石/泥地/草地）动态切换抓地力与胎烟/水雾/砂石扬尘；4 档漂移模式（原版/街头/专业/拉力）+ 追尾/NFS19/座舱第一人称全视角滑块持久化。
+- **242 辆 AC 赛车 + 305 条 AC 赛道生态与全量质检**：内置 AC Mod 转换器（支持 `.kn5` 与授权 CSP 解密）、全 242 车内饰防穿模与四语译名、全 305 赛道世界空间草地微细节与远景 PVS 离线预烘焙、7 槽 GBA 风格存档位（全解锁预设 + 从零开始预设 + 5 用户槽）与 4×3 图形浏览器。
+- **实机 60 FPS 系统性加固（字体/HUD/解压/缩略图）**：顶部计时 HUD 512 槽 O(1) 字形缓存（实机 `post_ms` 由 `48–73 ms` 骤降至 **`1–2 ms`**）；三套字体引擎真机共享内存字体优先（小菜单首开提速 5×、热重绘 **`5.1 ms`**）；547 缩略图预烘焙 `mod_thumbs.bin` 单帧直出 12 卡；引擎流式解压上限扩至 **20 MiB**（彻底根治 2024 F1 等 >3 MB 超清涂装解压报错）。
+- **Cortex-A57 / Horizon OS 架构级调优（第 30 & 31 册落地）**：
+  - `order.ld` 热点段 L1I 重排，将逐 Draw GLES2 桥接与 FMOD 混音热函数由 6.79 MiB 压缩至连续 **22.07 KiB**（完整驻留 48 KiB L1I Cache）；
+  - FMOD 桥接引入紧凑活跃声部索引（`changed_voices`）、组增益代际缓存、静音远车 O(1) 快进（`quiet_effects`）、消除内循环 64 位除法与 Q15 定点混音（40 车混音 **5.28×** 提速），音频 DMA 缓冲升级 `armDCacheClean`；
+  - `devkitA64 GCC 16.1` 全量启用 `-mearly-ra=none -mno-outline-atomics -fno-math-errno`（`libm sqrt` 调用 `7 → 0`，降级为 36 条单周期硬件 `fsqrt`）；所有后台/音频线程强制屏蔽 Core 3（`allowedMask & 0x6ULL`）防抢占 Horizon NVDRV；
+  - 新增 `edits.bin`（`RR3E` v1 + CRC32）读包期无损热修补层（`tools/build_edits_bin.py`）、`nothing` + `EXTRA_WORK` 双对照压测（`tools/bench_dual_control_eden.py`）、`bench_scissor_1x1=1` 1×1 裁剪瓶颈定性诊断与 Ryujinx 裸 `.nro` `RomfsGuard`；**93 / 93** 自动化回归测试全通。
+
+### 历史版本（v0.27.2）
 
 - **完赛结算后台 Cloudcell 回调栈溢出闪退根治（`v0.27.2` 热修）**：定位真机跑完赛事进入结算界面（`ResultsContainer.gui`）闪退的根因——`alertPumpWorker` 后台线程沿用了早期调试遗留的 `16 KiB`（`0x4000`）栈，在执行游戏 Cloudcell 回调触发 `guestMkdir` → `resolvePathImpl`（GCC 将 `applyVolumeFirstAssetOrder` 的 5.5 KiB 局部缓冲区内联进栈帧导致单帧高达 `8,272 B`）时合计超栈 464 B 撞上保护页（`data-abort`）。现已将 `kAlertPumpStackSize` 与 `kJavaSideThreadStackSize` 统一提升至 **`256 KiB`（`0x40000`）**，并为 `applyVolumeFirstAssetOrder` 标记 `[[gnu::noinline]]`，将 `resolvePathImpl` 单帧栈占用从 `8,272 B` 降至 **`2,640 B`**。
 - **新手 F1 引导弹窗（`CALLOUT_F1_GROUP`）卡死主界面三层根治（`v0.27.2`）**：逆向 `CareerGroupScreen::populate`/`onExit` 与 `RookieChampionshipManager::ShowSpotlight/HideSpotlight`（`0x1384a94`）定位到真机从头开始卡在「让我们带着你的新 F1® 首秀赛车在 Formula 1® 组试驾」红手套暗屏的根因——退出选组页时所有卡片已被销毁，但全局聚光灯蒙版未隐藏导致全屏触控锁死。现已加入三层防护：① 强制教学蒙版激活期间屏蔽实体 `B` 键误退；② 后台自动检测孤儿教学蒙版/已脱离目标并自动调用 `HideSpotlight` + `SetVisible(0)` 解除；③ 在 `L + R + -` → `2:SWITCH` 新增 **`DISMISS TUTORIAL (UNSTUCK)`** 一键手动脱困按钮。

@@ -49,4 +49,4 @@
 # never fired (the menu phase runs at 3..4.5 fps, so the script's frame
 # 5500 is 80 minutes away) and a tap in the wrong frame lands in a gap
 # where no screen is up at all.
-BTN_RACE
+# BTN_RACE

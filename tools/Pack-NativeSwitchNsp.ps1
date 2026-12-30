@@ -83,6 +83,7 @@ param(
     [string]$Packer = '',
     [string]$Keyset = '',
     [string]$RomfsDir = '',
+    [string]$RomfsImage = '',
     [string]$IconPath = '',
     [string]$WslDistro = ''
 )
@@ -107,7 +108,12 @@ if ($SdkRoot -eq '') {
     $SdkRoot = 'E:\AI\Nintendo SDK 18.3(1).1\installed-sdk-18.3.1\NintendoSDK'
 }
 if ($Packer -eq '') {
-    $Packer = 'E:\AI\AC-SWITCH\analysis\nsp_sdk_20261012\implementer\cfw_packer_cnmt_digest_fork\source\hacbrewpack'
+    $fastPacker = Join-Path $ProjectRoot 'tools\fast_hacbrewpack\hacbrewpack'
+    if ($RomfsImage -ne '' -and (Test-Path -LiteralPath $fastPacker -PathType Leaf)) {
+        $Packer = $fastPacker
+    } else {
+        $Packer = 'E:\AI\AC-SWITCH\analysis\nsp_sdk_20261012\implementer\cfw_packer_cnmt_digest_fork\source\hacbrewpack'
+    }
 }
 if ($Keyset -eq '') {
     # THE KEYSET MOVED.  The old default was
@@ -152,15 +158,23 @@ foreach ($required in @(
 
 # The RomFS tree, and the one file in it that proves it is the right tree:
 # the guest's own main binary.  Without it the port has no guest at all.
-if (-not (Test-Path -LiteralPath $RomfsDir -PathType Container)) {
-    throw ("the RomFS directory is missing: {0}" -f $RomfsDir)
+if ($RomfsImage -ne '') {
+    if (-not (Test-Path -LiteralPath $RomfsImage -PathType Leaf)) {
+        throw ("the prebuilt RomFS image is missing: {0}" -f $RomfsImage)
+    }
+    $romfsFiles = @((Get-Item -LiteralPath $RomfsImage))
+    $romfsBytes = [long]$romfsFiles[0].Length
+} else {
+    if (-not (Test-Path -LiteralPath $RomfsDir -PathType Container)) {
+        throw ("the RomFS directory is missing: {0}" -f $RomfsDir)
+    }
+    $guestMain = Join-Path $RomfsDir 'libRealRacing3.so'
+    if (-not (Test-Path -LiteralPath $guestMain -PathType Leaf)) {
+        throw ("the RomFS tree carries no guest main binary: {0}" -f $guestMain)
+    }
+    $romfsFiles = @(Get-ChildItem -LiteralPath $RomfsDir -Recurse -File)
+    $romfsBytes = [long](($romfsFiles | Measure-Object -Property Length -Sum).Sum)
 }
-$guestMain = Join-Path $RomfsDir 'libRealRacing3.so'
-if (-not (Test-Path -LiteralPath $guestMain -PathType Leaf)) {
-    throw ("the RomFS tree carries no guest main binary: {0}" -f $guestMain)
-}
-$romfsFiles = @(Get-ChildItem -LiteralPath $RomfsDir -Recurse -File)
-$romfsBytes = [long](($romfsFiles | Measure-Object -Property Length -Sum).Sum)
 
 # The tools that make an NSO and a meta.  The local devkitPro has them.
 $toolBin = Join-Path $ProjectRoot '.tools\devkitPro\msys64\opt\devkitpro\tools\bin'
@@ -302,19 +316,21 @@ if (-not $hasSvc4b -or -not $hasSvc4c) {
 Copy-Item -LiteralPath $controlNacp.FullName -Destination (Join-Path $cfw 'control\control.nacp')
 Copy-Item -LiteralPath $controlIcon.FullName -Destination (Join-Path $cfw 'control\icon_AmericanEnglish.dat')
 
-# Verify that control.nacp offset 0x3035 (VideoCapture) is 0x00 (Disable),
-# matching the NRO's rr3-native-rehost.nacp.  If VideoCapture is 0x02 (Enable),
-# am (0100000000000023) attempts to reserve 96 MiB (0x6000000) for continuous
-# recording during OpenApplicationProxy (after libnx __libnx_initheap has
-# already claimed the full Application memory pool) and aborts with
-# 2128-0007 (0xe80) at am+0x5a414 (BT[06]=+0x5a418).
+# Verify that control.nacp offset 0x3035 (VideoCapture) is 0x01 (Manual).
+# If VideoCapture is 0x02 (Enable / Auto), am (0100000000000023) attempts to
+# reserve 96 MiB (0x6000000) from the unallocated Application memory pool
+# during OpenApplicationProxy (after libnx __libnx_initheap has already claimed
+# 100% of the pool) and aborts with 2128-0007 (0xe80). With 0x01 (Manual), am
+# skips startup pool reservation and our process supplies a 96 MiB TransferMemory
+# from our own heap via appletInitializeGamePlayRecording(), supporting both
+# native 30s Album capture and custom-duration grc:d SD card recording.
 $stagedNacpPath = Join-Path $cfw 'control\control.nacp'
 $stagedNacpBytes = [System.IO.File]::ReadAllBytes($stagedNacpPath)
 if ($stagedNacpBytes.Length -ne 0x4000) {
     throw ("unexpected control.nacp size: {0}" -f $stagedNacpBytes.Length)
 }
-if ($stagedNacpBytes[0x3035] -ne 0) {
-    throw ("control.nacp[0x3035] (VideoCapture) is 0x{0:X2}, expected 0x00 (Disable)" -f $stagedNacpBytes[0x3035])
+if ($stagedNacpBytes[0x3035] -ne 1) {
+    throw ("control.nacp[0x3035] (VideoCapture) is 0x{0:X2}, expected 0x01 (Manual)" -f $stagedNacpBytes[0x3035])
 }
 
 # WSL paths: /mnt/<drive>/<rest>.  The path does NOT have to exist -- the
@@ -385,7 +401,8 @@ try {
             '--nspdir', (Convert-ToWslPath (Join-Path $cfw 'nsp')),
             '--backupdir', (Convert-ToWslPath (Join-Path $cfw 'backup')),
             '--exefsdir', (Convert-ToWslPath (Join-Path $cfw 'exefs')),
-            '--romfsdir', (Convert-ToWslPath $RomfsDir),
+            ($(if ($RomfsImage -ne '') { '--romfsimage' } else { '--romfsdir' })),
+            (Convert-ToWslPath ($(if ($RomfsImage -ne '') { $RomfsImage } else { $RomfsDir }))),
             '--controldir', (Convert-ToWslPath (Join-Path $cfw 'control')),
             '--nosignncasig2', '--nopatchnacplogo', '--nologo', '--keepncadir'
         )
@@ -414,8 +431,16 @@ if (-not $built) { throw 'the CFW packer produced no NSP.' }
 # Read the container back.  An NSP that an installer will accept has exactly
 # three NCAs in it -- Program, Control and Meta -- and the Meta one is the
 # content metadata whose absence is the "no content meta found" failure.
-$bytes = [System.IO.File]::ReadAllBytes($built.FullName)
-if ($bytes.Length -lt 0x40 -or
+# Read only the PFS0 header/table (first 4 KiB) so >2 GiB All-in-One NSPs never hit .NET ReadAllBytes' 2 GiB limit.
+$fsCheck = [System.IO.File]::OpenRead($built.FullName)
+try {
+    $hdrLen = [int][Math]::Min(4096L, $fsCheck.Length)
+    $bytes = New-Object byte[] $hdrLen
+    $readN = $fsCheck.Read($bytes, 0, $hdrLen)
+} finally {
+    $fsCheck.Dispose()
+}
+if ($readN -lt 0x40 -or
     [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne 'PFS0') {
     throw 'the CFW packer did not produce a PFS0 container.'
 }
@@ -452,7 +477,15 @@ if ($largest -le $romfsBytes) {
     throw ("the largest NCA is {0:N0} bytes, which cannot hold the {1:N0} byte RomFS tree -- the RomFS is not in the package" -f $largest, $romfsBytes)
 }
 
-Copy-Item -LiteralPath $built.FullName -Destination $Out -Force
+# For multi-GB All-in-One NSPs, move instead of duplicating 21+ GB across NTFS!
+$outDir = Split-Path -Parent $Out
+if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+}
+if (Test-Path -LiteralPath $Out) {
+    Remove-Item -LiteralPath $Out -Force
+}
+Move-Item -LiteralPath $built.FullName -Destination $Out -Force
 
 $info = Get-Item -LiteralPath $Out
 Write-Host ("NSP      : {0}" -f $Out)

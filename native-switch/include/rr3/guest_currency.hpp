@@ -35,7 +35,15 @@ struct MoneyConfig {
     bool applied{false};
     bool openOverlay{false};
     unsigned long long overlayFrame{0};
-    int overlayTab{0};  // 0 = currency, 1 = switch settings
+    int overlayTab{0};  // 0 = currency, 1 = switch, 2 = controls, 3 = Next GFX, 4 = Time Trial & Mods, 5 = GBA Save Slots
+    int overlayPicker{0};      // 0 = none, 1 = visual car picker, 2 = visual AC track picker, 3 = stock RR3 track picker
+    int overlayPickerCat{0};   // 0..5 category filter index
+    int overlayPickerPage{0};  // 0..N page index
+    int testCopyToSlot{-1};    // Optional automated test trigger: copy live save into slot N (0..6)
+    bool hasSmokeEffect{false};
+    char smokeEffect[24]{};
+    bool hasNextPreset{false};
+    char nextPreset[24]{};
 
     bool hasAnyEdit() const {
         return hasRs || hasGold || hasMs || resetMsDaily;
@@ -188,11 +196,66 @@ inline void parseMoneyConfigLine(const char* line, MoneyConfig& cfg) {
             cfg.overlayFrame = static_cast<unsigned long long>(amount);
         }
     } else if (std::strcmp(key, "overlay_tab") == 0) {
-        if (val[0] == 's' || val[0] == 'S' || val[0] == '1') {
+        if (val[0] == 'v' || val[0] == 'V' || val[0] == '5') {
+            cfg.overlayTab = 5;
+        } else if (val[0] == 't' || val[0] == 'T' || val[0] == 'm' || val[0] == 'M' ||
+                   val[0] == '4') {
+            cfg.overlayTab = 4;
+        } else if (val[0] == 'n' || val[0] == 'N' || val[0] == 'g' || val[0] == 'G' ||
+                   val[0] == '3') {
+            cfg.overlayTab = 3;
+        } else if (val[0] == 'c' || val[0] == 'C' || val[0] == '2') {
+            cfg.overlayTab = 2;
+        } else if (val[0] == 's' || val[0] == 'S' || val[0] == '1') {
             cfg.overlayTab = 1;
         } else {
             cfg.overlayTab = 0;
         }
+    } else if (std::strcmp(key, "test_copy_to_slot") == 0) {
+        if (parseSignedAmount(val, &amount, &isDelta) && amount >= 0 && amount <= 6) {
+            cfg.testCopyToSlot = static_cast<int>(amount);
+        }
+    } else if (std::strcmp(key, "overlay_picker") == 0) {
+        if (val[0] == 'c' || val[0] == 'C' || val[0] == '1') {
+            cfg.overlayPicker = 1;
+        } else if (val[0] == 'r' || val[0] == 'R' || val[0] == 's' || val[0] == 'S' || val[0] == '3') {
+            cfg.overlayPicker = 3;
+        } else if (val[0] == 't' || val[0] == 'T' || val[0] == '2') {
+            cfg.overlayPicker = 2;
+        } else {
+            cfg.overlayPicker = 0;
+        }
+    } else if (std::strcmp(key, "overlay_picker_cat") == 0) {
+        if (parseSignedAmount(val, &amount, &isDelta) && amount >= 0 && amount <= 5) {
+            cfg.overlayPickerCat = static_cast<int>(amount);
+        }
+    } else if (std::strcmp(key, "overlay_picker_page") == 0) {
+        if (parseSignedAmount(val, &amount, &isDelta) && amount >= 0 && amount <= 99) {
+            cfg.overlayPickerPage = static_cast<int>(amount);
+        }
+    } else if (std::strcmp(key, "next_preset") == 0) {
+        size_t plen = 0;
+        while (val[plen] != '\0' && val[plen] != '#' && val[plen] != ';' &&
+               !std::isspace(static_cast<unsigned char>(val[plen])) &&
+               plen + 1 < sizeof(cfg.nextPreset)) {
+            cfg.nextPreset[plen] = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(val[plen])));
+            ++plen;
+        }
+        cfg.nextPreset[plen] = '\0';
+        cfg.hasNextPreset = (plen > 0);
+    } else if (std::strcmp(key, "smoke_effect") == 0 ||
+               std::strcmp(key, "smoke_reload") == 0) {
+        size_t slen = 0;
+        while (val[slen] != '\0' && val[slen] != '#' && val[slen] != ';' &&
+               !std::isspace(static_cast<unsigned char>(val[slen])) &&
+               slen + 1 < sizeof(cfg.smokeEffect)) {
+            cfg.smokeEffect[slen] = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(val[slen])));
+            ++slen;
+        }
+        cfg.smokeEffect[slen] = '\0';
+        cfg.hasSmokeEffect = (slen > 0);
     }
 }
 
@@ -213,6 +276,20 @@ inline void parseMoneyConfigText(const char* text, MoneyConfig& cfg) {
         if (nl == nullptr) break;
         cur = nl + 1;
     }
+}
+
+inline int64_t computeRewardBonus(int64_t delta, int multiplier,
+                                  int64_t maxSingleTickDelta,
+                                  int64_t maxBonusCap) {
+    if (multiplier <= 1 || delta <= 0 || delta > maxSingleTickDelta ||
+        maxBonusCap <= 0) {
+        return 0;
+    }
+    const int64_t extraMult = static_cast<int64_t>(multiplier - 1);
+    if (delta > maxBonusCap / extraMult) {
+        return maxBonusCap;
+    }
+    return delta * extraMult;
 }
 
 inline void formatWithCommas(int64_t value, char* out, size_t cap) {
@@ -265,11 +342,18 @@ bool guestCurrencySetBalances(int64_t targetRs, int64_t targetGold,
 // Returns true while the interactive in-game Money Editor overlay is open.
 bool guestMoneyOverlayOpen();
 
+// Returns true while the near-fullscreen Car/Track Visual Picker is open.
+bool guestMoneyPickerOpen();
+
 // Pumps one-shot SD config (rr3-money.txt) and the L+R+Minus in-game Money
 // Editor overlay on the guest render thread. Returns true if the overlay is
 // open and consumed gamepad input this frame.
+// `liveMenuReady` gates one-shot menu/profile boot hooks; `overlayToggleReady`
+// allows opening the interactive L+R+Minus overlay even during the first-time
+// tutorial race or before reaching EventMapScreen.
 bool pumpGuestMoneyEditor(unsigned long long frame, void* padOpaque,
-                          bool liveMenuReady);
+                          bool liveMenuReady,
+                          bool overlayToggleReady = false);
 
 // Renders the Money Editor overlay (or brief save toast) onto default FBO 0,
 // cleanly saving and restoring all GL state.

@@ -122,7 +122,6 @@ constexpr uintptr_t kCompRectOff      = 0x180ULL;
 // pointer inside [bias, bias + 0x1e19ae0) is a CODE pointer.  The check is
 // what keeps a corrupt address from turning into a jump into the data
 // segment; the port's named-command mechanism uses the same bound.
-constexpr uintptr_t kOpenScreenVa = 0x14A4820ULL;
 constexpr uintptr_t kGuestTextEndVa = 0x1E19AE0ULL;
 // The guest's VTABLES are in .data.rel.ro, which is ABOVE the executable
 // region:  .text 0x988000..0x1e17af0, .plt 0x1e17af0..0x1e19ae0,
@@ -172,20 +171,24 @@ constexpr int kMaxScreens = 96;
 constexpr unsigned long long kProbePeriodFrames = 30ULL;
 
 // ---- reading, through the one door ----------------------------------------
+// Defined in race_state_probe.cpp alongside raceStateReadWord: exact-width
+// reads prevent 4-byte / 1-byte reads from over-reading across unmapped page
+// boundaries or past heap string allocations.
+}  // namespace
+bool raceStateReadDword(uintptr_t address, uint32_t* out);
+bool raceStateReadByte(uintptr_t address, uint8_t* out);
+namespace {
+
 bool readU64(uintptr_t address, uint64_t* out) {
     return raceStateReadWord(address, out);
 }
 
-// A 32-bit field, read as the low half of a 64-bit word.  The port is
-// little-endian aarch64 and the sanctioned door reads whole words, so this is
-// the honest way to take the low half -- and it keeps ONE door.
 bool readU32(uintptr_t address, uint32_t* out) {
-    uint64_t word = 0;
-    if (!readU64(address, &word)) {
-        return false;
-    }
-    *out = static_cast<uint32_t>(word & 0xFFFFFFFFULL);
-    return true;
+    return raceStateReadDword(address, out);
+}
+
+bool readU8(uintptr_t address, uint8_t* out) {
+    return raceStateReadByte(address, out);
 }
 
 bool pointerSane(uintptr_t address) {
@@ -229,12 +232,12 @@ bool readGuestString(uintptr_t address, char* out, size_t capacity) {
             return false;
         }
         for (uint64_t i = 0; i < length; ++i) {
-            uint64_t ch = 0;
-            if (!readU64(static_cast<uintptr_t>(chars) + i, &ch)) {
+            uint8_t ch = 0;
+            if (!readU8(static_cast<uintptr_t>(chars) + i, &ch)) {
                 return false;
             }
             if (i + 1 < capacity) {
-                out[i] = static_cast<char>(ch & 0xFF);
+                out[i] = static_cast<char>(ch);
             }
         }
         if (length < capacity) {
@@ -551,11 +554,11 @@ bool readScreenDisplayName(uintptr_t instance, uintptr_t vptr, char* out,
     }
     size_t n = 0;
     for (; n + 1 < capacity; ++n) {
-        uint64_t byte = 0;
-        if (!readU64(reinterpret_cast<uintptr_t>(text) + n, &byte)) {
+        uint8_t byte = 0;
+        if (!readU8(reinterpret_cast<uintptr_t>(text) + n, &byte)) {
             break;
         }
-        const char c = static_cast<char>(byte & 0xFF);
+        const char c = static_cast<char>(byte);
         if (c == '\0') {
             break;
         }
@@ -1475,31 +1478,6 @@ bool uiScreenOpen(const char* name, bool allowOpen) {
                   static_cast<unsigned long long>(runtime));
     appendGuestBootLine(kGuestViewLogPath, "ui-open", 140, 0, opened);
     return true;
-    const uintptr_t fn = bias + kOpenScreenVa;
-    if (bias == 0 || fn < bias || fn >= bias + kGuestTextEndVa) {
-        char details[192];
-        std::snprintf(details, sizeof(details),
-                      "screen=\"%.80s\" refused=1 reason=not-in-the-guest-text",
-                      name);
-        appendGuestBootLine(kGuestViewLogPath, "ui-open", 140, 0, details);
-        return false;
-    }
-    // The line BEFORE the call, so a call that takes the guest down still
-    // leaves a record of WHICH screen was being opened.
-    char before[256];
-    std::snprintf(before, sizeof(before),
-                  "screen=\"%.80s\" inst=0x%llx fn=0x%llx calling=1",
-                  name, static_cast<unsigned long long>(instance),
-                  static_cast<unsigned long long>(fn));
-    appendGuestBootLine(kGuestViewLogPath, "ui-open", 140, 0, before);
-    // (The descriptor path -- OpenScreen, ELF 0x14a4820 -- is NOT called any
-    // more.  It killed the guest in q48 and in q51 even with the screen
-    // built, because its bookkeeping wants the screen's DISPLAY name in the
-    // front end's own table and most screens do not have one there.)
-    char after[288];
-    std::snprintf(after, sizeof(after), "%s called=1", before);
-    appendGuestBootLine(kGuestViewLogPath, "ui-open", 140, 0, after);
-    return true;
 }
 
 namespace {
@@ -1643,6 +1621,7 @@ constexpr uintptr_t kOverlayBubbleOff       = 0x268ULL;
 constexpr uintptr_t kOverlayTapToDismissOff = 0x270ULL;
 
 bool g_spotlightBlocksBack = false;
+bool g_inRaceMenuActive = false;
 unsigned long long g_lastSpotlightPollFrame = 0;
 unsigned g_orphanConsecutiveHits = 0;
 
@@ -1819,6 +1798,53 @@ bool inspectCareerGroupCalloutOrphan(uintptr_t* outCalloutComp,
            eventMapChildren > 0;
 }
 
+bool isGlobalSceneInRace() {
+    const uintptr_t g = raceStateResolveGlobal();
+    if (g == 0) {
+        return false;
+    }
+    uint32_t sceneState = 0;
+    return readU32(g + 448ULL, &sceneState) && sceneState == 1u;
+}
+
+bool findF1CalloutAcrossScreens(uintptr_t* outCalloutComp) {
+    if (outCalloutComp != nullptr) *outCalloutComp = 0;
+    const uintptr_t g = raceStateResolveGlobal();
+    if (g == 0) {
+        return false;
+    }
+    uint64_t manager = 0;
+    if (!readU64(g + kManagerOff, &manager) ||
+        !pointerSane(static_cast<uintptr_t>(manager))) {
+        return false;
+    }
+    uint64_t root = 0;
+    if (!readU64(static_cast<uintptr_t>(manager) + kRegistryRootOff, &root) ||
+        root == 0) {
+        return false;
+    }
+    ScreenEntry screens[kMaxScreens];
+    int screenCount = 0;
+    collectRegistry(static_cast<uintptr_t>(root), screens, &screenCount, 0);
+
+    for (int i = 0; i < screenCount; ++i) {
+        if (std::strcmp(screens[i].name, "CareerGroupScreen") != 0 &&
+            std::strcmp(screens[i].name, "EventMapScreen") != 0 &&
+            std::strncmp(screens[i].name, "RookieChampionship", 18) != 0) {
+            continue;
+        }
+        int visited = 0;
+        uintptr_t found = 0;
+        findComponentByNameWalk(screens[i].instance, "CALLOUT_F1_GROUP", 0,
+                                &visited, &found);
+        if (found != 0 && isComponentVisible(found)) {
+            if (outCalloutComp != nullptr) *outCalloutComp = found;
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 bool guestTutorialSpotlightBlocksBack() {
@@ -1849,6 +1875,12 @@ bool dismissGuestTutorialSpotlight(const char* reason) {
     int careerNodes = 0;
     int eventMapChildren = 0;
     inspectCareerGroupCalloutOrphan(&calloutComp, &careerNodes, &eventMapChildren);
+    if (calloutComp == 0 || !isComponentVisible(calloutComp)) {
+        uintptr_t altCallout = 0;
+        if (findF1CalloutAcrossScreens(&altCallout)) {
+            calloutComp = altCallout;
+        }
+    }
     const bool calloutVisible = calloutComp != 0 && isComponentVisible(calloutComp);
 
     if (!overlayVisible && !calloutVisible) {
@@ -1872,12 +1904,17 @@ bool dismissGuestTutorialSpotlight(const char* reason) {
     bool cleared = false;
     {
         GuestTlsScope tls;
+        using SetVisibleFn = void (*)(void*, int);
         if (overlayVisible && mgr != 0) {
             using HideSpotlightFn = void (*)(void*);
             reinterpret_cast<HideSpotlightFn>(hideFn)(reinterpret_cast<void*>(mgr));
             cleared = true;
         }
-        using SetVisibleFn = void (*)(void*, int);
+        if (overlayVisible && overlay != 0 && isComponentVisible(overlay)) {
+            reinterpret_cast<SetVisibleFn>(setVisFn)(
+                reinterpret_cast<void*>(overlay), 0);
+            cleared = true;
+        }
         if (bubble != 0 && pointerSane(bubble)) {
             uint64_t bv = 0;
             if (readU64(bubble, &bv) &&
@@ -1922,12 +1959,99 @@ bool dismissGuestTutorialSpotlight(const char* reason) {
     return cleared;
 }
 
-void pumpTutorialSpotlightGuard(unsigned long long frame) {
+void pumpTutorialSpotlightGuard(unsigned long long frame, bool inRace) {
+    static bool s_prevLiveRace = false;
+    static unsigned s_raceClearPolls = 0;
+    const bool liveRace = inRace || isGlobalSceneInRace();
+    const bool enteredRace = liveRace && !s_prevLiveRace;
+    s_prevLiveRace = liveRace;
+    if (enteredRace) {
+        s_raceClearPolls = 0;
+    }
+
     constexpr unsigned long long kPollPeriodFrames = 15ULL;
-    if (frame < g_lastSpotlightPollFrame + kPollPeriodFrames) {
+    if (!enteredRace && frame < g_lastSpotlightPollFrame + kPollPeriodFrames) {
         return;
     }
     g_lastSpotlightPollFrame = frame;
+
+    if (liveRace) {
+        // Never allow a RookieChampionship tutorial spotlight (black backdrop +
+        // pointing hands) or CALLOUT_F1_GROUP card to remain visible over an
+        // active race (e.g. Custom Race / TT launched during onboarding).
+        g_spotlightBlocksBack = false;
+        g_orphanConsecutiveHits = 0;
+
+        // Also detect whether an in-race Pause / Settings / Controls / PostRace
+        // UI screen is visible so weather effects never draw over pause/settings menus!
+        {
+            bool menuUp = false;
+            const uintptr_t g = raceStateResolveGlobal();
+            uint64_t manager = 0;
+            uint64_t root = 0;
+            if (g != 0 && readU64(g + kManagerOff, &manager) &&
+                pointerSane(static_cast<uintptr_t>(manager)) &&
+                readU64(static_cast<uintptr_t>(manager) + kRegistryRootOff, &root) &&
+                root != 0) {
+                ScreenEntry screens[kMaxScreens];
+                int screenCount = 0;
+                collectRegistry(static_cast<uintptr_t>(root), screens, &screenCount, 0);
+                for (int i = 0; i < screenCount; ++i) {
+                    const char* sn = screens[i].name;
+                    if (std::strstr(sn, "Pause") == nullptr &&
+                        std::strstr(sn, "Settings") == nullptr &&
+                        std::strstr(sn, "Options") == nullptr &&
+                        std::strstr(sn, "Controls") == nullptr &&
+                        std::strstr(sn, "DriverAssists") == nullptr &&
+                        std::strstr(sn, "Photo") == nullptr &&
+                        std::strstr(sn, "Replay") == nullptr &&
+                        std::strstr(sn, "PreRace") == nullptr &&
+                        std::strstr(sn, "RaceIntro") == nullptr &&
+                        std::strstr(sn, "StartGrid") == nullptr &&
+                        std::strstr(sn, "StartLights") == nullptr &&
+                        std::strstr(sn, "Loading") == nullptr &&
+                        std::strstr(sn, "PostRace") == nullptr &&
+                        std::strstr(sn, "Results") == nullptr &&
+                        std::strstr(sn, "Summary") == nullptr &&
+                        std::strstr(sn, "Finish") == nullptr &&
+                        std::strstr(sn, "Podium") == nullptr &&
+                        std::strstr(sn, "Reward") == nullptr &&
+                        std::strstr(sn, "Trophy") == nullptr &&
+                        std::strstr(sn, "Standings") == nullptr &&
+                        std::strstr(sn, "RaceComplete") == nullptr &&
+                        std::strstr(sn, "EndRace") == nullptr) {
+                        continue;
+                    }
+                    uintptr_t childBuf = 0;
+                    int childCount = 0;
+                    if (readChildren(screens[i].instance, &childBuf, &childCount) &&
+                        childCount > 0 && isComponentVisible(screens[i].instance)) {
+                        menuUp = true;
+                        break;
+                    }
+                }
+            }
+            __atomic_store_n(&g_inRaceMenuActive, menuUp, __ATOMIC_RELAXED);
+        }
+
+        uintptr_t bias = 0;
+        uintptr_t mgr = 0;
+        uintptr_t overlay = 0;
+        if (resolveSpotlightOverlay(&bias, &mgr, &overlay) &&
+            isComponentVisible(overlay)) {
+            dismissGuestTutorialSpotlight("auto-in-race");
+            return;
+        }
+        if (s_raceClearPolls < 10u) {
+            ++s_raceClearPolls;
+            uintptr_t calloutComp = 0;
+            if (findF1CalloutAcrossScreens(&calloutComp)) {
+                dismissGuestTutorialSpotlight("auto-in-race-callout");
+            }
+        }
+        return;
+    }
+    __atomic_store_n(&g_inRaceMenuActive, false, __ATOMIC_RELAXED);
 
     uintptr_t bias = 0;
     uintptr_t mgr = 0;
@@ -1978,6 +2102,10 @@ void pumpTutorialSpotlightGuard(unsigned long long frame) {
     // While a healthy, non-dismissible tutorial spotlight is active, block
     // Switch B (Android Back) so the player cannot pop the screen underneath it.
     g_spotlightBlocksBack = !tapToDismiss && !orphaned;
+}
+
+bool uiInRaceMenuActive() {
+    return __atomic_load_n(&g_inRaceMenuActive, __ATOMIC_RELAXED);
 }
 
 }  // namespace rr3

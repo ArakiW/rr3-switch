@@ -14,9 +14,19 @@ namespace raw_hid {
 
 namespace {
 
-// Helper: normalizes unsigned 8-bit to [-1.0f, +1.0f]
+// Helper: normalizes unsigned 8-bit to [-1.0f, +1.0f] symmetrically (127/128 neutral = 0.0f)
 inline float byteToUnit(uint8_t value) {
-    return (static_cast<float>(value) - 128.0f) / 127.0f;
+    if (value == 127u || value == 128u) {
+        return 0.0f;
+    }
+    return (static_cast<float>(value) - 127.5f) / 127.5f;
+}
+
+inline float int16ToUnit(uint8_t lo, uint8_t hi) {
+    const int16_t s = static_cast<int16_t>(static_cast<uint16_t>(lo) |
+                                           (static_cast<uint16_t>(hi) << 8));
+    if (s == -32768) return -1.0f;
+    return static_cast<float>(s) / 32767.0f;
 }
 
 // Helper: normalizes unsigned 8-bit to [0.0f, 1.0f]
@@ -69,6 +79,42 @@ bool decodeXboxToNpad(const uint8_t* report, size_t length, rr3::gamepad::NpadSt
         return false;
     }
     *out = rr3::gamepad::NpadState{};
+
+    // Standard wired USB XInput 20-byte report (msgType=0x00, packetSize=0x14):
+    //   byte 2: D-pad + Start/Back/L3/R3, byte 3: LB/RB/Guide/ABXY
+    //   byte 4: LT (0..255), byte 5: RT (0..255)
+    //   bytes 6..13: signed int16 LE LX, LY, RX, RY (up-positive)
+    if (length >= 20 && report[0] == 0x00u && report[1] == 0x14u) {
+        const uint8_t b2 = report[2];
+        const uint8_t b3 = report[3];
+        out->up     = (b2 & 0x01u) != 0;
+        out->down   = (b2 & 0x02u) != 0;
+        out->left   = (b2 & 0x04u) != 0;
+        out->right  = (b2 & 0x08u) != 0;
+        out->plus   = (b2 & 0x10u) != 0;
+        out->minus  = (b2 & 0x20u) != 0;
+        out->stickL = (b2 & 0x40u) != 0;
+        out->stickR = (b2 & 0x80u) != 0;
+
+        out->l    = (b3 & 0x01u) != 0;
+        out->r    = (b3 & 0x02u) != 0;
+        out->home = (b3 & 0x04u) != 0;
+        out->a    = (b3 & 0x10u) != 0;
+        out->b    = (b3 & 0x20u) != 0;
+        out->x    = (b3 & 0x40u) != 0;
+        out->y    = (b3 & 0x80u) != 0;
+
+        out->lt = byteToPositive(report[4]);
+        out->rt = byteToPositive(report[5]);
+        out->zl = out->lt > 0.5f;
+        out->zr = out->rt > 0.5f;
+
+        out->lx = clampUnit(int16ToUnit(report[6], report[7]));
+        out->ly = clampUnit(int16ToUnit(report[8], report[9]));
+        out->rx = clampUnit(int16ToUnit(report[10], report[11]));
+        out->ry = clampUnit(int16ToUnit(report[12], report[13]));
+        return true;
+    }
 
     const uint8_t meta = report[0];
     const uint8_t face = report[7];

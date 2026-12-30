@@ -324,17 +324,9 @@ extern "C" void __wrap_glBlendEquationSeparate(GLenum a0, GLenum a1) {
     __real_glBlendEquationSeparate(a0, a1);
 }
 
-// glBlendFunc (2 args)
-extern "C" void __wrap_glBlendFunc(GLenum a0, GLenum a1) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glBlendFunc(a0, a1);
-}
+// glBlendFunc implemented in gfx_gles.cpp (Next glow blend-state guard)
 
-// glBlendFuncSeparate (4 args)
-extern "C" void __wrap_glBlendFuncSeparate(GLenum a0, GLenum a1, GLenum a2, GLenum a3) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glBlendFuncSeparate(a0, a1, a2, a3);
-}
+// glBlendFuncSeparate implemented in gfx_gles.cpp (Next glow blend-state guard)
 
 // glClear (1 args)
 extern "C" void __wrap_glClear(GLbitfield a0) {
@@ -402,11 +394,7 @@ extern "C" void __wrap_glDeleteFramebuffers(GLsizei a0, const GLuint * a1) {
     __real_glDeleteFramebuffers(a0, a1);
 }
 
-// glDeleteProgram (1 args)
-extern "C" void __wrap_glDeleteProgram(GLuint a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glDeleteProgram(a0);
-}
+// glDeleteProgram implemented in gfx_gles.cpp (Next shader tracking)
 
 // glDeleteRenderbuffers (2 args)
 extern "C" void __wrap_glDeleteRenderbuffers(GLsizei a0, const GLuint * a1) {
@@ -414,11 +402,7 @@ extern "C" void __wrap_glDeleteRenderbuffers(GLsizei a0, const GLuint * a1) {
     __real_glDeleteRenderbuffers(a0, a1);
 }
 
-// glDeleteShader (1 args)
-extern "C" void __wrap_glDeleteShader(GLuint a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glDeleteShader(a0);
-}
+// glDeleteShader implemented in gfx_gles.cpp (Next shader tracking)
 
 // glDeleteTextures (2 args)
 extern "C" void __wrap_glDeleteTextures(GLsizei a0, const GLuint * a1) {
@@ -430,12 +414,6 @@ extern "C" void __wrap_glDeleteTextures(GLsizei a0, const GLuint * a1) {
 extern "C" void __wrap_glDepthFunc(GLenum a0) {
     if (gfxNullActive()) { gfxNoteVoidCall(); return; }
     __real_glDepthFunc(a0);
-}
-
-// glDepthMask (1 args)
-extern "C" void __wrap_glDepthMask(GLboolean a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glDepthMask(a0);
 }
 
 // glDepthRangef (2 args)
@@ -450,11 +428,7 @@ extern "C" void __wrap_glDetachShader(GLuint a0, GLuint a1) {
     __real_glDetachShader(a0, a1);
 }
 
-// glDisable (1 args)
-extern "C" void __wrap_glDisable(GLenum a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glDisable(a0);
-}
+// glDisable implemented in gfx_gles.cpp (Next glow blend-state guard)
 
 // glDisableVertexAttribArray (1 args)
 extern "C" void __wrap_glDisableVertexAttribArray(GLuint a0) {
@@ -462,11 +436,7 @@ extern "C" void __wrap_glDisableVertexAttribArray(GLuint a0) {
     __real_glDisableVertexAttribArray(a0);
 }
 
-// glEnable (1 args)
-extern "C" void __wrap_glEnable(GLenum a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glEnable(a0);
-}
+// glEnable implemented in gfx_gles.cpp (Next glow blend-state guard)
 
 // glEnableVertexAttribArray (1 args)
 extern "C" void __wrap_glEnableVertexAttribArray(GLuint a0) {
@@ -726,11 +696,7 @@ extern "C" void __wrap_glUniformMatrix4fv(GLint a0, GLsizei a1, GLboolean a2, co
     __real_glUniformMatrix4fv(a0, a1, a2, a3);
 }
 
-// glUseProgram (1 args)
-extern "C" void __wrap_glUseProgram(GLuint a0) {
-    if (gfxNullActive()) { gfxNoteVoidCall(); return; }
-    __real_glUseProgram(a0);
-}
+// glUseProgram implemented in gfx_gles.cpp (Next live uniform sync)
 
 // glVertexAttrib1f (2 args)
 extern "C" void __wrap_glVertexAttrib1f(GLuint a0, GLfloat a1) {

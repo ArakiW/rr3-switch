@@ -22,23 +22,21 @@
 // pointer's ACTION_UP. The id is motionEvent.getPointerId(actionIndex): a
 // small per-gesture integer.
 //
-// The guest's engine keeps ONE pointer id (the touch object's +0x14) and
-// MATCHES it on move and end, so a gesture must use one id from the down to
-// the up. It also stores a new point ONLY when no finger is down (the engine's
-// touch handler, ELF 0x12b4624: ldrb w8, [x20, #0x20] ; cbz w8, <store>), and
-// the guest's touch object SHIPS with down=1 and x=y=-1. A press that arrives
-// while the guest still believes a finger is down is therefore swallowed, and
-// the stale pointer has to be released first.
+// THE POINTER ID AND MULTI-TOUCH. The guest's native JNI handlers
+// (onTouchBeginJNI -> 0x12b45f4 -> 0x13b90fc, onTouchMoveJNI -> 0x13b9790,
+// onTouchEndJNI -> 0x13b9360) push every pointer into a full multi-touch
+// std::vector<TouchPoint> keyed by pointerId, and only call ClearAllTouches
+// (0x13bcb5c) when onTouchEndJNI is called with last=true (ACTION_UP, i.e. the
+// final finger lifting). Only the legacy cursor mirror at touchObj+0x14..0x20
+// is single-pointer (and ships with down=1, x=y=-1, so the very first press
+// from zero tracked fingers releases that stale pointer first).
 //
-// THE POINTER ID. The guest never requires a particular value, only that the
-// down, the moves and the up agree. The digitizer's own finger id is used
-// unchanged: it is stable for the life of a finger, it is 0 for the first
-// finger -- which is exactly the id Android's MotionEvent gives the first
-// pointer, so the single-finger case is bit-identical to what the guest sees
-// on a real phone -- and two fingers get two distinct ids the way Android
-// does. The guest's engine is single-pointer either way: it stores one id and
-// refuses a second press, so the port drives ONE finger and ignores the rest
-// until the driven finger lifts.
+// Therefore the port tracks up to kMaxTrackedFingers (10) simultaneous Switch
+// capacitive fingers, passing each finger's own digitizer finger_id as its
+// Android pointerId and setting last=true ONLY when the active finger count
+// drops to zero -- matching GLView.java's ACTION_POINTER_UP / ACTION_UP rules
+// so Photo Mode two-finger camera pan/pinch, Customisation Vinyls two-finger
+// scale/rotate, and multi-button touch controls all work natively.
 
 namespace rr3 {
 
@@ -75,13 +73,28 @@ struct TouchEvent {
     bool last;  // onTouchEndJNI's "last" flag
 };
 
-// The port's view of the finger it is currently driving.
+// Switch capacitive touchscreen supports up to 10 simultaneous fingers.
+constexpr int kMaxTrackedFingers = 10;
+
+struct TouchSlot {
+    bool active;
+    int pointerId;
+    int x;
+    int y;
+    unsigned int finger;
+};
+
+// The port's view of all fingers it is currently driving (up to 10).
+// The legacy summary fields (down/pointerId/x/y/finger) always mirror the
+// first active slot so single-finger callers and telemetry stay compatible.
 struct TouchTracker {
     bool down;
     int pointerId;
     int x;
     int y;
     unsigned int finger;
+    int activeCount;
+    TouchSlot slots[kMaxTrackedFingers];
 };
 
 // The coordinate mapping.
@@ -132,10 +145,9 @@ inline int rr3TouchRectHeight(const TouchMapping& mapping) {
                                         : mapping.sourceHeight;
 }
 
-// The maximum number of events one frame can produce: an End for the finger
-// that lifted, a Release for the guest's stale pointer, a Begin for the next
-// finger and an End if that finger lifted in the same frame.
-constexpr int kTouchEventCapacity = 8;
+// The maximum number of events one frame can produce: up to 10 fingers lifting,
+// moving, or pressing (including single-frame taps) plus 1 stale-pointer release.
+constexpr int kTouchEventCapacity = 32;
 
 // One digitizer pixel -> one view pixel, scaled and clamped.
 //
@@ -259,117 +271,170 @@ inline int rr3PlanTouchFrame(const TouchSample* samples, int sampleCount,
                                    mapping.viewHeight);
     };
 
-    // The sample of the finger being driven, if the digitizer still reports it.
-    const TouchSample* tracked = nullptr;
-    if (tracker->down && samples != nullptr) {
-        for (int i = 0; i < sampleCount; ++i) {
-            if (samples[i].finger == tracker->finger) {
-                tracked = &samples[i];
-                break;
+    auto syncSummary = [&]() {
+        tracker->down = false;
+        tracker->activeCount = 0;
+        for (int i = 0; i < kMaxTrackedFingers; ++i) {
+            if (tracker->slots[i].active) {
+                if (!tracker->down) {
+                    tracker->down = true;
+                    tracker->pointerId = tracker->slots[i].pointerId;
+                    tracker->x = tracker->slots[i].x;
+                    tracker->y = tracker->slots[i].y;
+                    tracker->finger = tracker->slots[i].finger;
+                }
+                ++tracker->activeCount;
             }
         }
-    }
+    };
 
-    // The pointer this frame's End already let go of, so the stale-pointer
-    // release below does not release the same pointer twice.
-    int releasedPointerId = -1;
+    // Recompute activeCount cleanly from slots in case caller zero-initialized.
+    syncSummary();
+    const bool hadActiveAtStart = tracker->activeCount > 0;
+
+    int releasedIds[kMaxTrackedFingers];
+    int releasedCount = 0;
+    auto recordReleased = [&](int pid) {
+        if (releasedCount < kMaxTrackedFingers) {
+            releasedIds[releasedCount++] = pid;
+        }
+    };
+    auto wasReleasedThisFrame = [&](int pid) {
+        for (int i = 0; i < releasedCount; ++i) {
+            if (releasedIds[i] == pid) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     if (suspend) {
-        // Something else owns the guest's touch path. The only thing the
-        // hardware path may still do is let go of the finger it holds, so the
-        // guest is never left with two pointers down.
-        if (tracker->down) {
-            emit(TouchAction::End, tracker->pointerId, tracker->x, tracker->y,
-                 true);
-            releasedPointerId = tracker->pointerId;
-            tracker->down = false;
+        // Something else owns the guest's touch path. Let go of every finger
+        // we currently hold, setting last=true ONLY on the final lift.
+        for (int i = 0; i < kMaxTrackedFingers; ++i) {
+            if (!tracker->slots[i].active) {
+                continue;
+            }
+            tracker->slots[i].active = false;
+            --tracker->activeCount;
+            const bool isLast = (tracker->activeCount == 0);
+            emit(TouchAction::End, tracker->slots[i].pointerId,
+                 tracker->slots[i].x, tracker->slots[i].y, isLast);
+            recordReleased(tracker->slots[i].pointerId);
         }
+        syncSummary();
         return produced;
     }
 
-    if (tracker->down) {
-        if (tracked == nullptr) {
-            // The finger vanished between frames without an End sample.
-            emit(TouchAction::End, tracker->pointerId, tracker->x, tracker->y,
-                 true);
-            releasedPointerId = tracker->pointerId;
-            tracker->down = false;
-        } else if (tracked->end) {
-            const int vx = mapX(tracked->rawX);
-            const int vy = mapY(tracked->rawY);
-            emit(TouchAction::End, tracker->pointerId, vx, vy, true);
-            releasedPointerId = tracker->pointerId;
-            tracker->down = false;
-        } else if (!rr3TouchReachesView(mapping, tracked->rawX, tracked->rawY)) {
-            // The finger left the area that shows the guest's view -- it slid
-            // onto a letterbox bar.  The guest must not keep a button held
-            // for a finger that is no longer on its screen.
-            emit(TouchAction::End, tracker->pointerId, tracker->x, tracker->y,
-                 true);
-            releasedPointerId = tracker->pointerId;
-            tracker->down = false;
-        } else {
-            const int vx = mapX(tracked->rawX);
-            const int vy = mapY(tracked->rawY);
-            if (vx != tracker->x || vy != tracker->y) {
-                emit(TouchAction::Move, tracker->pointerId, vx, vy, false);
-                tracker->x = vx;
-                tracker->y = vy;
-            }
+    // 1. Update already-tracked fingers: emit End for any finger that vanished,
+    //    carries HidTouchAttribute_End, or slid onto a letterbox bar.
+    for (int i = 0; i < kMaxTrackedFingers; ++i) {
+        TouchSlot& slot = tracker->slots[i];
+        if (!slot.active) {
+            continue;
         }
-    }
-
-    if (!tracker->down && samples != nullptr && sampleCount > 0) {
-        // The finger to press: the first one that is not lifting. The guest's
-        // engine is single-pointer, so exactly one finger is driven and the
-        // others wait.
-        const TouchSample* pick = nullptr;
-        for (int i = 0; i < sampleCount; ++i) {
-            if (!samples[i].end &&
-                rr3TouchReachesView(mapping, samples[i].rawX, samples[i].rawY)) {
-                pick = &samples[i];
-                break;
-            }
-        }
-        if (pick == nullptr) {
-            // Every reported finger is lifting this frame. A finger that
-            // LANDED and lifted inside one frame still gets a press and a
-            // release, or a tap would be invisible to the guest. A finger
-            // that was already down and is lifting now was ALREADY pressed,
-            // and pressing it again would be a second press of a finger the
-            // guest has just been told is gone.
-            for (int i = 0; i < sampleCount; ++i) {
-                if (samples[i].start &&
-                    rr3TouchReachesView(mapping, samples[i].rawX, samples[i].rawY)) {
-                    pick = &samples[i];
+        const TouchSample* found = nullptr;
+        if (samples != nullptr) {
+            for (int s = 0; s < sampleCount; ++s) {
+                if (samples[s].finger == slot.finger) {
+                    found = &samples[s];
                     break;
                 }
             }
         }
-        // No candidate means there is nothing new to press: every finger the
-        // digitizer reported was already down and is now lifting.
-        if (pick == nullptr) {
-            return produced;
-        }
-        const int vx = mapX(pick->rawX);
-        const int vy = mapY(pick->rawY);
-        // THE STALE POINTER GOES FIRST.
-        if (guest.down &&
-            !(releasedPointerId >= 0 && guest.pointerId == releasedPointerId)) {
-            emit(TouchAction::Release, guest.pointerId, guest.x, guest.y, false);
-        }
-        emit(TouchAction::Begin, static_cast<int>(pick->finger), vx, vy, false);
-        tracker->down = true;
-        tracker->pointerId = static_cast<int>(pick->finger);
-        tracker->finger = pick->finger;
-        tracker->x = vx;
-        tracker->y = vy;
-        if (pick->end) {
-            emit(TouchAction::End, tracker->pointerId, vx, vy, true);
-            tracker->down = false;
+        if (found == nullptr) {
+            slot.active = false;
+            --tracker->activeCount;
+            const bool isLast = (tracker->activeCount == 0);
+            emit(TouchAction::End, slot.pointerId, slot.x, slot.y, isLast);
+            recordReleased(slot.pointerId);
+        } else if (found->end) {
+            const int vx = mapX(found->rawX);
+            const int vy = mapY(found->rawY);
+            slot.active = false;
+            --tracker->activeCount;
+            const bool isLast = (tracker->activeCount == 0);
+            emit(TouchAction::End, slot.pointerId, vx, vy, isLast);
+            recordReleased(slot.pointerId);
+        } else if (!rr3TouchReachesView(mapping, found->rawX, found->rawY)) {
+            slot.active = false;
+            --tracker->activeCount;
+            const bool isLast = (tracker->activeCount == 0);
+            emit(TouchAction::End, slot.pointerId, slot.x, slot.y, isLast);
+            recordReleased(slot.pointerId);
+        } else {
+            const int vx = mapX(found->rawX);
+            const int vy = mapY(found->rawY);
+            if (vx != slot.x || vy != slot.y) {
+                emit(TouchAction::Move, slot.pointerId, vx, vy, false);
+                slot.x = vx;
+                slot.y = vy;
+            }
         }
     }
 
+    // 2. Press every newly landed finger (up to kMaxTrackedFingers active at once).
+    bool releasedStale = false;
+    if (samples != nullptr && sampleCount > 0) {
+        for (int s = 0; s < sampleCount; ++s) {
+            const TouchSample& cur = samples[s];
+            // Skip if already tracked or already lifted this frame.
+            bool alreadyTracked = false;
+            for (int i = 0; i < kMaxTrackedFingers; ++i) {
+                if (tracker->slots[i].active &&
+                    tracker->slots[i].finger == cur.finger) {
+                    alreadyTracked = true;
+                    break;
+                }
+            }
+            if (alreadyTracked || wasReleasedThisFrame(static_cast<int>(cur.finger))) {
+                continue;
+            }
+            if (cur.end && !cur.start) {
+                // Already-down finger lifting on this frame; do not re-press.
+                continue;
+            }
+            if (!rr3TouchReachesView(mapping, cur.rawX, cur.rawY)) {
+                continue;
+            }
+            int freeSlot = -1;
+            for (int i = 0; i < kMaxTrackedFingers; ++i) {
+                if (!tracker->slots[i].active) {
+                    freeSlot = i;
+                    break;
+                }
+            }
+            if (freeSlot < 0) {
+                break;
+            }
+            // Release the guest's shipped stale pointer (down=1, x=y=-1) ONLY
+            // when transitioning from zero tracked fingers to the first press.
+            if (!hadActiveAtStart && !releasedStale && guest.down &&
+                !wasReleasedThisFrame(guest.pointerId)) {
+                emit(TouchAction::Release, guest.pointerId, guest.x, guest.y,
+                     false);
+                releasedStale = true;
+            }
+            const int vx = mapX(cur.rawX);
+            const int vy = mapY(cur.rawY);
+            const int pid = static_cast<int>(cur.finger);
+            emit(TouchAction::Begin, pid, vx, vy, false);
+            if (cur.end) {
+                // Single-frame tap (start && end): emit End immediately.
+                const bool isLast = (tracker->activeCount == 0);
+                emit(TouchAction::End, pid, vx, vy, isLast);
+            } else {
+                tracker->slots[freeSlot].active = true;
+                tracker->slots[freeSlot].pointerId = pid;
+                tracker->slots[freeSlot].x = vx;
+                tracker->slots[freeSlot].y = vy;
+                tracker->slots[freeSlot].finger = cur.finger;
+                ++tracker->activeCount;
+            }
+        }
+    }
+
+    syncSummary();
     return produced;
 }
 

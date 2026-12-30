@@ -231,9 +231,12 @@ else {
 $iconFontAsset = 'r3_symbols.ttf'
 $iconFontBytes = 125764
 $iconFontSource = Join-Path $originalDepotRoot $iconFontAsset
+$decalFontAsset = 'r3_decals.ttf'
+$decalFontBytes = 312380
+$decalFontSource = Join-Path $originalDepotRoot $decalFontAsset
 if ($CleanLoader) {
-    # THE ICON FONT IS THE GAME'S OWN TOO.  A clean build does not stage it.
-    Write-Host ("font     : {0} is not staged (the clean loader finds it on the card)" -f $iconFontAsset)
+    # THE ICON AND DECAL FONTS ARE THE GAME'S OWN TOO.  A clean build does not stage them.
+    Write-Host ("font     : {0}, {1} are not staged (the clean loader finds them on the card)" -f $iconFontAsset, $decalFontAsset)
 }
 else {
 if (Test-Path $iconFontSource -PathType Leaf) {
@@ -246,6 +249,17 @@ if (Test-Path $iconFontSource -PathType Leaf) {
     }
 } else {
     Write-Host ("font     : {0} is NOT staged, so the game's icons are drawn as letters" -f $iconFontAsset)
+}
+if (Test-Path $decalFontSource -PathType Leaf) {
+    $decalFontSize = (Get-Item -LiteralPath $decalFontSource).Length
+    if ($decalFontSize -eq $decalFontBytes) {
+        Copy-Item -LiteralPath $decalFontSource -Destination (Join-Path $fontDestination $decalFontAsset) -Force
+    } else {
+        Write-Host ("font     : {0} is staged at {1} bytes, expected {2} bytes -- NOT copied" -f `
+            $decalFontAsset, $decalFontSize, $decalFontBytes)
+    }
+} else {
+    Write-Host ("font     : {0} is NOT staged, so custom vinyl thumbnails will fall back to depot lookup" -f $decalFontAsset)
 }
 }
 $bootstrapChineseFont = Join-Path $fontDestination 'NotoSansCJKsc-RR3Bootstrap.otf'

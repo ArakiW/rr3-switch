@@ -70,7 +70,8 @@ int main() {
     // The other miss shape: pc not in a guest image at all. The census is
     // silent here (its block sits behind `if (pcGuest)`); the sampler is not.
     FormatNotGuest(buf, sizeof(buf), "host-nro", 0x805f0480ULL,
-                   kArchivedHostPcOff);
+                   kArchivedHostPcOff, "libRealRacing3.so", 0x2107229000ULL,
+                   0xcd2aa0ULL);
     std::printf("     not-guest line:       %s\n", buf);
     Check(Contains(buf, "NOT-GUEST-IMAGE"), "NOT-GUEST-IMAGE text emitted");
     Check(Contains(buf, "pc_img=host-nro"),

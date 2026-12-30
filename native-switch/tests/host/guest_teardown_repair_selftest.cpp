@@ -34,6 +34,12 @@
 #include <cstdint>
 #include <cstdio>
 
+namespace rr3 {
+uintptr_t resolveMainImageSpanBytes() { return 0; }
+void guestTeardownHopTrace(uint32_t, uintptr_t, uintptr_t, uintptr_t,
+                           bool, uint64_t, bool) {}
+}  // namespace rr3
+
 namespace {
 
 int gFailures = 0;

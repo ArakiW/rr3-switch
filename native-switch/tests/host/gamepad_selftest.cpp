@@ -454,6 +454,25 @@ static void testSony() {
     checkNear(state.triggers[0], 0.784f, "the DualSense L2 is the left trigger");
     checkNear(state.triggers[1], 0.392f, "the DualSense R2 is the right trigger");
 
+    // Neutral DS4 hat (0x08) MUST decode to 0 D-pad bits (never DPAD_UP from & 0x03 mask bug!).
+    {
+        uint8_t ds4Neutral[16];
+        std::memset(ds4Neutral, 0, sizeof(ds4Neutral));
+        ds4Neutral[0] = 0x01;
+        ds4Neutral[1] = 127;  // symmetric center check
+        ds4Neutral[2] = 128;
+        ds4Neutral[3] = 128;
+        ds4Neutral[4] = 128;
+        ds4Neutral[5] = 0x08;  // neutral hat = 8, no face buttons
+        gp::State neutralState;
+        check(gp::parseDualShock4(ds4Neutral + 1, 63, &neutralState),
+              "DS4 neutral hat report parses");
+        check(neutralState.buttons == 0u,
+              "DS4 neutral hat (0x08) produces zero D-pad bits");
+        check(neutralState.sticks[0] == 0.0f,
+              "DS4 stick byte 127 centers at exact 0.0f");
+    }
+
     // A BAD LENGTH IS REFUSED RATHER THAN READ PAST.
     check(!gp::parseDualShock4(ds4 + 1, 3, &state), "a short DS4 report is refused");
     check(!gp::parseDualSense(dualsense + 1, 3, &state), "a short DualSense report is refused");

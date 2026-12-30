@@ -19,6 +19,8 @@
 #include "rr3/boot_splash.hpp"
 #include "rr3/cas_sharpen.hpp"
 #include "rr3/guest_currency.hpp"
+#include "rr3/live_dash_hud.hpp"
+#include "rr3/timetrial_mode.hpp"
 #include "rr3/switch_platform.hpp"
 #include "rr3/guest_res_probe.hpp"
 #include "rr3/rr3_deinfo_probe.hpp"
@@ -115,6 +117,7 @@ namespace rr3 {
 // gfx/gfx_backend.cpp. External linkage, so they resolve to the one definition.
 const char* gfxRenderThreadName();
 bool gfxRenderThreadIsWorker();
+void guestViewSetGlContextOwner(uint32_t threadHandle);
 
 namespace {
 
@@ -238,11 +241,22 @@ extern "C" double cloudcellPinTime46(void* self) {
 #define RR3_CC_SLOT_TRACE_BUDGET 512
 #endif
 constexpr unsigned kCloudcellSlotTraceBudget = RR3_CC_SLOT_TRACE_BUDGET;
-std::atomic<unsigned> g_cloudcellSlotTraces{kCloudcellSlotTraceBudget};
+std::atomic<unsigned> g_cloudcellSlotTraces{0};
+
+bool consumeCloudcellSlotTraceBudget() {
+    unsigned cur = g_cloudcellSlotTraces.load(std::memory_order_relaxed);
+    while (cur < kCloudcellSlotTraceBudget) {
+        if (g_cloudcellSlotTraces.compare_exchange_weak(
+                cur, cur + 1u, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void cloudcellTraceSlot(int slot, void* self, uintptr_t caller) {
-    if (g_cloudcellSlotTraces.fetch_sub(1, std::memory_order_relaxed) == 0) {
-        return;   // exhausted: unsigned wrap keeps it at 0, so stop writing
+    if (!consumeCloudcellSlotTraceBudget()) {
+        return;   // exhausted: saturated CAS prevents unsigned wraparound
     }
     // TWO MEASUREMENTS THAT NEED NO ADDRESS ARITHMETIC.
     //
@@ -426,8 +440,11 @@ struct CloudcellContinuation {
     void* payload;
     void* blob;
 };
-static CloudcellContinuation g_ccPending{nullptr, nullptr, nullptr, nullptr, nullptr};
-static bool g_ccRequestSeen = false;
+constexpr size_t kCcPendingCapacity = 16;
+static CloudcellContinuation g_ccPendingQueue[kCcPendingCapacity]{};
+static size_t g_ccPendingHead = 0;
+static size_t g_ccPendingTail = 0;
+static size_t g_ccPendingCount = 0;
 
 // ---- where the continuation gets invoked (ccmode) -------------------------
 //
@@ -489,22 +506,27 @@ static CcTake takePendingContinuation(CloudcellContinuation* out,
                                       void** slot6Out) {
     CcTake result = CcTake::kNothing;
     mutexLock(&g_ccPendingLock);
-    if (g_ccRequestSeen && g_ccPending.vtable != nullptr) {
-        auto** vtable = reinterpret_cast<void**>(g_ccPending.vtable);
-        result = (vtable != nullptr && vtable[6] != nullptr) ? CcTake::kTaken
-                                                             : CcTake::kUnusable;
-        if (result == CcTake::kTaken) {
-            *out = g_ccPending;
+    while (g_ccPendingCount > 0) {
+        const CloudcellContinuation& front = g_ccPendingQueue[g_ccPendingHead];
+        if (front.vtable == nullptr) {
+            g_ccPendingQueue[g_ccPendingHead] = {};
+            g_ccPendingHead = (g_ccPendingHead + 1) % kCcPendingCapacity;
+            --g_ccPendingCount;
+            continue;
+        }
+        auto** vtable = reinterpret_cast<void**>(front.vtable);
+        if (vtable != nullptr && vtable[6] != nullptr) {
+            *out = front;
             *slot6Out = vtable[6];
-            g_ccPending = {};
-            g_ccRequestSeen = false;
+            result = CcTake::kTaken;
+        } else {
+            *out = front;
+            result = CcTake::kUnusable;
         }
-        else {
-            // Copied out but NOT consumed: the SKIPPED log line below needs the
-            // real vtable to be worth anything, and the record has to survive
-            // so the next caller sees the same unusable capture.
-            *out = g_ccPending;
-        }
+        g_ccPendingQueue[g_ccPendingHead] = {};
+        g_ccPendingHead = (g_ccPendingHead + 1) % kCcPendingCapacity;
+        --g_ccPendingCount;
+        break;
     }
     mutexUnlock(&g_ccPendingLock);
     return result;
@@ -568,19 +590,27 @@ extern "C" uint64_t cloudcellEndpointStubRequest(void* self, const void* str,
         // would print the zeros the other thread just left behind -- i.e. a log
         // line that contradicts itself.
         CloudcellContinuation captured{};
+        size_t queuedDepth = 0;
         {
             mutexLock(&g_ccPendingLock);
-            g_ccPending = *cont;
-            g_ccRequestSeen = true;
-            captured = g_ccPending;
+            if (g_ccPendingCount == kCcPendingCapacity) {
+                // Ring full: drop oldest slot so newest request is preserved.
+                g_ccPendingHead = (g_ccPendingHead + 1) % kCcPendingCapacity;
+                --g_ccPendingCount;
+            }
+            g_ccPendingQueue[g_ccPendingTail] = *cont;
+            g_ccPendingTail = (g_ccPendingTail + 1) % kCcPendingCapacity;
+            ++g_ccPendingCount;
+            queuedDepth = g_ccPendingCount;
+            captured = *cont;
             mutexUnlock(&g_ccPendingLock);
         }
         char diag[256];
         __builtin_snprintf(diag, sizeof(diag),
             "cc-endpoint-request: captured vtable=%p invoker=%p manager=%p"
-            " payload=%p blob=%p w2=%u w3=%u",
+            " payload=%p blob=%p w2=%u w3=%u q=%zu",
             captured.vtable, captured.invoker, captured.manager,
-            captured.payload, captured.blob, w2, w3);
+            captured.payload, captured.blob, w2, w3, queuedDepth);
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             "cc-endpoint-request", 249, 0, diag);
 
@@ -747,64 +777,43 @@ extern "C" void* cloudcellSlot3Endpoint(void* self) {
 // logged, because "the continuation never ran" and "it ran on the wrong thread"
 // are different failures and only the thread field separates them.
 void cloudcellPumpCompletion(const char* mode) {
-    CloudcellContinuation saved{};
-    void* slot6 = nullptr;
-    const CcTake take = takePendingContinuation(&saved, &slot6);
-    if (take == CcTake::kNothing) {
-        // Silent by design: the frame-loop caller under "ccdone=1" reaches this
-        // once per frame with an empty record. See takePendingContinuation.
-        return;
-    }
-    if (take == CcTake::kUnusable) {
-        // ONE-SHOT, added 2026-10-16 after review. The frame-loop caller runs
-        // this once per frame under "ccdone=1", and the gate-closed baseline
-        // reaches ~46,000 frames, so an unconditional line here is ~46,000
-        // 160-byte appends to the SD card that bury the cc-deliver line they
-        // exist to explain. Same reason kNothing is silent; the difference is
-        // that this case is a finding worth stating once rather than a rate to
-        // report. The record is deliberately NOT consumed, so a later capture
-        // that is usable still delivers, and this stays spent.
-        static bool g_unusableReported = false;
-        if (!g_unusableReported) {
-            g_unusableReported = true;
-            char diag[160];
-            __builtin_snprintf(diag, sizeof(diag),
-                "cc-complete: SKIPPED, mode=%s thread=0x%x pending_vtable=%p"
-                " slot6=%p (one-shot; record kept, not consumed)", mode != nullptr ? mode : "(null)",
-                (unsigned)threadGetCurHandle(), saved.vtable, nullptr);
-            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "cc-complete", 249, 0, diag);
+    // Drain ALL queued continuations FIFO so concurrent Cloudcell endpoint
+    // requests never overwrite each other and stall behind an infinite spinner.
+    for (int drained = 0; drained < 64; ++drained) {
+        CloudcellContinuation saved{};
+        void* slot6 = nullptr;
+        const CcTake take = takePendingContinuation(&saved, &slot6);
+        if (take == CcTake::kNothing) {
+            return;
         }
-        return;
+        if (take == CcTake::kUnusable) {
+            static bool g_unusableReported = false;
+            if (!g_unusableReported) {
+                g_unusableReported = true;
+                char diag[160];
+                __builtin_snprintf(diag, sizeof(diag),
+                    "cc-complete: SKIPPED, mode=%s thread=0x%x pending_vtable=%p"
+                    " slot6=%p (one-shot)", mode != nullptr ? mode : "(null)",
+                    (unsigned)threadGetCurHandle(), saved.vtable, nullptr);
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "cc-complete", 249, 0, diag);
+            }
+            continue;
+        }
+        char diag[192];
+        __builtin_snprintf(diag, sizeof(diag),
+            "cc-deliver: mode=%s thread=0x%x valid=1 pending_vtable=%p slot6=%p"
+            " record=0x14-zero", mode != nullptr ? mode : "(null)",
+            (unsigned)threadGetCurHandle(), saved.vtable, slot6);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "cc-deliver", 268, 0, diag);
+        using PFNInvoke = void (*)(void*, void*);
+        auto invoke = reinterpret_cast<PFNInvoke>(slot6);
+        uint8_t record[0x14] = {};
+        invoke(&saved, record);
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "cc-complete-returned", 249, 0);
     }
-    // The one line per delivery actually attempted, and the one that makes the
-    // next run self-diagnosing: it is written BEFORE the invoke, so it survives
-    // a continuation that never returns (the alert-pump worker's own comment on
-    // entered/drained_total records the same shape of hazard). Fields:
-    //   mode     -- where this call was made from, per ccmode
-    //   thread   -- libnx handle of the CALLING thread. In bg mode this is the
-    //               alert-pump thread, which is how a run distinguishes "the
-    //               queue was drained by the background tick" from "the frame
-    //               loop reached its own site after all"; in now mode it is the
-    //               game thread, re-entered.
-    //   valid    -- 1 only when a captured continuation existed AND its vtable
-    //               slot 6 (0xcf11d8 -> 0xcf10d4 -> 0xab36f8) was non-null. It
-    //               cannot be 0 here; the unusable case returned above and logs
-    //               on its own, so valid=1 here is the assertion that the
-    //               delivered record was a real capture.
-    char diag[192];
-    __builtin_snprintf(diag, sizeof(diag),
-        "cc-deliver: mode=%s thread=0x%x valid=1 pending_vtable=%p slot6=%p"
-        " record=0x14-zero", mode != nullptr ? mode : "(null)",
-        (unsigned)threadGetCurHandle(), saved.vtable, slot6);
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                        "cc-deliver", 268, 0, diag);
-    using PFNInvoke = void (*)(void*, void*);
-    auto invoke = reinterpret_cast<PFNInvoke>(slot6);
-    uint8_t record[0x14] = {};
-    invoke(&saved, record);
-    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                        "cc-complete-returned", 249, 0);
 }
 
 
@@ -816,10 +825,9 @@ extern "C" uint64_t cloudcellVtableStubString(void* self) {
 void cloudcellTraceSlot2(int slot, void* self, uintptr_t caller) {
     // Same global budget as first level, on purpose: one cap for the whole
     // Cloudcell wedge, so no level can starve the other and a hot slot still
-    // cannot flood the SD card. The recorded run spent 19 of 64 on first-level
-    // slots, so ~45 lines of headroom remain for this level.
-    if (g_cloudcellSlotTraces.fetch_sub(1, std::memory_order_relaxed) == 0) {
-        return;   // exhausted: unsigned wrap keeps it at 0, so stop writing
+    // cannot flood the SD card.
+    if (!consumeCloudcellSlotTraceBudget()) {
+        return;   // exhausted: saturated CAS prevents unsigned wraparound
     }
     char line[128];
     __builtin_snprintf(line, sizeof(line),
@@ -891,6 +899,9 @@ static const char* kEglWatchdogPath = "sdmc:/switch/rr3-native-rehost.egl-probe.
 // THE EGL WATCHDOG'S OWN LOG LINE.  It is a diagnostic that the probe uses
 // while it is armed, so it is kept even when the arming path is compiled out.
 [[maybe_unused]] void appendWatchdogLine(const char* text) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     std::FILE* f = std::fopen(kEglWatchdogPath, "ab");
     if (f == nullptr) {
         return;
@@ -973,6 +984,7 @@ void logEglFailure(const char* stage, EGLDisplay display, GuestViewProbe& probe)
 void releaseEgl(EGLDisplay display, EGLSurface surface, EGLContext context) {
     if (display != EGL_NO_DISPLAY) {
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        guestViewSetGlContextOwner(0u);
         if (context != EGL_NO_CONTEXT) {
             eglDestroyContext(display, context);
         }
@@ -1155,10 +1167,24 @@ bool hdTargetCreate(int width, int height) {
                            g_hdTarget.color, 0);
     glGenRenderbuffers(1, &g_hdTarget.depth);
     glBindRenderbuffer(GL_RENDERBUFFER, g_hdTarget.depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
+    // Attach packed depth+stencil (GL_DEPTH24_STENCIL8_OES) when supported so
+    // native in-race HUD and minimap stencil passes (stExtHudTest / stMinimapTest)
+    // render accurately inside offscreen HD targets as well as the main surface.
+    constexpr GLenum kDepth24Stencil8Oes = 0x88F0u;
+    glRenderbufferStorage(GL_RENDERBUFFER, kDepth24Stencil8Oes, width, height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
                              g_hdTarget.depth);
-    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                             g_hdTarget.depth);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                 GL_RENDERBUFFER, 0);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                 GL_RENDERBUFFER, g_hdTarget.depth);
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         char diag[128];
@@ -1253,9 +1279,9 @@ void hdTargetBlit(int outWidth, int outHeight) {
     glEnableVertexAttribArray(static_cast<GLuint>(g_hdTarget.aPos));
     glEnableVertexAttribArray(static_cast<GLuint>(g_hdTarget.aUV));
     glVertexAttribPointer(static_cast<GLuint>(g_hdTarget.aPos), 2, GL_FLOAT,
-                           GL_FALSE, sizeof(kQuad), nullptr);
+                           GL_FALSE, 16, nullptr);
     glVertexAttribPointer(static_cast<GLuint>(g_hdTarget.aUV), 2, GL_FLOAT,
-                           GL_FALSE, sizeof(kQuad),
+                           GL_FALSE, 16,
                            reinterpret_cast<const void*>(2 * sizeof(GLfloat)));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(static_cast<GLuint>(g_hdTarget.aPos));
@@ -2549,7 +2575,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
     appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-resolve-ok", 248, 0);
 
     // ---- EGL autopsy: see the comment above -------------------------------
-    {
+    if (gfxPerCallLog()) {
         std::FILE* f = std::fopen(kEglWatchdogPath, "wb");
         if (f != nullptr) {
             std::fprintf(f, "egl-probe begin\n");
@@ -2575,7 +2601,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
             exts != nullptr ? (int)std::strlen(exts) : -1);
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                             diag, 249, 1);
-        if (exts != nullptr) {
+        if (exts != nullptr && gfxPerCallLog()) {
             // The extension list is what decides whether any Mesa platform
             // could ever open a display here, so keep it verbatim on disk.
             std::FILE* f = std::fopen(kEglWatchdogPath, "ab");
@@ -2702,6 +2728,7 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
             return probe;
         }
         probe.madeCurrent = true;
+        guestViewSetGlContextOwner(static_cast<uint32_t>(threadGetCurHandle()));
         appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-egl-current-ok", 257, 0);
         // Present the bundled ArakiW tribute splash immediately so the Switch screen
         // displays artwork instead of black while onViewCreatedJNI / onViewChangedJNI
@@ -3800,6 +3827,21 @@ GuestViewProbe runGuestViewProbe(NWindow* window, const char* progressPath) {
         return probe;
     }
 
+    // Only destroy host GL objects when liveThreads == 0 and this thread
+    // exclusively owns the EGL context right before releaseEgl.
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT &&
+        display != EGL_NO_DISPLAY && context != EGL_NO_CONTEXT) {
+        if (eglMakeCurrent(display, surface, surface, context) == EGL_TRUE) {
+            guestViewSetGlContextOwner(static_cast<uint32_t>(threadGetCurHandle()));
+        }
+    }
+    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        rr3::releaseBootSplashGl();
+        rr3::releaseGuestMoneyOverlayGl();
+        rr3::releaseCasSharpenGl();
+        rr3::guestViewReleaseDepthCaptureGl();
+    }
+
     writeGuestBootProgress(progressPath, "view-egl-release-enter", 51, 0);
     releaseEgl(display, surface, context);
     if (progressPath != nullptr) {
@@ -3934,13 +3976,16 @@ bool dlPointerPlausible(uintptr_t address) {
 //
 // Thread-confined by construction: only the sampler thread calls the
 // probe, and it is the only caller of these helpers.
+std::atomic<uint64_t> g_dlReadableGen{1};
+
 bool dlMemoryReadable(uintptr_t address) {
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
     const uintptr_t page = address & kPageMask;
+    const uint64_t curGen = g_dlReadableGen.load(std::memory_order_relaxed);
     static uintptr_t s_cachedPage = 0;
     static bool s_cachedReadable = false;
-    static bool s_cachedValid = false;
-    if (s_cachedValid && page == s_cachedPage) {
+    static uint64_t s_cachedGen = 0;
+    if (s_cachedGen == curGen && page == s_cachedPage) {
         return s_cachedReadable;
     }
     MemoryInfo info{};
@@ -3953,7 +3998,7 @@ bool dlMemoryReadable(uintptr_t address) {
     }
     s_cachedPage = page;
     s_cachedReadable = readable;
-    s_cachedValid = true;
+    s_cachedGen = curGen;
     return readable;
 }
 
@@ -4197,6 +4242,7 @@ bool dlGateStateEqual(const DlGateState& a, const DlGateState& b) {
 //
 // Capped at kDlMaxLines lines for the whole run.
 void pollDownloadPhaseGate() {
+    g_dlReadableGen.fetch_add(1, std::memory_order_relaxed);
     static unsigned s_lines = 0;
     static bool s_emitted = false;
     static DlGateState s_last{};
@@ -7310,6 +7356,27 @@ bool flReadable(uintptr_t address, size_t bytes) {
            probeKernelReadable(address + bytes - 1);
 }
 
+bool flWritable(uintptr_t address, size_t bytes) {
+    if (address < 0x10000ULL || address >= 0x0000800000000000ULL || bytes == 0) {
+        return false;
+    }
+    MemoryInfo info0{};
+    u32 pageInfo0 = 0;
+    if (R_FAILED(svcQueryMemory(&info0, &pageInfo0, static_cast<u64>(address))) ||
+        (info0.perm & Perm_Rw) != Perm_Rw) {
+        return false;
+    }
+    const uintptr_t last = address + bytes - 1;
+    if ((last & ~static_cast<uintptr_t>(0xFFF)) ==
+        (address & ~static_cast<uintptr_t>(0xFFF))) {
+        return true;
+    }
+    MemoryInfo info1{};
+    u32 pageInfo1 = 0;
+    return R_SUCCEEDED(svcQueryMemory(&info1, &pageInfo1, static_cast<u64>(last))) &&
+           (info1.perm & Perm_Rw) == Perm_Rw;
+}
+
 template <typename T>
 T flRead(uintptr_t address, T fallback) {
     return flReadable(address, sizeof(T))
@@ -7406,6 +7473,124 @@ void ensureDefaultAudibleProfileVolumes(uint64_t frames) {
                         "audio-profile-unmute", frames, 0, detail);
 }
 
+// Legacy data packs shipped a zero-filled 128-byte profile.dat starting with
+// 0xABCFFCBA instead of RR3's real PlayerProfile version (13). RR3's legacy
+// profile.dat migrator (0x13a51fc) blindly memcpy'd those 128 bytes over
+// CGlobal+0x10ca4 and saved the result into doc/player_profile.2.dat, zeroing
+// bHudVisible (+73), bShowTSMNames (+100), bShowTSMAvatars (+101),
+// bShowRaceInfo (+102), bShowMinimap (+103), nMinimapOpacity (+108), and
+// related display flags. Whenever that exact 0xABCFFCBA fingerprint is present
+// during startup, upgrade version to 13, restore RR3's stock display/HUD
+// defaults (0x12f0f00), and mark SaveManager's profile dirty so player_profile
+// persists cleanly and future player changes in RR3's Settings menu are kept.
+void ensureDefaultHudProfileSettings(uint64_t frames) {
+    const bool inBootWindow = (frames <= 360ULL);
+    if (inBootWindow) {
+        if ((frames % 15ULL) != 1ULL) {
+            return;
+        }
+    } else if ((frames % 60ULL) != 1ULL) {
+        return;
+    }
+    const uintptr_t bias = static_cast<uintptr_t>(resolveMainImageLoadBias());
+    if (bias == 0) {
+        return;
+    }
+    const uintptr_t cell = flRead<uintptr_t>(bias + kMenuAssetGateCGlobalGotElfVa, 0);
+    if (cell == 0) {
+        return;
+    }
+    const uintptr_t cglobal = flRead<uintptr_t>(cell, 0);
+    if (cglobal == 0 || !flReadable(cglobal, 0x11400ULL)) {
+        return;
+    }
+    const uintptr_t settingsPtr = cglobal + 0x10CA4ULL;
+    const bool gyroOn = rr3::switchPlatformSettings().gyroEnabled;
+    // When gyro steering is OFF, clear any stale accelerometerYValueCalibration
+    // offset at G + 0x10CDC so residual Android tilt calibration cannot induce
+    // constant rightward steering pull.
+    if (!gyroOn && flWritable(cglobal + 0x10CDCULL, sizeof(float))) {
+        if (flRead<float>(cglobal + 0x10CDCULL, 0.0f) != 0.0f) {
+            *reinterpret_cast<volatile float*>(cglobal + 0x10CDCULL) = 0.0f;
+        }
+    }
+    if (!inBootWindow) {
+        return;
+    }
+    const uint32_t profVer = flRead<uint32_t>(settingsPtr + 0ULL, 0u);
+    constexpr uint32_t kLegacyPoisonedProfileMagic = 0xABCFFCBAu;
+    if (profVer != kLegacyPoisonedProfileMagic) {
+        return;
+    }
+
+    const uint8_t oldHudVis = flRead<uint8_t>(settingsPtr + 73ULL, 0u);
+    const uint8_t oldRaceInfo = flRead<uint8_t>(settingsPtr + 102ULL, 0u);
+    const uint8_t oldMinimap = flRead<uint8_t>(settingsPtr + 103ULL, 0u);
+    const int32_t oldMinimapAlpha = flRead<int32_t>(settingsPtr + 108ULL, 0);
+
+    // Upgrade version to stock RR3 PlayerProfile version 13 so this migration
+    // runs once per poisoned profile and never overrides future user settings.
+    *reinterpret_cast<volatile int32_t*>(settingsPtr + 0ULL) = 13;
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 17ULL) = gyroOn ? 1u : 0u;  // horizonTiltOn
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 18ULL) = 0u;   // steeringAssistOn (off by default on fresh repair)
+    if (flRead<int32_t>(settingsPtr + 20ULL, 0) == 0) {
+        *reinterpret_cast<volatile int32_t*>(settingsPtr + 20ULL) = 7;  // ControlMethod = 7 (Wheel B / non-tilt)
+    }
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 32ULL) = 1u;   // quickRaceOpponentsEnabled
+    if (flRead<int32_t>(settingsPtr + 36ULL, 0) <= 0) {
+        *reinterpret_cast<volatile int32_t*>(settingsPtr + 36ULL) = 3;  // quickRaceLapCount
+    }
+    if (flRead<float>(settingsPtr + 48ULL, 0.0f) <= 0.0f) {
+        *reinterpret_cast<volatile float*>(settingsPtr + 48ULL) = 0.5f;  // vnAccelerometerSensitivityPercent
+    }
+    if (flRead<float>(settingsPtr + 52ULL, 0.0f) <= 0.0f) {
+        *reinterpret_cast<volatile float*>(settingsPtr + 52ULL) = 0.5f;  // vnTouchSensitivityPercent
+    }
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 72ULL) = 1u;   // bGhostRacingEnabled
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 73ULL) = 1u;   // bHudVisible
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 80ULL) = 1u;   // bSplitScreenBackground
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 100ULL) = 1u;  // bShowTSMNames
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 101ULL) = 1u;  // bShowTSMAvatars
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 102ULL) = 1u;  // bShowRaceInfo
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 103ULL) = 1u;  // bShowMinimap
+    if (oldMinimapAlpha <= 0) {
+        *reinterpret_cast<volatile int32_t*>(settingsPtr + 108ULL) = 102;  // nMinimapOpacity (stock 0x66)
+    }
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 115ULL) = 1u;  // bMapZoom
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 116ULL) = 1u;  // bAutoContrast
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 117ULL) = 1u;  // bCameraShake
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 118ULL) = 1u;  // bGracefulResumeOn
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 119ULL) = 1u;  // bGradualResumeOn
+    *reinterpret_cast<volatile int32_t*>(settingsPtr + 120ULL) = 0;   // nSteeringAssist (off by default on fresh repair)
+    *reinterpret_cast<volatile uint8_t*>(settingsPtr + 144ULL) = 1u;  // m_bypassExternalDisplay
+    *reinterpret_cast<volatile uint8_t*>(cglobal + 0x113ACULL) = 1u;  // live bShowHUD
+
+    // Mark SaveManager's profile-dirty flag (+34, same write as 0x13a14d8) so
+    // the repaired version-13 profile persists to doc/player_profile.2.dat.
+    bool markedDirty = false;
+    constexpr uint64_t kSaveManagerGotElfVa = 0x1F6D818ULL;
+    const uintptr_t saveMgrCell = flRead<uintptr_t>(bias + kSaveManagerGotElfVa, 0);
+    const uintptr_t saveMgr = (saveMgrCell != 0) ? flRead<uintptr_t>(saveMgrCell, 0) : 0;
+    if (saveMgr != 0 && flReadable(saveMgr, 40ULL)) {
+        *reinterpret_cast<volatile uint8_t*>(saveMgr + 34ULL) = 1u;
+        markedDirty = true;
+    }
+
+    char detail[224];
+    std::snprintf(detail, sizeof(detail),
+                  "frame=%llu repaired 0x%x->13 hudVis=%u->1 raceInfo=%u->1 "
+                  "minimap=%u->1 mapAlpha=%d->102 dirty=%d",
+                  static_cast<unsigned long long>(frames),
+                  static_cast<unsigned>(profVer),
+                  static_cast<unsigned>(oldHudVis),
+                  static_cast<unsigned>(oldRaceInfo),
+                  static_cast<unsigned>(oldMinimap),
+                  static_cast<int>(oldMinimapAlpha),
+                  markedDirty ? 1 : 0);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "hud-profile-repair", frames, 0, detail);
+}
+
 // The frame loop, verbatim, on whichever thread the dispatch above chose.
 //
 // Two things are thread-dependent and are handled here rather than at the call
@@ -7441,6 +7626,9 @@ void* frameLoopDriver(void* opaque) {
             static_cast<uint32_t>(threadGetCurHandle());
         const EGLBoolean current = eglMakeCurrent(
             display, surface, surface, context->context);
+        if (current == EGL_TRUE) {
+            guestViewSetGlContextOwner(threadHandle);
+        }
         __builtin_snprintf(diag, sizeof(diag),
                            "thread=0x%08x worker=%d makeCurrent=%d"
                            " currentCtx=%llx padInit=%d",
@@ -7917,8 +8105,12 @@ void* frameLoopDriver(void* opaque) {
 #define RR3_FRAME_LOOP_PUMP 1
 #endif
         uint64_t inputTicks = 0;
+        const bool overlayToggleReady =
+            notedLiveMenu || notedRaceUi || guestRaceScreenOpens() != 0 ||
+            frames >= 120ULL;
         const bool moneyOverlayConsumed =
-            rr3::pumpGuestMoneyEditor(frames, &framePad, notedLiveMenu);
+            rr3::pumpGuestMoneyEditor(frames, &framePad, notedLiveMenu,
+                                      overlayToggleReady);
         if (RR3_FRAME_LOOP_PUMP && !moneyOverlayConsumed) {
             const uint64_t inputStart = armGetSystemTick();
             pumpGuestControllerInput(jniEnvironment, activityObject,
@@ -9263,6 +9455,41 @@ void* frameLoopDriver(void* opaque) {
         uint64_t tickRenderStart = tickTop;
         uint64_t tickRender = tickTop;
         if (RR3_FRAME_LOOP_RENDER) {
+        // Invalidate dlMemoryReadable's page cache at the start of every frame
+        // so unmapped pages after race exit/teardown can never Data-Abort.
+        g_dlReadableGen.fetch_add(1, std::memory_order_relaxed);
+        // Pre-arm scene depth & cockpit mask capture BEFORE onViewRenderJNI so
+        // Frame 1 of entering a race/cockpit already captures depth & cockpitDepthTex!
+        // Note: Hardware 2-stage cockpit alpha mask (two full-screen FBO resolves)
+        // is ONLY needed when Weather >= Sunset/Windy/Rain/Storm or SSR is active;
+        // on clear dry daylight, 1-tap uDepthTex masks the cockpit with 0 extra FBO blits!
+        {
+            const rr3::TimeTrialLiveState& preTt = rr3::timeTrialLiveState();
+            if (preTt.inRaceScene) {
+                const rr3::platform::SwitchSettings& prePs =
+                    rr3::switchPlatformSettings();
+                const float preSsr =
+                    rr3::platform::ssrStrengthForSettings(prePs);
+                const int preWeather = static_cast<int>(prePs.weatherMode);
+                const bool preCockpit =
+                    (rr3::timeTrialActiveRaceCamView() == 1);
+                const bool preNeedCockpitMask =
+                    preCockpit && (preWeather >= 2 || preSsr > 0.001f);
+                const bool preNeedSceneDepth =
+                    (prePs.ssaoLevel != platform::SsaoLevel::Off) ||
+                    (preSsr > 0.001f) ||
+                    (preWeather >= 2);
+                rr3::guestViewConfigureSceneDepthCapture(preNeedSceneDepth,
+                                                         preNeedCockpitMask);
+                // Update AC live cockpit OLED dashboard BEFORE queuing current frame draws
+                // so glCompressedTexSubImage2D never stalls behind the in-flight GPU frame!
+                if (!gfxNullActive()) {
+                    rr3::liveDashHudTick();
+                }
+            } else {
+                rr3::guestViewConfigureSceneDepthCapture(false, false);
+            }
+        }
         hdTargetBind();
         const bool sampleMenuCpu =
             gfxPerCallLog() && bootTimingHz != 0 &&
@@ -9328,6 +9555,7 @@ void* frameLoopDriver(void* opaque) {
         }
         if (!rr3::guestFmodUsesRealLibrary()) rr3::fmodShimPumpFrame();
         ensureDefaultAudibleProfileVolumes(frames);
+        ensureDefaultHudProfileSettings(frames);
         // WHAT THE GUEST'S FRAME LEFT BEHIND.  Recorded before the blit,
         // because the blit rebinds framebuffer 0 and would erase the
         // evidence.
@@ -9674,7 +9902,7 @@ void* frameLoopDriver(void* opaque) {
             }
         }
         if (frames <= 120 ? (frames % 30 == 0) : (frames % 300 == 0)) {
-            if (progressPath != nullptr) {
+            if (progressPath != nullptr && (gfxPerCallLog() || frames < 15)) {
                 if (frames <= 120) {
                     writeGuestBootProgress(progressPath, "frame-loop-heartbeat",
                                            74, frames);
@@ -10444,24 +10672,136 @@ void* frameLoopDriver(void* opaque) {
                              kScheduleStep;
             }
             {
-                // Only apply CAS sharpening on frames that actually rendered 3D
-                // geometry (glDrawElements delta > 0); pure 2D menu frames skip
-                // the full-screen glCopyTexSubImage2D + 5-tap pass completely.
+                // Run the multi-pass 3D post-process pipeline (FXAA + Depth SSAO +
+                // SSR + HDR Bloom + CAS + ACES + Dynamic Weather) STRICTLY during
+                // live 3D race scenes (CGlobal sceneState == 1).
+                //
+                // Skipping this entire 10-pass + glCopyTexSubImage2D readback path
+                // on Main Menu / Career / Garage / Settings eliminates menu stutter
+                // completely AND prevents weather rain visuals/audio from ever
+                // bleeding onto 2D menus or settings screens!
                 static uint32_t s_prevCasDrawElements = 0;
+                static uint64_t s_prevRaceCamBuilds = 0;
+                static unsigned s_camStallFrames = 6u;
                 const uint32_t curDrawElements = guestViewGlStats().drawElements;
                 const bool drew3dThisFrame =
                     (curDrawElements != s_prevCasDrawElements);
                 s_prevCasDrawElements = curDrawElements;
-                if (drew3dThisFrame) {
-                    const float casStrength = rr3::platform::casSharpenStrength(
-                        rr3::switchPlatformSettings().casSharpen);
-                    if (casStrength > 0.0f) {
-                        rr3::applyCasSharpenPass(gfxRealSurfaceWidth(),
-                                                 gfxRealSurfaceHeight(),
-                                                 casStrength);
+
+                const rr3::TimeTrialLiveState& ttLive = rr3::timeTrialLiveState();
+                const bool inRace3d = ttLive.inRaceScene;
+                const uint64_t curCamBuilds = rr3::timeTrialRaceCamBuildCount();
+                if (!inRace3d) {
+                    s_camStallFrames = 6u;
+                    s_prevRaceCamBuilds = curCamBuilds;
+                } else if (curCamBuilds != s_prevRaceCamBuilds) {
+                    s_prevRaceCamBuilds = curCamBuilds;
+                    s_camStallFrames = 0;
+                } else if (s_camStallFrames < 60u) {
+                    ++s_camStallFrames;
+                }
+
+                if (inRace3d && drew3dThisFrame && !rr3::guestMoneyPickerOpen()) {
+                    const rr3::platform::SwitchSettings& ps =
+                        rr3::switchPlatformSettings();
+                    rr3::NextPostParams post{};
+                    post.fxaaStrength = ps.fxaaEnabled ? 1.0f : 0.0f;
+                    post.casStrength =
+                        rr3::platform::casSharpenStrength(ps.casSharpen);
+                    post.bloomIntensity =
+                        rr3::platform::bloomIntensity(ps.bloomLevel);
+                    post.bloomThreshold =
+                        rr3::platform::bloomThreshold(ps.bloomLevel);
+                    post.acesStrength =
+                        rr3::platform::acesToneMapStrength(ps.acesToneMap);
+                    post.lookStyle = static_cast<int>(ps.nextStyle);
+                    post.ssaoStrength =
+                        rr3::platform::ssaoStrength(ps.ssaoLevel);
+                    post.ssrStrength =
+                        rr3::platform::ssrStrengthForSettings(ps);
+
+                    // Suppress weather rain visuals & SFX whenever an in-race
+                    // Pause / Settings / Assists / Photo Mode / Replay /
+                    // Pre-Race / Post-Race / L+R+- overlay is active or 3D
+                    // driving camera updates have paused/switched away.
+                    const int activeCam = rr3::timeTrialActiveRaceCamView();
+                    const bool nonDrivingCam =
+                        (curCamBuilds > 0u) && (activeCam < 0 || activeCam > 4);
+                    const bool weatherBlockedByUi =
+                        rr3::guestMoneyOverlayOpen() ||
+                        rr3::guestDriverAssistsPopupActive() ||
+                        rr3::guestTrackLoadingActive() ||
+                        rr3::uiInRaceMenuActive() ||
+                        nonDrivingCam ||
+                        (s_camStallFrames >= 6u);
+                    post.weatherMode =
+                        weatherBlockedByUi ? 0 : static_cast<int>(ps.weatherMode);
+                    post.isCockpitView = (activeCam == 1);
+                    post.speedNorm = ttLive.speedKph / 240.0f;
+                    post.steerNorm = rr3::timeTrialLiveSteerAxis();
+                    {
+                        const float rawSlip =
+                            (ttLive.slipAngleDeg < 0.0f ? -ttLive.slipAngleDeg
+                                                        : ttLive.slipAngleDeg) / 28.0f;
+                        post.slipNorm = rawSlip > 1.0f ? 1.0f : rawSlip;
                     }
+                    post.surfaceType = rr3::timeTrialLiveSurfaceType();
+                    post.wiperMode = static_cast<int>(ps.wiperMode);
+                    if (post.weatherMode == 0) {
+                        rr3::clearWeatherRuntime();
+                    } else if (post.weatherMode == 4 || post.weatherMode == 5 ||
+                               rr3::weatherEffectiveMode() >= 4) {
+                        if (post.ssrStrength < 0.85f) post.ssrStrength = 0.85f;
+                    }
+                    // Configure depth & cockpit mask capture BEFORE
+                    // applyCasSharpenPass: only arm the expensive 2-stage
+                    // hardware cockpit alpha mask when Weather >= 2 or SSR is
+                    // active (clear dry daylight uses 1-tap uDepthTex with zero
+                    // mid-frame FBO resolves!).
+                    const bool needCockpitMask =
+                        post.isCockpitView &&
+                        (static_cast<int>(ps.weatherMode) >= 2 ||
+                         post.ssrStrength > 0.001f);
+                    const bool needSceneDepth =
+                        (ps.ssaoLevel != platform::SsaoLevel::Off) ||
+                        (post.ssrStrength > 0.001f) ||
+                        (static_cast<int>(ps.weatherMode) >= 2);
+                    rr3::guestViewConfigureSceneDepthCapture(
+                        needSceneDepth, needCockpitMask);
+
+                    const uint32_t liveDepthTex = rr3::guestViewLiveSceneDepthTex();
+                    const int surfW = gfxRealSurfaceWidth();
+                    const int surfH = gfxRealSurfaceHeight();
+                    if (liveDepthTex != 0u &&
+                        rr3::guestViewLiveSceneDepthWidth() == surfW &&
+                        rr3::guestViewLiveSceneDepthHeight() == surfH) {
+                        post.depthTex = liveDepthTex;
+                        post.depthW = surfW;
+                        post.depthH = surfH;
+                    } else {
+                        // NEVER fall back to RR3's auxiliary depthTex=4 (fbo=1/2): RR3 draws a
+                        // 1/4-res (W/4 x H/4) pass into its bottom-left corner, which caused a
+                        // translucent grey rectangle artifact in the bottom-left of 720p/1080p!
+                        post.depthTex = 0u;
+                        post.depthW = 0;
+                        post.depthH = 0;
+                    }
+                    post.depthReversed = rr3::gfxPrimarySceneDepthReversed();
+                    post.cockpitDepthTex =
+                        (needCockpitMask && rr3::guestViewCockpitDepthValid())
+                            ? rr3::guestViewCockpitDepthTex()
+                            : 0u;
+                    if (post.isActive()) {
+                        rr3::applyCasSharpenPass(surfW, surfH, post);
+                    }
+                    rr3::guestViewResetFrameDepthState();
+                } else {
+                    rr3::clearWeatherRuntime();
+                    rr3::guestViewConfigureSceneDepthCapture(false, false);
                 }
             }
+            rr3::renderTimeTrialHud(gfxRealSurfaceWidth(),
+                                    gfxRealSurfaceHeight());
             rr3::renderGuestMoneyOverlay(gfxRealSurfaceWidth(),
                                          gfxRealSurfaceHeight());
 
@@ -10476,6 +10816,32 @@ void* frameLoopDriver(void* opaque) {
             }
         }
 
+        // Dual-control benchmark positive-control spin (tlou-nx EXTRA_WORK):
+        // default 0 us (single predicted-not-taken branch). When configured via
+        // sdmc:/switch/rr3-bench.conf or rr3-gfx.conf, injects exact busy-wait
+        // ticks inside the post_ms window so the harness proves sensitivity.
+        static const uint32_t kBenchExtraWorkUs = rr3::gfxBenchExtraWorkUs();
+        static bool s_loggedBenchControl = false;
+        if (__builtin_expect(!s_loggedBenchControl, 0)) {
+            s_loggedBenchControl = true;
+            if (kBenchExtraWorkUs > 0u || rr3::gfxBenchControlConfigured()) {
+                char bdet[128]{};
+                std::snprintf(bdet, sizeof(bdet),
+                              "mode=%s extra_work_us=%u tick_hz=19200000",
+                              kBenchExtraWorkUs > 0u ? "extra_work" : "nothing",
+                              kBenchExtraWorkUs);
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "bench-control", kBenchExtraWorkUs, 0, bdet);
+            }
+        }
+        if (__builtin_expect(kBenchExtraWorkUs > 0u, 0)) {
+            const uint64_t spinTicks = (static_cast<uint64_t>(kBenchExtraWorkUs) * 192ULL) / 10ULL;
+            const uint64_t spinStart = armGetSystemTick();
+            while (armGetSystemTick() - spinStart < spinTicks) {
+                asm volatile("" ::: "memory");
+            }
+        }
+
         const uint64_t tickSwapStart = armGetSystemTick();
         if (guestViewGlStats().drawElements == 0 &&
             guestViewGlStats().drawArrays == 0) {
@@ -10485,12 +10851,6 @@ void* frameLoopDriver(void* opaque) {
             if (!rr3::drawBootSplashQuad(gfxRealSurfaceWidth(),
                                          gfxRealSurfaceHeight())) {
                 hostDrawMagentaQuad();
-            }
-        } else {
-            static bool s_splashReleased = false;
-            if (!s_splashReleased) {
-                s_splashReleased = true;
-                rr3::releaseBootSplashGl();
             }
         }
         if (eglSwapBuffers(display, surface) != EGL_TRUE) {
@@ -10509,6 +10869,18 @@ void* frameLoopDriver(void* opaque) {
         const uint64_t tickSwap = armGetSystemTick();
         if (frames == 0) {
             noteBootTiming("first-loop-swap", frames + 1);
+        }
+        // Auto-clear the boot recovery marker once the guest has presented 15
+        // healthy frames: normal Switch HOME -> X exits terminate the process
+        // directly without returning to the dashboard, so keeping the marker
+        // armed after boot used to trigger false-positive Recovery prompts on
+        // the next launch. Genuine boot crashes (< 15 frames) still retain it.
+        if (frames == 15) {
+            (void)completeGuardedAction(
+                "sdmc:/switch/rr3-native-rehost.guarded-action.pending");
+            if (!gfxPerCallLog() && progressPath != nullptr) {
+                (void)std::remove(progressPath);
+            }
         }
         if (!notedLiveMenu && uiControlSample().screensLive > 0) {
             notedLiveMenu = true;
@@ -10634,8 +11006,13 @@ void* frameLoopDriver(void* opaque) {
     // The "loop-condition" line that closes the loop is written by the caller,
     // after it has read frames back, so there is exactly one of it either way.
     stopGuestPcSampler();
-    rr3::releaseGuestMoneyOverlayGl();
-    rr3::releaseCasSharpenGl();
+    // Host GL object teardown (splash/overlay/CAS/depth) is deferred to
+    // runGuestViewProbe() where liveThreads == 0 guarantees exclusive EGL
+    // ownership right before releaseEgl().
+    if (context->worker && display != EGL_NO_DISPLAY) {
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        guestViewSetGlContextOwner(0u);
+    }
     rr3::shutdownSwitchPlatform();
     flushGuestProgramBinaryCache();
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);

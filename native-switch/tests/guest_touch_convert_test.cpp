@@ -308,27 +308,109 @@ void caseSuspended() {
     CHECK(!tracker.down, "and the tracker stays free");
 }
 
-// CASE 9: the guest's engine is single-pointer. A second finger is ignored
-// while one is being driven.
-void caseSecondFingerIgnored() {
+// CASE 9: multi-touch two-finger pan (Photo Mode camera pan & vinyl pinch).
+// RR3's native touch engine (0x13b90fc) stores all simultaneous touches in a
+// std::vector<TouchPoint>, so both fingers must be tracked concurrently with
+// distinct pointerIds, NO spurious stale Release when finger 2 lands, and
+// last=false on ACTION_POINTER_UP until the very last finger lifts.
+void casePhotoModeTwoFingerPan() {
     TouchTracker tracker{};
     TouchGuestState guest{};
     guest.down = false;
 
-    TouchSample first[1];
-    first[0] = sample(640, 360, 0u, true, false);
+    // Frame 1: finger 0 lands.
+    TouchSample f1[1];
+    f1[0] = sample(400, 360, 0u, true, false);
     TouchEvent events[kTouchEventCapacity];
-    rr3PlanTouchFrame(first, 1, &tracker, guest, kIdentity, false, events,
-                      kTouchEventCapacity);
+    int produced = rr3PlanTouchFrame(f1, 1, &tracker, guest, kIdentity, false,
+                                     events, kTouchEventCapacity);
+    CHECK(produced == 1 && events[0].action == TouchAction::Begin &&
+              events[0].pointerId == 0,
+          "finger 0 presses cleanly");
+    CHECK(tracker.activeCount == 1 && tracker.down,
+          "tracker records 1 active finger");
 
-    TouchSample both[2];
-    both[0] = sample(640, 360, 0u, false, false);
-    both[1] = sample(100, 100, 1u, true, false);
-    const int produced =
-        rr3PlanTouchFrame(both, 2, &tracker, guest, kIdentity, false, events,
-                          kTouchEventCapacity);
-    CHECK(produced == 0, "a second finger does not press while one is held");
-    CHECK(tracker.finger == 0u, "the driven finger is unchanged");
+    // Guest legacy mirror now reports down=1 for finger 0.
+    guest.down = true;
+    guest.pointerId = 0;
+    guest.x = 400;
+    guest.y = 360;
+
+    // Frame 2: finger 1 lands while finger 0 stays held (2-finger pan begins).
+    TouchSample f2[2];
+    f2[0] = sample(400, 360, 0u, false, false);
+    f2[1] = sample(800, 360, 1u, true, false);
+    produced = rr3PlanTouchFrame(f2, 2, &tracker, guest, kIdentity, false,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 1,
+          "second finger emits exactly one Begin (no spurious stale Release)");
+    CHECK(produced == 1 && events[0].action == TouchAction::Begin &&
+              events[0].pointerId == 1 && events[0].x == 800 &&
+              events[0].y == 360,
+          "second finger carries its own pointerId and coordinates");
+    CHECK(tracker.activeCount == 2 && tracker.down,
+          "tracker holds both fingers simultaneously");
+
+    // Frame 3: both fingers pan right simultaneously (+40 px).
+    TouchSample f3[2];
+    f3[0] = sample(440, 360, 0u, false, false);
+    f3[1] = sample(840, 360, 1u, false, false);
+    produced = rr3PlanTouchFrame(f3, 2, &tracker, guest, kIdentity, false,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 2, "two-finger pan emits two Move events in one frame");
+    CHECK(produced == 2 && events[0].action == TouchAction::Move &&
+              events[0].pointerId == 0 && events[0].x == 440,
+          "finger 0 moves with pointerId 0");
+    CHECK(produced == 2 && events[1].action == TouchAction::Move &&
+              events[1].pointerId == 1 && events[1].x == 840,
+          "finger 1 moves with pointerId 1");
+
+    // Frame 4: finger 1 lifts while finger 0 stays held -> last MUST be false!
+    TouchSample f4[2];
+    f4[0] = sample(440, 360, 0u, false, false);
+    f4[1] = sample(840, 360, 1u, false, true);
+    produced = rr3PlanTouchFrame(f4, 2, &tracker, guest, kIdentity, false,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 1 && events[0].action == TouchAction::End &&
+              events[0].pointerId == 1 && events[0].last == false,
+          "lifting one of two fingers sets last=false (ACTION_POINTER_UP)");
+    CHECK(tracker.activeCount == 1 && tracker.down && tracker.pointerId == 0,
+          "finger 0 remains active after finger 1 lifts");
+
+    // Frame 5: final finger 0 lifts -> last MUST be true!
+    TouchSample f5[1];
+    f5[0] = sample(440, 360, 0u, false, true);
+    produced = rr3PlanTouchFrame(f5, 1, &tracker, guest, kIdentity, false,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 1 && events[0].action == TouchAction::End &&
+              events[0].pointerId == 0 && events[0].last == true,
+          "lifting the final finger sets last=true (ACTION_UP)");
+    CHECK(tracker.activeCount == 0 && !tracker.down,
+          "tracker is completely clear after final lift");
+
+    // Same-frame two-finger land & two-finger lift (with initial stale pointer)
+    TouchTracker t2{};
+    TouchGuestState stale{};
+    stale.down = true;
+    stale.pointerId = 0;
+    stale.x = -1;
+    stale.y = -1;
+    TouchSample bothDown[2];
+    bothDown[0] = sample(300, 300, 2u, true, false);
+    bothDown[1] = sample(900, 300, 3u, true, false);
+    produced = rr3PlanTouchFrame(bothDown, 2, &t2, stale, kIdentity, false,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 3 && events[0].action == TouchAction::Release &&
+              events[1].action == TouchAction::Begin &&
+              events[2].action == TouchAction::Begin,
+          "two simultaneous landing fingers emit 1 stale Release + 2 Begins");
+    // Suspend with 2 active fingers: first End has last=false, second has last=true.
+    produced = rr3PlanTouchFrame(bothDown, 2, &t2, stale, kIdentity, true,
+                                 events, kTouchEventCapacity);
+    CHECK(produced == 2 && events[0].action == TouchAction::End &&
+              events[0].last == false && events[1].action == TouchAction::End &&
+              events[1].last == true && t2.activeCount == 0,
+          "suspend releases all active fingers with last=true only on the last");
 }
 
 // CASE 10: the stale release is NOT repeated when the pointer this frame
@@ -488,7 +570,7 @@ int main() {
     caseVanishingFinger();
     caseTapInOneFrame();
     caseSuspended();
-    caseSecondFingerIgnored();
+    casePhotoModeTwoFingerPan();
     caseNoDoubleRelease();
     casePresentRect();
     caseLetterboxedTouch();

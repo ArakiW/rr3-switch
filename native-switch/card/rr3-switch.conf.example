@@ -41,9 +41,132 @@ graphics=ultra
 #   off | low | high (default: low)
 cas_sharpen=low
 
+# Enhanced tire skid/drift/burnout smoke, exhaust & gravel dust (live in 2:SWITCH / 4:NEXT GFX):
+#   original = Stock RR3 particles
+#   enhanced = Richer billowing tire/exhaust/dust smoke with dense smoke_thick clouds [default]
+#   thick    = Heavy motorsport drift smoke with linear lingering fade
+#   max      = Cinema drift/burnout wall of smoke (ease-in hold fade)
+smoke_effect=enhanced
+
+# Real Racing Next Visual Engine & Pseudo-RT Shaders (all LIVE in 4:NEXT GFX tab):
+#   next_style   : off | next | cinema | vivid            (default: next)
+#   aces_tonemap : off | standard | strong                (default: standard)
+#   hdr_bloom    : off | soft | cinema | strong           (default: cinema)
+#   clearcoat_rt : off | enhanced | mirror                (default: enhanced)
+#   track_surface: dry | damp | wet                       (default: damp)
+#   fake_gi      : off | natural | sky                    (default: natural)
+#   metal_pbr    : off | realism | chrome                 (default: realism)
+#   ssao_contact : off | standard | strong                (default: standard)
+#   ssr_reflect  : off | wet | always                     (default: wet)
+#   fxaa_aa      : off | on                               (default: on)
+next_style=next
+aces_tonemap=standard
+hdr_bloom=cinema
+clearcoat_rt=enhanced
+track_surface=damp
+fake_gi=natural
+metal_pbr=realism
+ssao_contact=standard
+ssr_reflect=wet
+fxaa_aa=on
+
 # Custom driver profile name (UTF-8 supported, leave blank for default Guest)
 player_name=
 
-# Optional AI Super-Resolved HD Vehicle Texture Pack (v0.27.0+):
-# Place hd-vehicles-1.romfs + hd-vehicles-2.romfs (each < 2 GiB, FAT32-safe)
-# in sdmc:/switch/rr3-native-rehost/data/ for automatic rr3hd0:/rr3hd1: mounting.
+# In-game overlay language:
+#   zh_cn (or zh) = Simplified Chinese (简体中文) [default]
+#   zh_tw         = Traditional Chinese (繁體中文)
+#   en            = English
+#   ja            = Japanese (日本語)
+overlay_lang=zh_cn
+
+# Career / race reward multiplier for R$, Gold, M$, and Fame/XP:
+#   1 | 2 | 5 | 10 | 20 | 50 | 100 (default: 1)
+reward_multiplier=1
+
+# Full Career / Series / PR=0 / Car / Hidden Livery & Customisation Unlock (260815):
+#   0 = Off (preserve linear career progression; offline Store IAP stays free) [default]
+#   1 = Unlock all series, events (PR=0), RoundHub, cars & customisation (restart to apply)
+unlock_all=0
+
+# Manual sequential paddle transmission in regular races (0 = Auto, 1 = Manual)
+manual_transmission=0
+
+# NFS 2015 ("极品飞车19") Dynamic Drift Chase Camera Mod (live in 3:CONTROLS, rear chase cam only):
+#   stock        = Vanilla RR3 chase camera [default]
+#   nfs19        = NFS 2015 Dynamic Drift (low stance, speed pullback + FOV warp, slip+steer outside swing)
+#   nfs19_low    = NFS 2015 Low & Wide (extra-low aggressive street-racer chase framing)
+chase_cam=stock
+# Optional NFS 2015 camera tuning sliders (written when non-default, live in 3:CONTROLS):
+# nfs_cam_dist=100    # 65..140 (%)
+# nfs_cam_height=100  # 65..140 (%)
+# nfs_cam_fov=0       # -12..18 (deg)
+# nfs_cam_swing=100   # 0..150 (%)
+# nfs_cam_roll=100    # 0..150 (%)
+
+# Optional Cockpit / First-Person Camera & Windshield Wiper tuning (written when non-default):
+# cockpit_seat_fore=0   # -8..14 (cm fore/aft seat position, cantrail-safe)
+# cockpit_seat_height=0 # -10..4 (cm eye height, roof-clearance protected)
+# cockpit_fov=0         # -15..20 (deg Cockpit / Bonnet / Bumper FOV offset)
+# cockpit_look_apex=0   # 0..150 (% dynamic Look-to-Apex yaw & Head Sway roll)
+# wiper_mode=auto       # auto | fast | off (Cockpit rain dual-arc wipers)
+
+# Drift & Rally Handling Physics (live in 3:CONTROLS, works on both stock RR3 & AC mod cars):
+#   stock        = Vanilla RR3 handling (+ dynamic road surface & weather grip) [default]
+#   street       = Sport Slide: progressive breakaway + forgiving counter-steer catch window
+#   pro          = Pro RWD Drift: deep high-angle drift hold + crisp front turn-in
+#   rally        = Rally Loose: Scandinavian flick + AWD gravel/dirt poise
+drift_physics=stock
+
+# Complete Custom Race Settings (Tab 5: RACE & MODS):
+#   custom_race_mode       : 0=Hotlap, 1=1-Lap TT, 2=Cup, 3=Elimination, 4=H2H,
+#                            5=Endurance, 6=Speed Record, 7=Autocross, 8=Speed Snap,
+#                            9=Hunter, 10=Sandbox Free Run
+#   custom_race_drafting   : 0=Off, 1=Enable Slipstreaming/Drafting across all modes
+#   custom_race_opp_preset : 0=Auto Class, 1=One-Make Same Car, 2=GT3/Supercars,
+#                            3=Hypercars/LMP, 4=Custom Car IDs CSV
+#   custom_race_opp_ids    : Comma-separated RR3 Car IDs (used when opp_preset=4)
+custom_race_drafting=0
+custom_race_opp_preset=0
+custom_race_opp_ids=609,155,156,6,2
+
+# Right-stick Y linear analog throttle (up) & brake (down) in races (0 or 1)
+right_stick_pedal=0
+
+# Official Nintendo Switch Joy-Con Wheel horizontal mode (0 or 1)
+joycon_wheel=0
+
+# Steering deadzone (0..25, default 12) and linearity curve (100..200, 100=linear)
+steer_deadzone=12
+steer_curve=100
+
+# Custom in-race button bindings (zr|zl|r|l|sr|sl|a|b|x|y|up|down|left|right|l3|r3|plus|minus|none)
+key_throttle=zr
+key_brake=zl
+key_upshift=r
+key_downshift=l
+key_camera=y
+key_rear_view=b
+key_pause=plus
+
+# Native 30s Switch Album recording via Manual TransferMemory (0 or 1, default 1)
+video_capture=1
+
+# Custom-duration hardware grc:d SD card MKV recording length in seconds:
+# 60 (1m) | 180 (3m) | 300 (5m) | 600 (10m) | 0 (unlimited manual start/stop)
+# Clips save to sdmc:/switch/rr3-native-rehost/recordings/rr3-*.mkv
+record_duration=180
+
+# Optional HD Texture & 3D Model Remaster Packs (v0.27.0+ / v0.29.1+ / v0.32.0+):
+# - HD Vehicles: hd-vehicles-1.romfs + hd-vehicles-2.romfs (+ optional hd-vehicles-patch.romfs)
+# - HD Tracks  : hd-tracks.romfs (or hd-tracks-1.romfs + hd-tracks-2.romfs)
+# - HD 3D Cars : hd-models.romfs (PN-Triangle curved-subdivided 4x LOD-A .m3g geometry)
+# Place in sdmc:/switch/rr3-native-rehost/data/ for automatic mounting.
+
+# Assetto Corsa -> RR3 Switch Car & Track Mod Overlay (v0.33.0+):
+# Convert AC mods with ac-mod-converter/ac_mod_converter.py into sdmc:/switch/rr3-native-rehost/mods/
+# and activate either here or live inside the L+R+- Switch Menu -> Tab 5 (计时与MOD):
+#   active_car_mod=wuling_hongguang
+#   active_track_mod=acningbo_easttrack
+active_car_mod=
+active_track_mod=

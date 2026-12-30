@@ -60,5 +60,7 @@ uint64_t bionicMiscSelfTest();
 // descriptor is a real key. The store is a small ring and is written on the
 // open path only, never on the map path.
 void bionicNoteOpenedFd(int fd, const char* path);
+void bionicForgetOpenedFd(int fd);
+bool bionicLookupOpenedFdPath(int fd, char* out, size_t cap);
 
 } // namespace rr3

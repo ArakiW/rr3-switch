@@ -398,6 +398,25 @@ void gfxNoteUnknownProc(const char* name);
 void gfxNoteSurfaceSize(unsigned call, unsigned attribute, int answered,
                         int real, int viewWidth, int viewHeight);
 
+// Lock-free accessors for the guest's primary full-res 3D scene depth texture
+// (GL_DEPTH24_STENCIL8, e.g. 1920x1080) and its live Reversed-Z orientation,
+// used by the Next post-process pipeline for half-res depth SSAO, aerial depth,
+// and optional wet-track screen-space reflections (SSR).
+uint32_t gfxPrimarySceneDepthTex();
+int gfxPrimarySceneDepthWidth();
+int gfxPrimarySceneDepthHeight();
+bool gfxPrimarySceneDepthReversed();
+uint8_t gfxProgramShaderFamily(uint32_t program);
+
+// Dual-control benchmark knob (inspired by tlou-nx nothing + EXTRA_WORK):
+// Configured via `bench_extra_work_us=<0..20000>` in sdmc:/switch/rr3-gfx.conf
+// or `extra_work_us=<0..20000>` in sdmc:/switch/rr3-bench.conf. Default 0 (OFF).
+uint32_t gfxBenchExtraWorkUs();
+bool gfxBenchControlConfigured();
+// Ch31 §4.1 #1 1x1 Scissor GPU bottleneck diagnostic (opt-in via rr3-bench.conf
+// `bench_scissor_1x1=1` or `scissor_1x1=1`; default false, zero cost when off).
+bool gfxBenchScissor1x1();
+
 } // namespace rr3
 
 #endif // RR3_GFX_BACKEND_HPP

@@ -631,7 +631,22 @@ Result mountPortRomfs() {
     // shape as the other debug-*.flag files on the card.
     const bool forceCard = pathExists(
         "sdmc:/switch/rr3-native-rehost/debug-force-card-romfs.flag");
-    if (!forceCard) {
+    // Ch31 §4.2 #7 RomfsGuard: on Ryujinx bare .nro runs loaded as NSO under
+    // SystemApplet ProgramId (0 or 0x010000000000100d), romfsInit() can crash
+    // the host with KeyNotFoundException if no NCA RomFS storage exists. Skip
+    // straight to the SD card rr3.romfs when that exact signature is detected;
+    // installed NSPs carry the real game Title ID and always use romfsInit().
+    bool skipEmbeddedForBareNso = false;
+    if (!forceCard && envIsNso() && pathExists(kCardRomfsImage)) {
+        u64 progId = 0;
+        if (R_SUCCEEDED(svcGetInfo(&progId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+            (progId == 0ULL || progId == 0x010000000000100dULL)) {
+            skipEmbeddedForBareNso = true;
+            rr3::appendGuestBootLine(kGuestViewLogPath, "romfs-guard", 315, progId,
+                                     "skip_romfs_init=bare_nso_sysapplet fallback=card");
+        }
+    }
+    if (!forceCard && !skipEmbeddedForBareNso) {
         const Result embedded = romfsInit();
         if (R_SUCCEEDED(embedded)) {
             gRomfsSource = "embedded";
@@ -715,6 +730,12 @@ int main(int argc, char** argv) {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad{};
     padInitializeDefault(&pad);
+    // Mount SDMC BEFORE reading rr3-gfx.conf (via gfxOfflineNetwork()) so
+    // installed NSPs can always read optional SD overrides cleanly.
+    const Result sdMountResult = fsdevMountSdmc();
+    const bool sdMountedHere = R_SUCCEEDED(sdMountResult);
+    const bool sdAccessible = pathExists("sdmc:/");
+    runtimeTrace("[rr3] sd mounted\n");
     const Result socketResult = rr3::gfxOfflineNetwork()
         ? static_cast<Result>(-1)
         : socketInitializeDefault();
@@ -722,10 +743,6 @@ int main(int argc, char** argv) {
                      ? "[rr3] socket NOT initialised (nogo=1): every outbound "
                        "connection fails immediately\n"
                      : "[rr3] socket initialized\n");
-    const Result sdMountResult = fsdevMountSdmc();
-    const bool sdMountedHere = R_SUCCEEDED(sdMountResult);
-    const bool sdAccessible = pathExists("sdmc:/");
-    runtimeTrace("[rr3] sd mounted\n");
     recordStartupMemory("entry", sdMountResult, sdAccessible);
     const Result romfsResult = mountPortRomfs();
     const bool romfsReady = R_SUCCEEDED(romfsResult);
@@ -749,6 +766,15 @@ int main(int argc, char** argv) {
         ::mkdir("sdmc:/switch/rr3-native-rehost", 0777);
         ::mkdir("sdmc:/switch/rr3-native-rehost/cache", 0777);
         ::mkdir("sdmc:/switch/rr3-native-rehost/cache/mesa_shaders", 0777);
+        // Keep SD diagnostics clean in normal player runs (percall=0):
+        // start a fresh single-session guest-view.log and remove leftover
+        // developer sidecars from previous versions without touching real
+        // crash dumps.
+        if (!rr3::gfxPerCallLog()) {
+            (void)std::remove(kGuestViewLogPath);
+            (void)std::remove("sdmc:/switch/rr3-native-rehost.teardown-repair.log");
+            (void)std::remove("sdmc:/switch/rr3-native-rehost.egl-probe.log");
+        }
         setenv("MESA_GLSL_CACHE_DISABLE", "0", 1);
         setenv("MESA_SHADER_CACHE_DISABLE", "0", 1);
         setenv("MESA_GLSL_CACHE_DIR",
@@ -1494,10 +1520,8 @@ int main(int argc, char** argv) {
             // So it is released HERE, where the window is handed over, and
             // it is released whether or not the console was ever opened.
             releaseDiagnosticConsole(diagnosticConsole);
-            // Keep FastLoad (1785 MHz CPU) active through view init and
-            // Mesa GLSL shader compilation; the guest view probe restores
-            // Normal clocks right before the first 3D frame, and we restore
-            // Normal defensively on return as well.
+            // Always follow system clocks (Normal mode, zero forced CPU/GPU/EMC OC);
+            // keep Normal defensively on return as well.
             NWindow* viewWindow = nwindowGetDefault();
             rr3::appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log", "view-probe-call", 235, 0);
             dashboard.viewProbe =

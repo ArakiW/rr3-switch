@@ -124,15 +124,31 @@ bool pointerPlausible(uintptr_t address) {
     return address >= kPlausibleLo && address < kPlausibleHi;
 }
 
+uint64_t g_inputDoorsReadableGen = 1;
+
+void invalidateInputDoorsReadableCache() {
+    ++g_inputDoorsReadableGen;
+    if (g_inputDoorsReadableGen == 0) {
+        g_inputDoorsReadableGen = 1;
+    }
+}
+
 bool memoryReadable(uintptr_t address) {
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(0xFFF);
     const uintptr_t page = address & kPageMask;
+    const uint64_t curGen = g_inputDoorsReadableGen;
     static uintptr_t s_page[8] = {0};
     static bool s_readable[8] = {false};
-    static bool s_valid[8] = {false};
+    static uint64_t s_gen[8] = {0};
+    static int s_nextEvict = 0;
+    int freeSlot = -1;
     for (int i = 0; i < 8; ++i) {
-        if (s_valid[i] && page == s_page[i]) {
-            return s_readable[i];
+        if (s_gen[i] == curGen) {
+            if (page == s_page[i]) {
+                return s_readable[i];
+            }
+        } else if (freeSlot < 0) {
+            freeSlot = i;
         }
     }
     MemoryInfo info{};
@@ -143,16 +159,14 @@ bool memoryReadable(uintptr_t address) {
     } else {
         readable = (info.perm & Perm_R) != 0;
     }
-    int slot = 0;
-    for (int i = 1; i < 8; ++i) {
-        if (!s_valid[i]) {
-            slot = i;
-            break;
-        }
+    int slot = freeSlot;
+    if (slot < 0) {
+        slot = s_nextEvict;
+        s_nextEvict = (s_nextEvict + 1) & 7;
     }
     s_page[slot] = page;
     s_readable[slot] = readable;
-    s_valid[slot] = true;
+    s_gen[slot] = curGen;
     return readable;
 }
 
@@ -715,6 +729,9 @@ void probeGuestInputDoors(unsigned long long frame,
         return;
     }
     s_lastLoggedFrame = frame;
+    // Flush page readability cache on every poll cycle so freed heap/mmap
+    // pages across race transitions can never hit a stale cached true.
+    invalidateInputDoorsReadableCache();
     if (pushed != nullptr) {
         s_lastPushedButtons = pushed->buttons;
         for (int a = 0; a < kAxisCount; ++a) {

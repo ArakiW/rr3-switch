@@ -41,6 +41,7 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <switch.h>
 
 extern "C" {
 long double strtold_l(const char* input, char** end, locale_t locale);
@@ -101,6 +102,7 @@ int guestConnectStub(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
 // ---------------------------------------------------------------------------
 constexpr const char* kHbnLogPath = "sdmc:/switch/rr3-native-rehost.guest-view.log";
 constexpr size_t kHbnStreamCapacity = 16;
+Mutex gHbnMutex{};
 std::FILE* gHbnStreams[kHbnStreamCapacity]{};
 unsigned int gHbnOpens = 0;
 unsigned int gHbnReads = 0;
@@ -119,25 +121,54 @@ bool isHbnPath(const char* path) {
 }
 
 bool hbnTracked(std::FILE* file) {
+    if (file == nullptr) {
+        return false;
+    }
+    mutexLock(&gHbnMutex);
+    bool found = false;
     for (std::FILE* candidate : gHbnStreams) {
         if (candidate == file) {
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    mutexUnlock(&gHbnMutex);
+    return found;
 }
 
 void hbnTrack(std::FILE* file) {
-    if (file == nullptr || hbnTracked(file)) {
+    if (file == nullptr) {
         return;
+    }
+    mutexLock(&gHbnMutex);
+    for (std::FILE* candidate : gHbnStreams) {
+        if (candidate == file) {
+            mutexUnlock(&gHbnMutex);
+            return;
+        }
     }
     for (std::FILE*& candidate : gHbnStreams) {
         if (candidate == nullptr) {
             candidate = file;
+            mutexUnlock(&gHbnMutex);
             return;
         }
     }
     gHbnStreams[0] = file;
+    mutexUnlock(&gHbnMutex);
+}
+
+void hbnUntrack(std::FILE* file) {
+    if (file == nullptr) {
+        return;
+    }
+    mutexLock(&gHbnMutex);
+    for (std::FILE*& candidate : gHbnStreams) {
+        if (candidate == file) {
+            candidate = nullptr;
+        }
+    }
+    mutexUnlock(&gHbnMutex);
 }
 
 void hbnHex(const void* data, size_t length, char* out, size_t capacity) {
@@ -171,7 +202,7 @@ std::FILE* censusFopen(const char* path, const char* mode) {
                        "path=%s mode=%s file=%p size=%ld errno=%d", path,
                        mode != nullptr ? mode : "(null)", file, size, errno);
     appendGuestBootLine(kHbnLogPath, file != nullptr ? "hbn-open" : "hbn-open-fail",
-                        ++gHbnOpens,
+                        __atomic_add_fetch(&gHbnOpens, 1u, __ATOMIC_RELAXED),
                         static_cast<unsigned long long>(size < 0 ? 0 : size),
                         details);
     return file;
@@ -192,7 +223,8 @@ size_t censusFread(void* buffer, size_t size, size_t count, std::FILE* file) {
                        "offset=%ld want=%zu got=%zu elem=%zu eof=%d err=%d "
                        "bytes=%s", offset, want, got, size,
                        std::feof(file) ? 1 : 0, std::ferror(file) ? 1 : 0, hex);
-    appendGuestBootLine(kHbnLogPath, "hbn-read", ++gHbnReads,
+    appendGuestBootLine(kHbnLogPath, "hbn-read",
+                        __atomic_add_fetch(&gHbnReads, 1u, __ATOMIC_RELAXED),
                         static_cast<unsigned long long>(offset < 0 ? 0 : offset),
                         details);
     censusWatchNextImport("hbn-read");
@@ -211,7 +243,8 @@ char* censusFgets(char* buffer, int size, std::FILE* file) {
     __builtin_snprintf(details, sizeof(details),
                        "offset=%ld after=%ld want=%d line=%s", offset, after,
                        size, line != nullptr ? line : "(null)");
-    appendGuestBootLine(kHbnLogPath, "hbn-fgets", ++gHbnReads,
+    appendGuestBootLine(kHbnLogPath, "hbn-fgets",
+                        __atomic_add_fetch(&gHbnReads, 1u, __ATOMIC_RELAXED),
                         static_cast<unsigned long long>(offset < 0 ? 0 : offset),
                         details);
     censusWatchNextImport("hbn-fgets");
@@ -275,11 +308,11 @@ struct FdRecord {
     const char* role{"unknown"};
 };
 
+Mutex gFdTableMutex{};
 FdRecord gFdTable[kFdTableSize];
 
-// create=false is the read-only form, and is the only form the poll fast path
-// is ever allowed to use.
-FdRecord* fdFind(int fd, bool create) {
+// Caller holds gFdTableMutex.
+FdRecord* fdFindLocked(int fd, bool create) {
     if (fd < 0) {
         return nullptr;
     }
@@ -300,6 +333,19 @@ FdRecord* fdFind(int fd, bool create) {
     return freeSlot;
 }
 
+void fdClear(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    mutexLock(&gFdTableMutex);
+    FdRecord* record = fdFindLocked(fd, false);
+    if (record != nullptr) {
+        *record = FdRecord{};
+        record->fd = -1;
+    }
+    mutexUnlock(&gFdTableMutex);
+}
+
 // The address family as the HOST stack understands it, which is not always the
 // number the guest asked for: a family the host has no socket type for still
 // comes back as a live fd. Printing the bare number is what made the last run's
@@ -318,51 +364,57 @@ const char* socketFamilyName(int domain) {
 }
 
 void describeFd(int fd, char* out, size_t capacity) {
-    const FdRecord* record = fdFind(fd, false);
-    if (record == nullptr) {
+    FdRecord snapshot{};
+    bool found = false;
+    mutexLock(&gFdTableMutex);
+    if (const FdRecord* record = fdFindLocked(fd, false)) {
+        snapshot = *record;
+        found = true;
+    }
+    mutexUnlock(&gFdTableMutex);
+    if (!found) {
         __builtin_snprintf(out, capacity, "fd%d(unknown)", fd);
         return;
     }
-    const char* family = socketFamilyName(record->domain);
+    const char* family = socketFamilyName(snapshot.domain);
     char familyText[24];
     if (family == nullptr) {
-        __builtin_snprintf(familyText, sizeof(familyText), "dom%d", record->domain);
+        __builtin_snprintf(familyText, sizeof(familyText), "dom%d", snapshot.domain);
         family = familyText;
     }
-    if (record->port != 0) {
-        __builtin_snprintf(out, capacity, "%s %s:%u", record->role, family,
-                           record->port);
+    if (snapshot.port != 0) {
+        __builtin_snprintf(out, capacity, "%s %s:%u", snapshot.role, family,
+                           snapshot.port);
         return;
     }
-    __builtin_snprintf(out, capacity, "%s %s", record->role, family);
+    __builtin_snprintf(out, capacity, "%s %s", snapshot.role, family);
 }
 
-// The accepted descriptor inherits the listener's family, and the one fact
-// worth carrying into the poll log is who it ended up connected to, so the poll
-// tap can name it without the sock-* rows having to be read in order. Only an
-// IPv4 peer port is extracted: that is the only shape this port ever produces
-// (the listener is AF_INET in every run so far), and a wrong port is worse
-// than none.
 void fdRememberAccepted(int listener, int accepted) {
-    FdRecord* record = fdFind(accepted, true);
-    if (record == nullptr) {
+    if (accepted < 0) {
         return;
     }
-    const FdRecord* source = fdFind(listener, false);
-    if (source != nullptr) {
-        record->domain = source->domain;
-        record->type = source->type;
-        record->protocol = source->protocol;
-    }
+    unsigned int peerPort = 0;
     struct sockaddr_in peer{};
     socklen_t length = sizeof(peer);
-    if (accepted >= 0 &&
-        ::getpeername(accepted, reinterpret_cast<struct sockaddr*>(&peer),
+    if (::getpeername(accepted, reinterpret_cast<struct sockaddr*>(&peer),
                       &length) == 0 &&
         peer.sin_family == AF_INET) {
-        record->port = static_cast<unsigned int>(ntohs(peer.sin_port));
+        peerPort = static_cast<unsigned int>(ntohs(peer.sin_port));
     }
-    record->role = "accepted";
+    mutexLock(&gFdTableMutex);
+    FdRecord* record = fdFindLocked(accepted, true);
+    if (record != nullptr) {
+        const FdRecord* source = fdFindLocked(listener, false);
+        if (source != nullptr) {
+            record->domain = source->domain;
+            record->type = source->type;
+            record->protocol = source->protocol;
+        }
+        record->port = peerPort;
+        record->role = "accepted";
+    }
+    mutexUnlock(&gFdTableMutex);
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +432,32 @@ void fdRememberAccepted(int listener, int accepted) {
 // ---------------------------------------------------------------------------
 ssize_t censusRead(int fd, void* buffer, size_t count) {
     CENSUS_IMPORT("read");
+    if (__builtin_expect(!rr3::editsBinActive(), 1)) {
+        return ::read(fd, buffer, count);
+    }
+    char fdPath[256]{};
+    if (fd >= 0 && buffer != nullptr && count > 0 &&
+        rr3::bionicLookupOpenedFdPath(fd, fdPath, sizeof(fdPath)) &&
+        rr3::editsBinHasOverlay(fdPath)) {
+        const off_t startOff = ::lseek(fd, 0, SEEK_CUR);
+        if (startOff >= 0) {
+            size_t copied = 0;
+            size_t totalRep = 0;
+            if (rr3::editsBinCopyReplacement(fdPath, static_cast<uint64_t>(startOff),
+                                             buffer, count, &copied, &totalRep, "read")) {
+                if (copied > 0) {
+                    (void)::lseek(fd, startOff + static_cast<off_t>(copied), SEEK_SET);
+                }
+                return static_cast<ssize_t>(copied);
+            }
+            const ssize_t got = ::read(fd, buffer, count);
+            if (got > 0) {
+                rr3::editsBinApplyToMemory(fdPath, static_cast<uint64_t>(startOff),
+                                           buffer, static_cast<size_t>(got), "read");
+            }
+            return got;
+        }
+    }
     return ::read(fd, buffer, count);
 }
 
@@ -390,15 +468,12 @@ ssize_t censusWrite(int fd, const void* buffer, size_t count) {
 
 int censusClose(int fd) {
     CENSUS_IMPORT("close");
-    // The fd side table has to learn about this or a closed-then-reused fd
-    // number is attributed to whatever it used to be. Marked, not erased: the
-    // poll tap can then report "fd21, closed" instead of "fd21, unknown", which
-    // is a different fact when a guest polls a descriptor it has already
-    // dropped.
-    FdRecord* record = fdFind(fd, false);
+    if (fd >= 0) {
+        rr3::bionicForgetOpenedFd(fd);
+    }
     const int result = ::close(fd);
-    if (record != nullptr && result == 0) {
-        record->role = "closed";
+    if (result == 0 && fd >= 0) {
+        fdClear(fd);
     }
     return result;
 }
@@ -420,6 +495,13 @@ int censusFsync(int fd) {
 
 int censusFclose(std::FILE* file) {
     CENSUS_IMPORT("fclose");
+    if (file != nullptr) {
+        hbnUntrack(file);
+        const int fd = fileno(file);
+        if (fd >= 0) {
+            fdClear(fd);
+        }
+    }
     return std::fclose(file);
 }
 
@@ -647,11 +729,16 @@ int censusBind(int sockfd, const struct sockaddr* address, socklen_t length) {
     char described[192];
     describeSockaddr(address, length, described, sizeof(described));
     const int result = ::bind(sockfd, address, length);
-    FdRecord* record = fdFind(sockfd, true);
-    if (record != nullptr && address != nullptr && address->sa_family == AF_INET &&
+    if (address != nullptr && address->sa_family == AF_INET &&
         length >= sizeof(struct sockaddr_in) && result == 0) {
-        record->port = static_cast<unsigned int>(
+        const unsigned int port = static_cast<unsigned int>(
             ntohs(reinterpret_cast<const struct sockaddr_in*>(address)->sin_port));
+        mutexLock(&gFdTableMutex);
+        FdRecord* record = fdFindLocked(sockfd, true);
+        if (record != nullptr) {
+            record->port = port;
+        }
+        mutexUnlock(&gFdTableMutex);
     }
     char detail[256];
     __builtin_snprintf(detail, sizeof(detail), "%s ret=%d errno=%d", described,
@@ -828,11 +915,16 @@ int censusGetsockname(int sockfd, struct sockaddr* address, socklen_t* length) {
     // bind is the only thing that ever assigns it.
     char described[96];
     describeSockaddr(address, lengthOut, described, sizeof(described));
-    FdRecord* record = fdFind(sockfd, true);
-    if (record != nullptr && address != nullptr && address->sa_family == AF_INET &&
+    if (address != nullptr && address->sa_family == AF_INET &&
         length != nullptr && *length >= sizeof(struct sockaddr_in) && result == 0) {
-        record->port = static_cast<unsigned int>(
+        const unsigned int port = static_cast<unsigned int>(
             ntohs(reinterpret_cast<const struct sockaddr_in*>(address)->sin_port));
+        mutexLock(&gFdTableMutex);
+        FdRecord* record = fdFindLocked(sockfd, true);
+        if (record != nullptr) {
+            record->port = port;
+        }
+        mutexUnlock(&gFdTableMutex);
     }
     char identity[48];
     describeFd(sockfd, identity, sizeof(identity));
@@ -904,9 +996,13 @@ int censusInetPton(int family, const char* text, void* destination) {
 int censusListen(int sockfd, int backlog) {
     CENSUS_IMPORT("listen");
     const int result = ::listen(sockfd, backlog);
-    FdRecord* record = fdFind(sockfd, true);
-    if (record != nullptr && result == 0) {
-        record->role = "listener";
+    if (result == 0) {
+        mutexLock(&gFdTableMutex);
+        FdRecord* record = fdFindLocked(sockfd, true);
+        if (record != nullptr) {
+            record->role = "listener";
+        }
+        mutexUnlock(&gFdTableMutex);
     }
     char detail[96];
     __builtin_snprintf(detail, sizeof(detail), "backlog=%d ret=%d errno=%d",
@@ -1028,12 +1124,16 @@ int censusSocket(int domain, int type, int protocol) {
         result = ::socket(domain, type, protocol);
         failure = errno;
     }
-    FdRecord* record = fdFind(result, true);
-    if (record != nullptr && result >= 0) {
-        record->domain = domain;
-        record->type = type;
-        record->protocol = protocol;
-        record->role = "new";
+    if (result >= 0) {
+        mutexLock(&gFdTableMutex);
+        FdRecord* record = fdFindLocked(result, true);
+        if (record != nullptr) {
+            record->domain = domain;
+            record->type = type;
+            record->protocol = protocol;
+            record->role = "new";
+        }
+        mutexUnlock(&gFdTableMutex);
     }
     char detail[192];
     __builtin_snprintf(detail, sizeof(detail),
@@ -1047,14 +1147,18 @@ int censusSocket(int domain, int type, int protocol) {
 int censusSocketpair(int domain, int type, int protocol, int pair[2]) {
     CENSUS_IMPORT("socketpair");
     const int result = ::socketpair(domain, type, protocol, pair);
-    for (int index = 0; index < 2; ++index) {
-        FdRecord* record = fdFind(pair != nullptr ? pair[index] : -1, true);
-        if (record != nullptr && result == 0) {
-            record->domain = domain;
-            record->type = type;
-            record->protocol = protocol;
-            record->role = "pair";
+    if (result == 0 && pair != nullptr) {
+        mutexLock(&gFdTableMutex);
+        for (int index = 0; index < 2; ++index) {
+            FdRecord* record = fdFindLocked(pair[index], true);
+            if (record != nullptr) {
+                record->domain = domain;
+                record->type = type;
+                record->protocol = protocol;
+                record->role = "pair";
+            }
         }
+        mutexUnlock(&gFdTableMutex);
     }
     return result;
 }
@@ -1121,13 +1225,14 @@ struct PollCaller {
     unsigned long long fdReady[kPollFdsPerSlot]{};
 };
 
+Mutex gPollTableMutex{};
 PollCaller gPollCallers[kPollCallerSlots];
 unsigned long long gPollCalls = 0;
 unsigned gPollTraces = 0;
 unsigned gPollSummaryRounds = 0;
 unsigned long long gPollNextSummary = 0;
 
-PollCaller* pollCallerFor(const void* returnAddress) {
+PollCaller* pollCallerForLocked(const void* returnAddress) {
     for (PollCaller& slot : gPollCallers) {
         if (slot.used && slot.returnAddress == returnAddress) {
             return &slot;
@@ -1222,11 +1327,10 @@ void censusPollSummary(PollCaller& slot) {
 constexpr unsigned kPollBisectCalls = 3;
 unsigned gPollBisects = 0;
 
-void censusPollBisect(const PollCaller& slot, int failure) {
-    ++gPollBisects;
+void censusPollBisect(const PollCaller& slot, unsigned bisectNumber, int failure) {
     char line[256];
     int used = __builtin_snprintf(line, sizeof(line), "call=%u nfds=%u err=%d ",
-                                 gPollBisects,
+                                 bisectNumber,
                                  static_cast<unsigned>(slot.fdCount), failure);
     for (size_t index = 0;
          index < slot.fdCount && used > 0 &&
@@ -1250,32 +1354,9 @@ void censusPollBisect(const PollCaller& slot, int failure) {
 int censusPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
     CENSUS_IMPORT("poll");
     const void* caller = __builtin_return_address(0);
-    PollCaller* slot = pollCallerFor(caller);
-    const size_t before = slot != nullptr ? slot->polls : 0;
 
     // Linux poll() conformance: hand the host only the entries it would have
     // been given on a real device.
-    //
-    // Measured, this is the entire wedge. The guest's set is four entries and
-    // one of them is a zero-filled slot: fd 0, events 0, revents 0. Polled on
-    // its own that slot is the one descriptor the host refuses -- poll(&{0,0},1,0)
-    // is -1/ENOTSOCK -- and because the host validates the whole array up front
-    // it fails the entire call, 29,750,021 times in 112 s, with the timeout the
-    // guest asked for (tmo=-1, i.e. block forever) never being honoured. The
-    // guest's loop is lock -> poll(-1) -> unlock at ~265k/s, which is the burner.
-    //
-    // Linux does not do that. do_poll() skips any entry with fd < 0 or
-    // events == 0 before it validates anything, and leaves that entry's revents
-    // at 0, so an unfilled slot is invisible: the call sleeps on the three real
-    // descriptors. The other three measure clean on their own (r0, no error), so
-    // with the slot skipped the guest's poll blocks exactly as it does on a
-    // device. Nothing else about the call changes -- same timeout, same
-    // descriptors, same revents for every descriptor the host does service.
-    //
-    // The pass-through branch below is untouched: when every entry is a real
-    // watched descriptor (the ordinary case, and every poll this port made
-    // before the guest started using an unfilled slot) the array goes to the
-    // host verbatim, exactly as RR3_BIND(poll) used to hand it over.
     constexpr bool pollSkipsUnwatchedEntries = true;
 
     struct pollfd filtered[kPollFdsPerSlot];
@@ -1299,11 +1380,6 @@ int censusPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
                                : ::poll(fds, nfds, timeout);
     const int failure = errno;
     if (dropped) {
-        // Scatter the host's answer back onto the guest's array, in order. A
-        // kept entry beyond the filtered copy's length cannot happen (filtered
-        // is sized for the whole array), but the guard is there so a future
-        // change to the bound degrades to revents=0 rather than to a read past
-        // the end.
         nfds_t kept = 0;
         for (nfds_t index = 0; index < nfds; ++index) {
             if (fds[index].fd < 0 || fds[index].events == 0) {
@@ -1313,68 +1389,95 @@ int censusPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
             ++kept;
         }
     }
-    if (slot == nullptr) {
-        return result;
-    }
-    const bool trace =
-        gPollTraces < kPollTraceTotal &&
-        (gPollCalls < kPollTraceCalls || before < kPollTracePerCaller);
-    if (slot->polls == 0) {
-        slot->timeoutMin = timeout;
-        slot->timeoutMax = timeout;
-    } else {
-        if (timeout < slot->timeoutMin) {
+
+    PollCaller snapshot{};
+    PollCaller summaries[kPollCallerSlots]{};
+    bool haveSlot = false;
+    bool doBisect = false;
+    unsigned bisectNumber = 0;
+    bool doTrace = false;
+    bool doSummary = false;
+
+    mutexLock(&gPollTableMutex);
+    PollCaller* slot = pollCallerForLocked(caller);
+    if (slot != nullptr) {
+        haveSlot = true;
+        const size_t before = slot->polls;
+        const bool trace =
+            gPollTraces < kPollTraceTotal &&
+            (gPollCalls < kPollTraceCalls || before < kPollTracePerCaller);
+        if (slot->polls == 0) {
             slot->timeoutMin = timeout;
-        }
-        if (timeout > slot->timeoutMax) {
             slot->timeoutMax = timeout;
-        }
-    }
-    ++slot->polls;
-    if (result > 0) {
-        ++slot->ready;
-    } else if (result == 0) {
-        ++slot->blocked;
-    } else {
-        ++slot->errored;
-    }
-    if (fds != nullptr) {
-        const size_t watched = nfds < kPollFdsPerSlot ? nfds : kPollFdsPerSlot;
-        slot->fdCount = watched;
-        for (size_t index = 0; index < watched; ++index) {
-            const int fd = fds[index].fd;
-            if (slot->fd[index] != fd) {
-                slot->fd[index] = fd;
-                slot->polled[index] = 0;
-                slot->fdReady[index] = 0;
-                slot->reventsSeen[index] = 0;
+        } else {
+            if (timeout < slot->timeoutMin) {
+                slot->timeoutMin = timeout;
             }
-            slot->events[index] = fds[index].events;
-            slot->revents[index] = fds[index].revents;
-            slot->reventsSeen[index] |=
-                static_cast<unsigned int>(fds[index].revents & 0xffff);
-            __atomic_fetch_add(&slot->polled[index], 1ULL, __ATOMIC_RELAXED);
-            if (fds[index].revents != 0) {
-                __atomic_fetch_add(&slot->fdReady[index], 1ULL, __ATOMIC_RELAXED);
+            if (timeout > slot->timeoutMax) {
+                slot->timeoutMax = timeout;
             }
         }
+        ++slot->polls;
+        if (result > 0) {
+            ++slot->ready;
+        } else if (result == 0) {
+            ++slot->blocked;
+        } else {
+            ++slot->errored;
+        }
+        if (fds != nullptr) {
+            const size_t watched = nfds < kPollFdsPerSlot ? nfds : kPollFdsPerSlot;
+            slot->fdCount = watched;
+            for (size_t index = 0; index < watched; ++index) {
+                const int fd = fds[index].fd;
+                if (slot->fd[index] != fd) {
+                    slot->fd[index] = fd;
+                    slot->polled[index] = 0;
+                    slot->fdReady[index] = 0;
+                    slot->reventsSeen[index] = 0;
+                }
+                slot->events[index] = fds[index].events;
+                slot->revents[index] = fds[index].revents;
+                slot->reventsSeen[index] |=
+                    static_cast<unsigned int>(fds[index].revents & 0xffff);
+                ++slot->polled[index];
+                if (fds[index].revents != 0) {
+                    ++slot->fdReady[index];
+                }
+            }
+        }
+        ++gPollCalls;
+        if (result < 0 && gPollBisects < kPollBisectCalls && slot->fdCount != 0) {
+            doBisect = true;
+            bisectNumber = ++gPollBisects;
+        }
+        snapshot = *slot;
+        if (trace) {
+            ++gPollTraces;
+            doTrace = true;
+        } else if (gPollCalls >= gPollNextSummary && gPollSummaryRounds < kPollSummaryLines) {
+            ++gPollSummaryRounds;
+            gPollNextSummary = gPollCalls + kPollSummaryStride * (gPollSummaryRounds + 1);
+            doSummary = true;
+            for (size_t i = 0; i < kPollCallerSlots; ++i) {
+                summaries[i] = gPollCallers[i];
+            }
+        }
     }
-    ++gPollCalls;
-    if (result < 0 && gPollBisects < kPollBisectCalls && slot->fdCount != 0) {
-        censusPollBisect(*slot, failure);
-    }
-    if (trace) {
-        ++gPollTraces;
-        censusPollTrace(*slot, nfds, timeout, result, failure);
+    mutexUnlock(&gPollTableMutex);
+
+    if (!haveSlot) {
         return result;
     }
-    // The stride grows by one stride per round, so round N lands at roughly
-    // stride*N*(N+1)/2 polls: with 24 rounds that spreads the summaries over
-    // the whole run rather than the first twenty seconds of it.
-    if (gPollCalls >= gPollNextSummary && gPollSummaryRounds < kPollSummaryLines) {
-        ++gPollSummaryRounds;
-        gPollNextSummary = gPollCalls + kPollSummaryStride * (gPollSummaryRounds + 1);
-        for (PollCaller& other : gPollCallers) {
+    if (doBisect) {
+        censusPollBisect(snapshot, bisectNumber, failure);
+    }
+    if (doTrace) {
+        censusPollTrace(snapshot, nfds, timeout, result, failure);
+        return result;
+    }
+    if (doSummary) {
+        for (PollCaller& other : summaries) {
             if (other.used) {
                 censusPollSummary(other);
             }
@@ -1560,11 +1663,11 @@ const HostSymbol kHostSymbols[] = {
     RR3_SHIM("glCreateShader", guestViewTracedGlCreateShader),
     RR3_BIND(glCullFace),
     RR3_BIND(glDeleteBuffers),
-    RR3_BIND(glDeleteFramebuffers),
+    RR3_SHIM("glDeleteFramebuffers", guestViewTracedGlDeleteFramebuffers),
     RR3_SHIM("glDeleteProgram", guestViewTracedGlDeleteProgram),
     RR3_BIND(glDeleteRenderbuffers),
-    RR3_BIND(glDeleteShader),
-    RR3_BIND(glDeleteTextures),
+    RR3_SHIM("glDeleteShader", guestViewTracedGlDeleteShader),
+    RR3_SHIM("glDeleteTextures", guestViewTracedGlDeleteTextures),
     RR3_BIND(glDepthFunc),
     RR3_BIND(glDepthMask),
     RR3_BIND(glDepthRangef),

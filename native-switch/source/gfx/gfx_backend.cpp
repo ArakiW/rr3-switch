@@ -87,6 +87,7 @@ namespace {
 // line goes there rather than into a private file the harness would drop.
 constexpr const char* kLog = "sdmc:/switch/rr3-native-rehost.guest-view.log";
 constexpr const char* kGfxConf = "sdmc:/switch/rr3-gfx.conf";
+constexpr const char* kBenchConf = "sdmc:/switch/rr3-bench.conf";
 constexpr const char* kDumpDir = "sdmc:/switch/";
 
 // The rehost maps every guest image above 4 GiB (see the rebase breadcrumb,
@@ -171,8 +172,9 @@ struct ConfState {
     const char* backendSource = "default";
     char renderThread[16] = {0};
     // "nofb=1" -- never create the console framebuffer on the default NWindow.
-    // Experiment knob for the Mesa eglInitialize wedge; see native_ui.cpp.
-    bool skipFramebuffer = false;
+    // Default ON: required for Mesa eglInitialize on Switch/Eden so fresh NSP
+    // installs work out-of-the-box without requiring sdmc:/switch/rr3-gfx.conf.
+    bool skipFramebuffer = true;
     // "nogo=1" -- never bring the socket stack up, so every outbound
     // connection fails at once instead of hanging. See gfxOfflineNetwork().
     bool offlineNetwork = false;
@@ -180,37 +182,17 @@ struct ConfState {
     bool menuGate = false;
     // "ccdone=1" -- call the captured Cloudcell continuation. See above.
     bool cloudcellComplete = false;
-    // "ccmode=now|bg" -- WHERE the captured continuation is invoked from. See
-    // gfxCloudcellCompleteMode() for why the default has to stay empty.
-    char ccMode[8] = {0};
+    // "ccmode=now|bg" -- WHERE the captured continuation is invoked from.
+    // Default "bg": required for offline Cloudcell continuation delivery on
+    // fresh NSP installs without an explicit rr3-gfx.conf override.
+    char ccMode[8] = "bg";
     // "ccdisp=0|1|2" -- how far the JNI call slots go toward the ManagedMethod
-    // table. 0 (default) = no dispatch at all, the pre-2026-10-19 behaviour.
-    // 1 = resolve the class and method and LOG the match without calling it.
-    // 2 = actually invoke it.
-    //
-    // Default 0 and the middle rung both exist because the managed stubs blr
-    // back into guest code (aam_login runs LoginCompleteCallback through
-    // cloudcell_defer), and a run on 2026-10-04 recorded entered_total=1 with
-    // drained_total=0 -- a callback that went in and never came back. Level 1
-    // answers "which methods would fire, and would the name match" for a full
-    // 300 s run without ever executing one.
-    int ccDispatch = 0;
-    // "objid=1" -- hand out one real handle per NewObjectV call instead of the
-    // single shared &g_fakeObjectObject. Default 0, which is the pre-2026-10-19
-    // behaviour and the reason two separate defects exist:
-    //
-    //   * jniGetObjectClass answers the class sentinel for every non-Font
-    //     object, so instance methods (login, setUserIdentifier) arrive with
-    //     no class at all and only reach a facade through a name-only guess.
-    //   * any ManagedMethod that writes instance fields writes into that ONE
-    //     byte-wide global. aam_constructor stores two jlongs, so executing it
-    //     would put 16 bytes into 1 byte of host globals.
-    //
-    // This changes every object address the guest sees. jni_bridge.cpp records
-    // at line ~1290 that the guest spins on repeated identical returns, so this
-    // is measured A/B rather than assumed safe, and ccdisp=2 refuses to run
-    // while this is off.
-    bool objectIdentity = false;
+    // table. Default 2: dispatch simulated offline Cloudcell callbacks so fresh
+    // Switch installs never spin forever waiting on dead EA servers.
+    int ccDispatch = 2;
+    // "objid=1" -- hand out one real handle per NewObjectV call. Required for
+    // ccdisp=2; default ON for standalone NSP boot without rr3-gfx.conf.
+    bool objectIdentity = true;
     // "mkdiridem=1" -- guest mkdir returns success when the directory already
     // exists. The guest logs "[FileManager::CreateDir] Error creating
     // directory: .../.depot/CC_Data" because the HOST staged that directory
@@ -308,8 +290,9 @@ struct ConfState {
     //
     // The user authorised a simulated Cloudcell backend ("只要能玩，没有限制",
     // "授权，直接开做") and EA's service is gone, so a local success is the
-    // only outcome the guest will accept. Off by default.
-    bool cloudcellLoginOk = false;
+    // only outcome the guest will accept. Default ON so fresh NSP installs
+    // never spin infinitely on boot when sdmc:/switch/rr3-gfx.conf is absent.
+    bool cloudcellLoginOk = true;
     // "ccsocialok=1" -- the social-media session reports itself valid.
     //
     // MEASURED 2026-10-19, archive 20261019-212333-loginok2. The guest's
@@ -321,8 +304,8 @@ struct ConfState {
     //
     // In the guest's own Java, GetSessionValid() is "!GetAccessToken().isEmpty()"
     // (FacebookWorker.java:129) -- there is no real Facebook session here and
-    // never will be. Off by default.
-    bool cloudcellSocialOk = false;
+    // never will be. Default ON for standalone offline Switch installs.
+    bool cloudcellSocialOk = true;
     // "rookiehub=1" -- answer the guest's Firebase Remote Config query
     // Platform.GetBooleanValueFromRemoteConfig("enable_rookie") with TRUE.
     //
@@ -440,6 +423,9 @@ struct ConfState {
     bool hasAt8 = false;
     bool hasAt1c0 = false;
     bool hasFill = false;
+    uint32_t benchExtraWorkUs = 0;
+    bool benchControlConfigured = false;
+    bool benchScissor1x1 = false;
 };
 ConfState s_conf;
 
@@ -692,7 +678,7 @@ void readConf() {
     // indistinguishable from a switch that does nothing useful, and that is the
     // one failure mode this parser must never have again -- hence the explicit
     // truncation flag below, which is reported in the gfx-backend summary line.
-    char buffer[4096] = {0};
+    char buffer[8192] = {0};
     const size_t read = std::fread(buffer, 1, sizeof(buffer) - 1, f);
     // Anything still queued after the last byte we took means the tail was cut.
     s_confTruncated = (std::fgetc(f) != EOF);
@@ -876,7 +862,64 @@ void readConf() {
                               "%s", value);
             }
         }
+        else if (std::strcmp(key, "bench_extra_work_us") == 0 ||
+                 std::strcmp(key, "bench-extra-work-us") == 0 ||
+                 std::strcmp(key, "extra_work_us") == 0) {
+            unsigned long long us = 0;
+            if (parseNumber(value, &us)) {
+                s_conf.benchExtraWorkUs = static_cast<uint32_t>(us > 20000ULL ? 20000ULL : us);
+                s_conf.benchControlConfigured = true;
+            }
+        }
+        else if (std::strcmp(key, "bench_scissor_1x1") == 0 ||
+                 std::strcmp(key, "bench-scissor-1x1") == 0 ||
+                 std::strcmp(key, "scissor_1x1") == 0) {
+            s_conf.benchScissor1x1 = parseSwitch(value);
+            s_conf.benchControlConfigured = true;
+        }
     }
+}
+
+void readBenchConf() {
+    std::FILE* f = std::fopen(kBenchConf, "rb");
+    if (f == nullptr) {
+        return;
+    }
+    char line[256] = {0};
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        char* begin = trimText(line);
+        if (begin[0] == '\0' || begin[0] == '#') {
+            continue;
+        }
+        char* eq = std::strchr(begin, '=');
+        if (eq == nullptr) {
+            continue;
+        }
+        *eq = '\0';
+        char* key = trimText(begin);
+        char* value = trimText(eq + 1);
+        for (char* c = key; *c != '\0'; ++c) {
+            if (*c >= 'A' && *c <= 'Z') {
+                *c = static_cast<char>(*c - 'A' + 'a');
+            }
+        }
+        if (std::strcmp(key, "bench_extra_work_us") == 0 ||
+            std::strcmp(key, "bench-extra-work-us") == 0 ||
+            std::strcmp(key, "extra_work_us") == 0) {
+            unsigned long long us = 0;
+            if (parseNumber(value, &us)) {
+                s_conf.benchExtraWorkUs = static_cast<uint32_t>(us > 20000ULL ? 20000ULL : us);
+                s_conf.benchControlConfigured = true;
+            }
+        }
+        else if (std::strcmp(key, "bench_scissor_1x1") == 0 ||
+                 std::strcmp(key, "bench-scissor-1x1") == 0 ||
+                 std::strcmp(key, "scissor_1x1") == 0) {
+            s_conf.benchScissor1x1 = parseSwitch(value);
+            s_conf.benchControlConfigured = true;
+        }
+    }
+    std::fclose(f);
 }
 
 void resolveBackend() {
@@ -885,6 +928,7 @@ void resolveBackend() {
     }
     s_resolved = true;
     readConf();
+    readBenchConf();
 
     char chosen[32] = {0};
     const char* source = nullptr;
@@ -1136,6 +1180,21 @@ bool gfxFrameCaptureEnabled() {
 bool gfxUiAutoPressEnabled() {
     ensureResolved();
     return s_conf.uiAutoPress;
+}
+
+uint32_t gfxBenchExtraWorkUs() {
+    ensureResolved();
+    return s_conf.benchExtraWorkUs;
+}
+
+bool gfxBenchControlConfigured() {
+    ensureResolved();
+    return s_conf.benchControlConfigured;
+}
+
+bool gfxBenchScissor1x1() {
+    ensureResolved();
+    return s_conf.benchScissor1x1;
 }
 
 // "ccloginok=1": the Cloudcell account manager reports a successful login.

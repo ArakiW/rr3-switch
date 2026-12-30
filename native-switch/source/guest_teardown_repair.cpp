@@ -141,6 +141,9 @@ uint32_t g_writeFailures = 0;
 // to be declared after load() and repairLog() and would still be one more thing
 // whose placement is load-bearing.
 void repairLog(const char* line) {
+    if (!gfxPerCallLog()) {
+        return;
+    }
     static FILE* handle = std::fopen(kRepairLogPath, "a");
     if (handle == nullptr) {
         g_lastWriteResult = 0xFFFFFFFEu;   // fopen failed
@@ -742,84 +745,47 @@ void guestTeardownRepairAttempt(uintptr_t anchorFp) noexcept {
         MemoryInfo info{};
         uint32_t qstate = 0;
         const uint32_t qrc = static_cast<uint32_t>(svcQueryMemory(&info, &qstate, pageAddr));
-        const uint32_t perm = qrc == 0u ? info.perm : 0u;
+        uint32_t perm = qrc == 0u ? info.perm : 0u;
+        const uint32_t permBefore = perm;
         const bool pageKnown = (qrc == 0u);
         uint32_t permRc = 0;
         if (pageKnown && (perm & Perm_W) == 0u) {
             permRc = static_cast<uint32_t>(
                 svcSetMemoryPermission(reinterpret_cast<void*>(pageAddr), kPage,
                                        static_cast<u32>(Perm_R | Perm_W)));
-            if (permRc != 0u) {
-                // SUPERSEDED CLAIM, KEPT FOR HISTORY: "Could not make it
-                // writable: do NOT store. Restoring the original permission and
-                // latching settled is the honest outcome, and the line below says
-                // exactly which it was."
-                //
-                // Two thirds of that did not survive contact with the runs. The
-                // stores below ran regardless of permRc, so the WRITE-SKIPPED
-                // line was describing an outcome the code did not take -- which
-                // is the same "one label, two readings" defect repairLogBounded
-                // exists to kill, except here it was the SUCCESS line lying
-                // rather than a line going missing. The label kept (something
-                // downstream greps it); what changed is that didWrite is set
-                // here, because the stores really do run, so the success line
-                // now says wrote=3 truthfully instead of asserting it.
-                //
-                // The latch is gone for the reason given at the top of this
-                // block: it retired the repair for the whole process on a fold
-                // that, before the destructor gate, was routinely not the
-                // destructor. In run 20261009-202136-write-ask2 this site was
-                // never reached (perm was already Perm_W, perm_before=0x3), so
-                // the latch that actually fired was the one below -- after a
-                // write aimed at 0xcd13a0, 736 bytes before the instruction that
-                // first reads the slots.
+            if (permRc == 0u) {
+                perm |= static_cast<uint32_t>(Perm_W);
+            } else {
                 (void)svcSetMemoryPermission(reinterpret_cast<void*>(pageAddr),
-                                             kPage, perm);
+                                             kPage, permBefore);
                 char why[320];
                 __builtin_snprintf(why, sizeof(why),
                     "WRITE-SKIPPED reason=perm_rc_failed qrc=%u qstate=%u perm=0x%x "
                     "page=0x%llx target_fp=0x%llx elf_off=0x%llx",
-                    qrc, qstate, perm, (unsigned long long)pageAddr,
+                    qrc, qstate, permBefore, (unsigned long long)pageAddr,
                     (unsigned long long)walk.savedFp,
                     (unsigned long long)walk.elfOff);
                 repairLogBounded(why, (int)std::strlen(why), sizeof(why));
-                zeroSlots(walk.savedFp);
-                readSlots(walk.savedFp, after);
-                didWrite = true;
             }
         }
         if (pageKnown && (perm & Perm_W) != 0u) {
             zeroSlots(walk.savedFp);
             readSlots(walk.savedFp, after);
             didWrite = true;
-            // REMOVED: __atomic_store_n(&g_guestTeardownRepairSettled, 1u, ...).
-            //
-            // This one line is why the fix has never reached the guest. Run
-            // 20261009-202136-write-ask2 wrote here, printed
-            // `WRITE-DIAG ... mode=wrote_directly`, and then this store latched
-            // settled=1, which short-circuits guestTeardownRepairOnLog for the
-            // rest of the process -- so the 0xcd2aa0 fold, the only one whose
-            // zeroing has any effect, was never examined. The guest stopped at
-            // ordinal 686 exactly as it did in the run where nothing was written
-            // at all.
-            //
-            // A one-shot repair needs its ONE SHOT to be the right one. Latching
-            // on "a write happened" retires the repair on "the first in-range
-            // fold happened", and those were 25/26 different addresses.
-            //
-            // Nothing needs this latch any more: kTeardownDestructOff admits one
-            // call site per Manager instance, so the gate -- not a latch -- is
-            // what bounds the writes, and it is a check rather than a retirement
-            // that can fire on the wrong event.
+            if ((permBefore & Perm_W) == 0u) {
+                (void)svcSetMemoryPermission(reinterpret_cast<void*>(pageAddr),
+                                             kPage, permBefore);
+            }
         }
         {
             char diag[256];
             __builtin_snprintf(diag, sizeof(diag),
                 "WRITE-DIAG qstate=%u perm_before=0x%x page=0x%llx "
                 "perm_rc=%u mode=%s",
-                qstate, perm, (unsigned long long)pageAddr, permRc,
+                qstate, permBefore, (unsigned long long)pageAddr, permRc,
                 (kTeardownRepairReadOnly != 0) ? "readonly"
-                    : ((perm & Perm_W) != 0u ? "wrote_directly" : "perm_granted"));
+                    : ((permBefore & Perm_W) != 0u ? "wrote_directly"
+                        : ((perm & Perm_W) != 0u ? "perm_granted" : "write_skipped")));
             repairLogBounded(diag, (int)std::strlen(diag), sizeof(diag));
         }
     } else {

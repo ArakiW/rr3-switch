@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <csignal>
 #include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <switch.h>
 
@@ -16,8 +18,9 @@ void __libnx_exception_handler(ThreadExceptionDump* dump);
 }
 
 namespace {
-FsFile g_crashFile{};
 bool g_crashFileOpen = false;
+bool g_crashRecorded = false;
+char g_crashFilePath[128]{};
 unsigned int g_handlingCrash = 0;
 char g_crashText[2048]{};
 size_t g_crashLength = 0;
@@ -151,30 +154,63 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* dump) {
         __atomic_exchange_n(&g_handlingCrash, 1U, __ATOMIC_RELAXED);
     u64 tpidr = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
-    __atomic_store_n(&g_crashFaultingThread, threadGetCurHandle(),
-                     __ATOMIC_RELAXED);
+    const unsigned int curThread = threadGetCurHandle();
     if (concurrentFault != 0) {
         // Still never returns (svcExitProcess below), but write the short
         // record first: a double fault is otherwise completely invisible, and
         // it is the one case where the register block is known to be wrong.
-        g_crashLength = 0;
-        crashText("RR3 exception-v1\nstatus=concurrent-fault\n");
-        crashHex("fault_thread", threadGetCurHandle());
-        crashHex("fault_tpidr_el0", tpidr);
-        crashHex("first_fault_thread",
-                 __atomic_load_n(&g_crashFaultingThread, __ATOMIC_RELAXED));
-        crashText("thread_attribution=unverified\n");
-        svcOutputDebugString(g_crashText, g_crashLength);
+        // Check concurrentFault BEFORE updating g_crashFaultingThread so
+        // first_fault_thread reports the first faulting thread, and format into
+        // a stack-local buffer so we never race on global g_crashText.
+        char localText[512]{};
+        size_t localLen = 0;
+        const auto appendLocal = [&](const char* text) {
+            while (*text != '\0' && localLen < sizeof(localText)) {
+                localText[localLen++] = *text++;
+            }
+        };
+        const auto appendLocalHex = [&](const char* name, u64 value) {
+            appendLocal(name);
+            appendLocal("=");
+            constexpr char digits[] = "0123456789abcdef";
+            for (int shift = 60; shift >= 0; shift -= 4) {
+                if (localLen < sizeof(localText)) {
+                    localText[localLen++] = digits[(value >> shift) & 15];
+                }
+            }
+            appendLocal("\n");
+        };
+        appendLocal("RR3 exception-v1\nstatus=concurrent-fault\n");
+        appendLocalHex("fault_thread", curThread);
+        appendLocalHex("fault_tpidr_el0", tpidr);
+        appendLocalHex("first_fault_thread",
+                       __atomic_load_n(&g_crashFaultingThread, __ATOMIC_ACQUIRE));
+        appendLocal("thread_attribution=unverified\n");
+        svcOutputDebugString(localText, localLen);
         // TryLock, never Lock: this runs on a kernel exception stack, and the
         // thread holding the lock may itself be the one that is faulting. If the
         // lock is busy the other writer is already recording a termination and
         // the process is going down regardless; parking here would be worse.
-        if (g_crashFileOpen && mutexTryLock(&g_crashFileMutex)) {
-            fsFileWrite(&g_crashFile, 0, g_crashText, g_crashLength, FsWriteOption_Flush);
+        if (g_crashFileOpen && g_crashFilePath[0] != '\0' && mutexTryLock(&g_crashFileMutex)) {
+            FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+            if (sd != nullptr) {
+                (void)fsFsDeleteFile(sd, g_crashFilePath);
+                if (R_SUCCEEDED(fsFsCreateFile(sd, g_crashFilePath, 0, 0))) {
+                    FsFile crashFile{};
+                    if (R_SUCCEEDED(fsFsOpenFile(sd, g_crashFilePath,
+                                                 FsOpenMode_Write | FsOpenMode_Append,
+                                                 &crashFile))) {
+                        fsFileWrite(&crashFile, 0, localText, localLen,
+                                    FsWriteOption_Flush);
+                        fsFileClose(&crashFile);
+                    }
+                }
+            }
             mutexUnlock(&g_crashFileMutex);
         }
         svcExitProcess();
     }
+    __atomic_store_n(&g_crashFaultingThread, curThread, __ATOMIC_RELEASE);
     g_crashLength = 0;
     crashText("RR3 exception-v1\nstatus=exception\n");
     crashHex("handler", reinterpret_cast<uintptr_t>(&__libnx_exception_handler));
@@ -281,7 +317,18 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* dump) {
     crashText("thread_attribution=best-effort-global-dump\n");
     svcOutputDebugString(g_crashText, g_crashLength);
     if (g_crashFileOpen && mutexTryLock(&g_crashFileMutex)) {
-        fsFileWrite(&g_crashFile, 0, g_crashText, g_crashLength, FsWriteOption_Flush);
+        g_crashRecorded = true;
+        FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+        if (sd != nullptr && g_crashFilePath[0] != '\0') {
+            FsFile out{};
+            (void)fsFsDeleteFile(sd, g_crashFilePath);
+            if (R_SUCCEEDED(fsFsCreateFile(sd, g_crashFilePath, 0, 0)) &&
+                R_SUCCEEDED(fsFsOpenFile(sd, g_crashFilePath,
+                                         FsOpenMode_Write | FsOpenMode_Append, &out))) {
+                fsFileWrite(&out, 0, g_crashText, g_crashLength, FsWriteOption_Flush);
+                fsFileClose(&out);
+            }
+        }
         mutexUnlock(&g_crashFileMutex);
     }
     else if (!g_crashFileOpen) {
@@ -309,10 +356,52 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* dump) {
 
 namespace rr3 {
 
+static void purgeStaleArmedCrashFiles() {
+    DIR* dir = ::opendir("sdmc:/switch");
+    if (dir == nullptr) {
+        return;
+    }
+    constexpr const char* kPrefix = "rr3-native-rehost.crash-";
+    const size_t prefixLen = std::strlen(kPrefix);
+    while (struct dirent* ent = ::readdir(dir)) {
+        const char* name = ent->d_name;
+        const size_t nameLen = std::strlen(name);
+        if (nameLen <= prefixLen + 4 ||
+            std::strncmp(name, kPrefix, prefixLen) != 0 ||
+            std::strcmp(name + nameLen - 4, ".txt") != 0) {
+            continue;
+        }
+        char full[256]{};
+        std::snprintf(full, sizeof(full), "sdmc:/switch/%s", name);
+        struct stat st{};
+        if (::stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 64) {
+            continue;
+        }
+        std::FILE* fp = std::fopen(full, "rb");
+        if (fp == nullptr) {
+            continue;
+        }
+        char buf[72]{};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+        std::fclose(fp);
+        buf[n] = '\0';
+        // Only remove empty pre-armed markers left behind by normal Switch HOME->X exits.
+        // Never remove any genuine exception or termination report.
+        if (std::strstr(buf, "status=armed") != nullptr &&
+            std::strstr(buf, "status=exception") == nullptr &&
+            std::strstr(buf, "status=termination-request") == nullptr &&
+            std::strstr(buf, "pc_attribution=") == nullptr) {
+            (void)std::remove(full);
+        }
+    }
+    ::closedir(dir);
+}
+
 bool prepareGuestCrashCapture() {
     if (g_crashFileOpen) {
         return false;
     }
+    purgeStaleArmedCrashFiles();
     FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
     if (sd == nullptr) {
         return false;
@@ -320,17 +409,12 @@ bool prepareGuestCrashCapture() {
     char path[128]{};
     std::snprintf(path, sizeof(path), "/switch/rr3-native-rehost.crash-%016llx.txt",
                   static_cast<unsigned long long>(armGetSystemTick()));
-    if (R_FAILED(fsFsCreateFile(sd, path, 0, 0)) ||
-        R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Write | FsOpenMode_Append, &g_crashFile))) {
-        return false;
-    }
+    // Lazy-create crash file ONLY on an actual exception or termination request so
+    // normal Switch HOME->X exits NEVER leave behind misleading empty crash-*.txt files.
     androidSetAbortMessage(nullptr);
     g_crashFileOpen = true;
-    constexpr char armed[] = "RR3 termination-v2\nstatus=armed\n";
-    if (R_FAILED(fsFileWrite(&g_crashFile, 0, armed, sizeof(armed) - 1, FsWriteOption_Flush))) {
-        finishGuestCrashCapture();
-        return false;
-    }
+    g_crashRecorded = false;
+    std::snprintf(g_crashFilePath, sizeof(g_crashFilePath), "%s", path);
     return true;
 }
 
@@ -341,7 +425,13 @@ void finishGuestCrashCapture() {
     mutexLock(&g_crashFileMutex);
     if (g_crashFileOpen) {
         g_crashFileOpen = false;
-        fsFileClose(&g_crashFile);
+        if (!g_crashRecorded && g_crashFilePath[0] != '\0') {
+            FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+            if (sd != nullptr) {
+                (void)fsFsDeleteFile(sd, g_crashFilePath);
+            }
+        }
+        g_crashFilePath[0] = '\0';
     }
     mutexUnlock(&g_crashFileMutex);
 }
@@ -372,6 +462,7 @@ void recordGuestTermination(const char* kind, unsigned long long value,
         mutexUnlock(&g_crashFileMutex);
         return;
     }
+    g_crashRecorded = true;
     char text[2048]{};
     size_t size = 0;
     const auto append = [&](const char* input) {
@@ -396,7 +487,17 @@ void recordGuestTermination(const char* kind, unsigned long long value,
     svcOutputDebugString(text, size);
     while (size < sizeof(text)) text[size++] = ' ';
     text[sizeof(text) - 1] = '\n';
-    fsFileWrite(&g_crashFile, 0, text, size, FsWriteOption_Flush);
+    FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+    if (sd != nullptr && g_crashFilePath[0] != '\0') {
+        FsFile out{};
+        (void)fsFsDeleteFile(sd, g_crashFilePath);
+        if (R_SUCCEEDED(fsFsCreateFile(sd, g_crashFilePath, 0, 0)) &&
+            R_SUCCEEDED(fsFsOpenFile(sd, g_crashFilePath,
+                                     FsOpenMode_Write | FsOpenMode_Append, &out))) {
+            fsFileWrite(&out, 0, text, size, FsWriteOption_Flush);
+            fsFileClose(&out);
+        }
+    }
     mutexUnlock(&g_crashFileMutex);
 }
 

@@ -89,7 +89,19 @@ int main() {
         assert(selected != nullptr && *selected == std::string("rr3core:/files/.depot/") + face.file);
         assert(*selected == facePath(selected));
     }
-    assert(g_faceCount == kFaceSlots);
+    assert(g_faceCount == sizeof(kGameFaces) / sizeof(kGameFaces[0]) + 1);
+    assert(isArtFace(openFaceFor("r3_symbols.ttf", false)));
+    assert(isArtFace(openFaceFor("r3_decals.ttf", false)));
+    assert(!isArtFace(openFaceFor("ConduitITCPro-Regular.otf", false)));
+
+    // Systemic dynamic depot lookup: an unknown .otf/.ttf requested by the
+    // guest opens directly from rr3core:/files/.depot/ instead of falling back
+    // to Conduit.
+    const char* dynamicFont = "rr3core:/files/.depot/FutureDLCFont.otf";
+    readable.insert(dynamicFont);
+    FT_Face dyn = openFaceFor(".depot/FutureDLCFont.otf", false);
+    assert(dyn != nullptr && *dyn == dynamicFont);
+    assert(openFaceFor(".depot/FutureDLCFont.otf", false) == dyn);
 
     reset();
     rr3::status.looseFallback = true;
@@ -100,17 +112,22 @@ int main() {
 
     reset();
     readable.insert(kCjkFacePath);
+    // Art fonts must NEVER silently substitute text/CJK letters when absent.
     assert(openFaceFor("r3_symbols.ttf", false) == nullptr);
+    assert(openFaceFor("r3_decals.ttf", false) == nullptr);
     assert(openFaceFor("ConduitITCPro-Bold.otf", true) == cjkFace());
     rr3::icon = false;
     assert(openFaceFor("r3_symbols.ttf", false) == cjkFace());
+    // iconfont=0 only affects r3_symbols.ttf; r3_decals.ttf never degrades to text.
+    assert(openFaceFor("r3_decals.ttf", false) == nullptr);
 }
 """
 cpp = "\n".join((
     adapter,
     section("struct FaceChoice {", "Mutex g_glyphMutex;"),
+    section("constexpr const char* kArtFaces[] =", "const char* basenameOf("),
     section("const char* basenameOf(", "// (nameContains"),
-    section("constexpr const char* kIconFaceFile =", "// Sets the face's pixel size."),
+    section("bool isArtFaceName(", "// Sets the face's pixel size."),
     checks,
 ))
 compiler = os.environ.get("RR3_HOST_CXX") or shutil.which("g++") or shutil.which("clang++")

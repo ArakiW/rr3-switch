@@ -32,12 +32,16 @@ def main() -> None:
     assert b"Switching the default NWindow" not in nro
 
     assert len(nacp) == 0x4000
-    assert nacp[0x3035] == 0, f"expected NACP VideoCapture (0x3035) == 0, got {nacp[0x3035]}"
-    assert "<VideoCapture>Disable</VideoCapture>" in nmeta, (
-        "rr3.nmeta must explicitly set <VideoCapture>Disable</VideoCapture> "
-        "so AuthoringTool does not emit control.nacp[0x3035]=2 (which crashes am with 2128-0007)"
+    assert nacp[0x3035] == 0, f"expected NRO NACP VideoCapture (0x3035) == 0, got {nacp[0x3035]}"
+    assert "<VideoCapture>Manual</VideoCapture>" in nmeta, (
+        "rr3.nmeta must explicitly set <VideoCapture>Manual</VideoCapture> "
+        "so AuthoringTool emits control.nacp[0x3035]=1 (Manual TransferMemory capture, "
+        "avoiding 0x02 Auto which crashes am with 2128-0007)"
     )
     cfw_npdm_json = (root / "rr3-cfw-npdm.json").read_text(encoding="utf-8")
+    assert '"grc:d"' in cfw_npdm_json, (
+        "rr3-cfw-npdm.json must permit grc:d service access for custom-duration SD recording"
+    )
     assert '"0x4b"' in cfw_npdm_json and '"0x4c"' in cfw_npdm_json, (
         "rr3-cfw-npdm.json must permit svcCreateCodeMemory (0x4b) and svcControlCodeMemory (0x4c)"
     )
@@ -73,6 +77,8 @@ def main() -> None:
         "ConduitITCPro-Bold.otf",
         "EurostileLTStd-Bold.otf",
         "NotoSansCJKsc-RR3Bootstrap.otf",
+        "r3_symbols.ttf",
+        "r3_decals.ttf",
     ):
         assert (root / "romfs" / "ui" / font).stat().st_size > 20_000
     print(

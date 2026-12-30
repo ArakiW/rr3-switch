@@ -9,6 +9,11 @@
 // Mesa path: forward to __real_* with the arguments untouched.
 
 #include "rr3/gfx_backend.hpp"
+#include "rr3/cas_sharpen.hpp"
+#include "rr3/next_shaders.hpp"
+#include "rr3/switch_platform.hpp"
+
+#include <string>
 #include "rr3/gfx_text_probe.hpp"
 #include "rr3/dxt_decode.hpp"
 // getRecentServedTexture: the port's own record of what it handed the guest,
@@ -24,6 +29,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -215,6 +221,11 @@ RR3_REAL_GLES_DECL(void, glShaderBinary, (GLsizei count, const GLuint *shaders, 
 RR3_REAL_GLES_DECL(void, glCompileShader, (GLuint shader))
 RR3_REAL_GLES_DECL(void, glLinkProgram, (GLuint program))
 RR3_REAL_GLES_DECL(void, glValidateProgram, (GLuint program))
+RR3_REAL_GLES_DECL(void, glUseProgram, (GLuint program))
+RR3_REAL_GLES_DECL(void, glDeleteShader, (GLuint shader))
+RR3_REAL_GLES_DECL(void, glDeleteProgram, (GLuint program))
+RR3_REAL_GLES_DECL(void, glUniform1f, (GLint location, GLfloat x))
+RR3_REAL_GLES_DECL(void, glUniform4f, (GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w))
 RR3_REAL_GLES_DECL(void, glTexImage2D, (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels))
 RR3_REAL_GLES_DECL(void, glCompressedTexImage2D, (GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data))
 RR3_REAL_GLES_DECL(void, glDrawArrays, (GLenum mode, GLint first, GLsizei count))
@@ -238,6 +249,11 @@ RR3_REAL_GLES_DECL(void, glBufferData, (GLenum target, GLsizeiptr size, const vo
 RR3_REAL_GLES_DECL(void, glBufferSubData, (GLenum target, GLintptr offset, GLsizeiptr size, const void *data))
 RR3_REAL_GLES_DECL(void, glTexParameterf, (GLenum target, GLenum pname, GLfloat param))
 RR3_REAL_GLES_DECL(void, glTexParameteri, (GLenum target, GLenum pname, GLint param))
+RR3_REAL_GLES_DECL(void, glEnable, (GLenum cap))
+RR3_REAL_GLES_DECL(void, glDisable, (GLenum cap))
+RR3_REAL_GLES_DECL(void, glBlendFunc, (GLenum sfactor, GLenum dfactor))
+RR3_REAL_GLES_DECL(void, glBlendFuncSeparate, (GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha))
+RR3_REAL_GLES_DECL(void, glDepthMask, (GLboolean flag))
 
 namespace rr3 {
 
@@ -537,6 +553,207 @@ extern "C" GLint __wrap_glGetAttribLocation(GLuint program, const GLchar* name) 
 
 // ---- shaders ---------------------------------------------------------------
 
+namespace {
+
+constexpr GLuint kMaxTrackedShaders = 8192u;
+constexpr GLuint kMaxTrackedPrograms = 4096u;
+
+struct PatchedShaderSlot {
+    std::string backupOrig;
+    uint8_t family{0};
+    bool patched{false};
+};
+
+struct PatchedProgramSlot {
+    GLint nextLoc{-1};
+    GLint surfaceLoc{-1};
+    GLint dofReversedZLoc{-1};
+    GLint hiddenUniformIdx[2]{-1, -1};
+    uint8_t hiddenUniformCount{0u};
+    uint32_t appliedGen{0u};
+    uint8_t family{0u};
+    uint8_t paramMode{0u};
+    uint8_t appliedWetQ{255u};
+    uint8_t appliedSurfType{255u};
+    uint8_t appliedRainQ{255u};
+    uint8_t appliedWindQ{255u};
+    uint8_t appliedWear{255u};
+    bool paramsZeroed{false};
+};
+
+PatchedShaderSlot s_nextShaderSlots[kMaxTrackedShaders];
+PatchedProgramSlot s_nextProgramSlots[kMaxTrackedPrograms];
+uint32_t s_nextPatchedByFam[10] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+uint32_t s_nextCompileFallbacks = 0u;
+uint32_t s_nextLinkedPrograms = 0u;
+
+GLuint s_currentProgram = 0u;
+bool s_blendEnabled = false;
+bool s_depthMaskEnabled = true;
+GLenum s_blendDstRgb = GL_ZERO;
+
+inline bool isAdditiveBlendDst(GLenum dst) {
+    return dst == GL_ONE || dst == GL_ONE_MINUS_SRC_COLOR;
+}
+
+inline void syncNextParamsForCurrentDraw() {
+    const GLuint prog = s_currentProgram;
+    if (prog == 0u || prog >= kMaxTrackedPrograms) {
+        return;
+    }
+    PatchedProgramSlot& pslot = s_nextProgramSlots[prog];
+    if (pslot.nextLoc < 0) {
+        return;
+    }
+    const bool isTrackWorld =
+        (pslot.family == static_cast<uint8_t>(next_shaders::ShaderFamily::TrackWorld));
+    const bool additive = s_blendEnabled && isAdditiveBlendDst(s_blendDstRgb);
+    const bool softWorldDecal =
+        isTrackWorld && s_blendEnabled && (!s_depthMaskEnabled || additive);
+    const bool alphaTestWorld =
+        isTrackWorld && s_blendEnabled && s_depthMaskEnabled && !additive;
+
+    if (softWorldDecal) {
+        // Signal soft decal / additive world quad via x=-1.0 so kWorldAlphaCutout
+        // preserves feathered alpha (no 0.35 hard discard) and skips wet/metal/GI.
+        if (pslot.paramMode != 2u) {
+            __real_glUniform4f(pslot.nextLoc, -1.0f, 0.0f, 0.0f, 0.0f);
+            pslot.paramMode = 2u;
+            pslot.paramsZeroed = true;
+        }
+        if (pslot.surfaceLoc >= 0 && pslot.appliedWear != 0u) {
+            __real_glUniform4f(pslot.surfaceLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+            pslot.appliedSurfType = 0u;
+            pslot.appliedRainQ = 0u;
+            pslot.appliedWindQ = 0u;
+            pslot.appliedWear = 0u;
+        }
+    } else if (additive) {
+        if (pslot.paramMode != 1u) {
+            __real_glUniform4f(pslot.nextLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+            pslot.paramMode = 1u;
+            pslot.paramsZeroed = true;
+        }
+        if (pslot.surfaceLoc >= 0 && pslot.appliedWear != 0u) {
+            __real_glUniform4f(pslot.surfaceLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+            pslot.appliedSurfType = 0u;
+            pslot.appliedRainQ = 0u;
+            pslot.appliedWindQ = 0u;
+            pslot.appliedWear = 0u;
+        }
+    } else if (alphaTestWorld) {
+        // Alpha-tested foliage/trees/fences: preserve crisp LOD bias, GI & cutout
+        // discard while keeping asphalt wetness & steel specular off leaves.
+        const next_shaders::LiveParams live = next_shaders::getLiveParams();
+        if (pslot.paramMode != 3u || pslot.appliedGen != live.generation) {
+            __real_glUniform4f(pslot.nextLoc, live.clearcoat, 0.0f,
+                               live.fakeGi, 0.0f);
+            pslot.appliedGen = live.generation;
+            pslot.paramMode = 3u;
+            pslot.paramsZeroed = false;
+        }
+        if (pslot.surfaceLoc >= 0 && pslot.appliedWear != 0u) {
+            __real_glUniform4f(pslot.surfaceLoc, 0.0f, 0.0f, 0.0f, 0.0f);
+            pslot.appliedSurfType = 0u;
+            pslot.appliedRainQ = 0u;
+            pslot.appliedWindQ = 0u;
+            pslot.appliedWear = 0u;
+        }
+    } else {
+        const next_shaders::LiveParams live = next_shaders::getLiveParams();
+        float effWet = live.wetness;
+        const int wMode = weatherEffectiveMode();
+        const float wInt = weatherEffectiveIntensity();
+        if (wMode >= 4) {
+            const float wBoost =
+                (wMode >= 5 ? 1.0f : 0.90f) * wInt;
+            if (wBoost > effWet) {
+                effWet = wBoost;
+            }
+        }
+        const uint8_t wetQ = static_cast<uint8_t>(
+            effWet <= 0.0f ? 0 : (effWet >= 1.0f ? 100 : static_cast<int>(effWet * 100.0f + 0.5f)));
+        if (pslot.paramMode != 0u || pslot.paramsZeroed ||
+            pslot.appliedGen != live.generation ||
+            pslot.appliedWetQ != wetQ) {
+            __real_glUniform4f(pslot.nextLoc, live.clearcoat, effWet,
+                               live.fakeGi, live.metalPbr);
+            pslot.appliedGen = live.generation;
+            pslot.appliedWetQ = wetQ;
+            pslot.paramMode = 0u;
+            pslot.paramsZeroed = false;
+        }
+        if (pslot.surfaceLoc >= 0) {
+            const uint8_t surfType = static_cast<uint8_t>(
+                next_shaders::getLiveSurfaceType());
+            const float rainInt = (wMode >= 4) ? wInt : 0.0f;
+            const uint8_t rainQ = static_cast<uint8_t>(
+                rainInt <= 0.0f ? 0 : (rainInt >= 1.0f ? 100 : static_cast<int>(rainInt * 100.0f + 0.5f)));
+            const uint8_t wearFlag =
+                (live.clearcoat + live.wetness + live.fakeGi + live.metalPbr > 0.01f)
+                    ? 1u
+                    : 0u;
+            const float roadWear = wearFlag ? 1.0f : 0.0f;
+            const float windGust =
+                (wMode == 3 || wMode == 5)
+                    ? wInt
+                    : (wMode == 4 ? 0.35f * wInt : 0.0f);
+            const uint8_t windQ = static_cast<uint8_t>(
+                windGust <= 0.0f ? 0 : (windGust >= 1.0f ? 100 : static_cast<int>(windGust * 100.0f + 0.5f)));
+            if (pslot.appliedSurfType != surfType ||
+                pslot.appliedRainQ != rainQ ||
+                pslot.appliedWindQ != windQ ||
+                pslot.appliedWear != wearFlag) {
+                __real_glUniform4f(pslot.surfaceLoc,
+                                   static_cast<float>(surfType), rainInt,
+                                   roadWear, windGust);
+                pslot.appliedSurfType = surfType;
+                pslot.appliedRainQ = rainQ;
+                pslot.appliedWindQ = windQ;
+                pslot.appliedWear = wearFlag;
+            }
+        }
+    }
+}
+
+// Track depth/depth-stencil textures (lock-free fixed table, zero heap alloc)
+// so GL_NEAREST + GL_CLAMP_TO_EDGE are enforced for GLES 3.x §8.17 texture
+// completeness when sampled by Photo Mode Depth of Field.
+constexpr uint32_t kMaxTrackedDepthTex = 16u;
+GLuint s_depthTexIds[kMaxTrackedDepthTex]{};
+uint32_t s_depthTexCount = 0u;
+bool s_sceneDepthReversed = true;
+uint32_t s_sceneDrawElemTick = 0u;
+std::atomic<uint32_t> s_primaryDepthTex{0u};
+std::atomic<int> s_primaryDepthW{0};
+std::atomic<int> s_primaryDepthH{0};
+std::atomic<bool> s_primaryDepthReversed{true};
+
+bool isDepthTexFormat(GLint internalformat, GLenum format) {
+    return internalformat == 0x1902 || internalformat == 0x84F9 ||
+           internalformat == 0x88F0 || internalformat == 0x81A5 ||
+           internalformat == 0x81A6 || format == 0x1902 || format == 0x84F9;
+}
+
+bool isTrackedDepthTex(GLuint texId) {
+    if (texId == 0u) return false;
+    for (uint32_t i = 0u; i < s_depthTexCount; ++i) {
+        if (s_depthTexIds[i] == texId) return true;
+    }
+    return false;
+}
+
+void trackDepthTex(GLuint texId) {
+    if (texId == 0u || isTrackedDepthTex(texId)) return;
+    if (s_depthTexCount < kMaxTrackedDepthTex) {
+        s_depthTexIds[s_depthTexCount++] = texId;
+    } else {
+        s_depthTexIds[kMaxTrackedDepthTex - 1u] = texId;
+    }
+}
+
+}  // namespace
+
 extern "C" void __wrap_glShaderSource(GLuint shader, GLsizei count,
                                       const GLchar* const* string,
                                       const GLint* length) {
@@ -570,6 +787,51 @@ extern "C" void __wrap_glShaderSource(GLuint shader, GLsizei count,
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
         std::free(joined);
         return;
+    }
+
+    if (shader < kMaxTrackedShaders) {
+        s_nextShaderSlots[shader].backupOrig.clear();
+        s_nextShaderSlots[shader].family = 0;
+        s_nextShaderSlots[shader].patched = false;
+    }
+
+    if (shader < kMaxTrackedShaders && count > 0 && string != nullptr) {
+        size_t total = 0;
+        for (GLsizei i = 0; i < count; ++i) {
+            if (string[i] == nullptr) continue;
+            total += (length != nullptr && length[i] >= 0)
+                         ? static_cast<size_t>(length[i])
+                         : std::strlen(string[i]);
+        }
+        if (total >= 128u && total <= 512u * 1024u) {
+            std::string joined;
+            joined.reserve(total + 1u);
+            for (GLsizei i = 0; i < count; ++i) {
+                if (string[i] == nullptr) continue;
+                const size_t piece = (length != nullptr && length[i] >= 0)
+                                         ? static_cast<size_t>(length[i])
+                                         : std::strlen(string[i]);
+                joined.append(string[i], piece);
+            }
+            std::string patched;
+            const next_shaders::PatchResult pr =
+                next_shaders::patchGuestShader(joined, patched);
+            // Always populate shader family even if unpatched so depth-capture
+            // car/world/interior counters stay accurate under Stock/fallback modes.
+            const next_shaders::ShaderFamily fam =
+                (pr.family != next_shaders::ShaderFamily::None)
+                    ? pr.family
+                    : next_shaders::classifyGuestShader(joined);
+            s_nextShaderSlots[shader].family = static_cast<uint8_t>(fam);
+            if (pr.patched) {
+                s_nextShaderSlots[shader].backupOrig = std::move(joined);
+                s_nextShaderSlots[shader].patched = true;
+                const GLchar* ptr = patched.c_str();
+                const GLint len = static_cast<GLint>(patched.size());
+                __real_glShaderSource(shader, 1, &ptr, &len);
+                return;
+            }
+        }
     }
     __real_glShaderSource(shader, count, string, length);
 }
@@ -619,6 +881,40 @@ extern "C" void __wrap_glCompileShader(GLuint shader) {
         return;
     }
     __real_glCompileShader(shader);
+    if (shader < kMaxTrackedShaders && s_nextShaderSlots[shader].patched) {
+        PatchedShaderSlot& slot = s_nextShaderSlots[shader];
+        GLint ok = GL_FALSE;
+        __real_glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+        if (ok == GL_TRUE) {
+            if (slot.family < 10u) {
+                ++s_nextPatchedByFam[slot.family];
+            }
+        } else {
+            // Self-healing fallback: restore stock unpatched GLSL and recompile.
+            ++s_nextCompileFallbacks;
+            char errBuf[256]{};
+            GLsizei errLen = 0;
+            __real_glGetShaderInfoLog(shader, static_cast<GLsizei>(sizeof(errBuf) - 1),
+                                      &errLen, errBuf);
+            const GLchar* origPtr = slot.backupOrig.c_str();
+            const GLint origLen = static_cast<GLint>(slot.backupOrig.size());
+            __real_glShaderSource(shader, 1, &origPtr, &origLen);
+            __real_glCompileShader(shader);
+            slot.patched = false;
+            char diag[384]{};
+            std::snprintf(
+                diag, sizeof(diag), "shader=%u fam=%s fallbacks=%u err=%.220s",
+                shader,
+                next_shaders::shaderFamilyName(
+                    static_cast<next_shaders::ShaderFamily>(slot.family)),
+                s_nextCompileFallbacks, errBuf);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "next-shader-fallback", shader,
+                                s_nextCompileFallbacks, diag);
+        }
+        slot.backupOrig.clear();
+        slot.backupOrig.shrink_to_fit();
+    }
     // Counted on the Mesa path too: see the note on the draw counters.
     gfxNoteCompile();
 }
@@ -630,8 +926,180 @@ extern "C" void __wrap_glLinkProgram(GLuint program) {
         return;
     }
     __real_glLinkProgram(program);
+    if (program < kMaxTrackedPrograms) {
+        PatchedProgramSlot& pslot = s_nextProgramSlots[program];
+        pslot.nextLoc = -1;
+        pslot.surfaceLoc = -1;
+        pslot.dofReversedZLoc = -1;
+        pslot.hiddenUniformIdx[0] = -1;
+        pslot.hiddenUniformIdx[1] = -1;
+        pslot.hiddenUniformCount = 0u;
+        pslot.appliedGen = 0u;
+        pslot.family = 0u;
+        pslot.paramMode = 0u;
+        pslot.appliedWetQ = 255u;
+        pslot.appliedSurfType = 255u;
+        pslot.appliedRainQ = 255u;
+        pslot.appliedWindQ = 255u;
+        pslot.appliedWear = 255u;
+        pslot.paramsZeroed = false;
+        GLint linked = GL_FALSE;
+        __real_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (linked == GL_TRUE) {
+            GLuint attached[8] = {};
+            GLsizei attCount = 0;
+            __real_glGetAttachedShaders(program, 8, &attCount, attached);
+            for (GLsizei i = 0; i < attCount; ++i) {
+                if (attached[i] < kMaxTrackedShaders) {
+                    const uint8_t fam = s_nextShaderSlots[attached[i]].family;
+                    if (fam != 0u && (pslot.family == 0u || pslot.family == 7u)) {
+                        pslot.family = fam;
+                    }
+                }
+            }
+            auto addHiddenUniformIndex = [&](const char* hiddenName) {
+                if (pslot.hiddenUniformCount >= 2u) return;
+                GLint activeCount = 0;
+                __real_glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &activeCount);
+                for (GLint i = 0; i < activeCount; ++i) {
+                    char uname[64]{};
+                    GLsizei ulen = 0;
+                    GLint usize = 0;
+                    GLenum utype = 0;
+                    __real_glGetActiveUniform(program, static_cast<GLuint>(i),
+                                              static_cast<GLsizei>(sizeof(uname)),
+                                              &ulen, &usize, &utype, uname);
+                    if (std::strcmp(uname, hiddenName) == 0) {
+                        // Insert sorted ascending so glGetActiveUniform remap is exact
+                        if (pslot.hiddenUniformCount == 1u &&
+                            pslot.hiddenUniformIdx[0] == i) {
+                            return;
+                        }
+                        pslot.hiddenUniformIdx[pslot.hiddenUniformCount++] = i;
+                        if (pslot.hiddenUniformCount == 2u &&
+                            pslot.hiddenUniformIdx[0] > pslot.hiddenUniformIdx[1]) {
+                            const GLint tmp = pslot.hiddenUniformIdx[0];
+                            pslot.hiddenUniformIdx[0] = pslot.hiddenUniformIdx[1];
+                            pslot.hiddenUniformIdx[1] = tmp;
+                        }
+                        break;
+                    }
+                }
+            };
+            const GLint dofLoc = __real_glGetUniformLocation(
+                program, next_shaders::kDofReversedZUniformName);
+            if (dofLoc >= 0) {
+                pslot.dofReversedZLoc = dofLoc;
+                addHiddenUniformIndex(next_shaders::kDofReversedZUniformName);
+            }
+            const GLint surfLoc = __real_glGetUniformLocation(
+                program, next_shaders::kSurfaceUniformName);
+            if (surfLoc >= 0) {
+                pslot.surfaceLoc = surfLoc;
+                addHiddenUniformIndex(next_shaders::kSurfaceUniformName);
+            }
+            const GLint loc =
+                __real_glGetUniformLocation(program, next_shaders::kUniformName);
+            if (loc >= 0) {
+                pslot.nextLoc = loc;
+                addHiddenUniformIndex(next_shaders::kUniformName);
+                ++s_nextLinkedPrograms;
+                if (s_nextLinkedPrograms <= 3u ||
+                    (s_nextLinkedPrograms % 100u) == 0u) {
+                    char diag[256]{};
+                    std::snprintf(
+                        diag, sizeof(diag),
+                        "linked=%u car=%u int=%u road=%u mirror=%u world=%u fence=%u vtx=%u dof=%u fallbacks=%u",
+                        s_nextLinkedPrograms, s_nextPatchedByFam[1],
+                        s_nextPatchedByFam[5], s_nextPatchedByFam[2],
+                        s_nextPatchedByFam[3], s_nextPatchedByFam[4],
+                        s_nextPatchedByFam[6], s_nextPatchedByFam[7],
+                        s_nextPatchedByFam[8], s_nextCompileFallbacks);
+                    appendGuestBootLine(
+                        "sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "next-shaders-linked", s_nextLinkedPrograms,
+                        s_nextCompileFallbacks, diag);
+                }
+            }
+        }
+    }
     // Counted on the Mesa path too: see the note on the draw counters.
     gfxNoteLink();
+}
+
+extern "C" void __wrap_glUseProgram(GLuint program) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    __real_glUseProgram(program);
+    s_currentProgram = program;
+    if (program > 0u && program < kMaxTrackedPrograms) {
+        PatchedProgramSlot& pslot = s_nextProgramSlots[program];
+        if (pslot.nextLoc >= 0) {
+            syncNextParamsForCurrentDraw();
+            if ((s_sceneDrawElemTick++ & 127u) == 0u &&
+                __real_glIsEnabled(GL_DEPTH_TEST) && s_depthMaskEnabled) {
+                GLfloat dr[2] = {0.0f, 1.0f};
+                GLfloat clearZ = 1.0f;
+                GLint df = GL_LESS;
+                __real_glGetFloatv(GL_DEPTH_RANGE, dr);
+                __real_glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clearZ);
+                __real_glGetIntegerv(GL_DEPTH_FUNC, &df);
+                s_sceneDepthReversed =
+                    (dr[0] > dr[1]) || (clearZ < 0.5f) ||
+                    (df == GL_GREATER || df == GL_GEQUAL);
+                s_primaryDepthReversed.store(s_sceneDepthReversed,
+                                             std::memory_order_relaxed);
+            }
+        }
+        if (pslot.dofReversedZLoc >= 0) {
+            GLfloat dr[2] = {0.0f, 1.0f};
+            __real_glGetFloatv(GL_DEPTH_RANGE, dr);
+            const bool rev = (dr[0] > dr[1]) || s_sceneDepthReversed;
+            __real_glUniform1f(pslot.dofReversedZLoc, rev ? 1.0f : 0.0f);
+            s_sceneDrawElemTick = 0u;
+        }
+    }
+}
+
+extern "C" void __wrap_glDeleteShader(GLuint shader) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    if (shader < kMaxTrackedShaders) {
+        s_nextShaderSlots[shader].backupOrig.clear();
+        s_nextShaderSlots[shader].backupOrig.shrink_to_fit();
+        s_nextShaderSlots[shader].family = 0;
+        s_nextShaderSlots[shader].patched = false;
+    }
+    __real_glDeleteShader(shader);
+}
+
+extern "C" void __wrap_glDeleteProgram(GLuint program) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    if (program < kMaxTrackedPrograms) {
+        s_nextProgramSlots[program].nextLoc = -1;
+        s_nextProgramSlots[program].surfaceLoc = -1;
+        s_nextProgramSlots[program].dofReversedZLoc = -1;
+        s_nextProgramSlots[program].hiddenUniformIdx[0] = -1;
+        s_nextProgramSlots[program].hiddenUniformIdx[1] = -1;
+        s_nextProgramSlots[program].hiddenUniformCount = 0u;
+        s_nextProgramSlots[program].appliedGen = 0u;
+        s_nextProgramSlots[program].family = 0u;
+        s_nextProgramSlots[program].paramMode = 0u;
+        s_nextProgramSlots[program].appliedWetQ = 255u;
+        s_nextProgramSlots[program].appliedSurfType = 255u;
+        s_nextProgramSlots[program].appliedRainQ = 255u;
+        s_nextProgramSlots[program].appliedWindQ = 255u;
+        s_nextProgramSlots[program].appliedWear = 255u;
+        s_nextProgramSlots[program].paramsZeroed = false;
+    }
+    __real_glDeleteProgram(program);
 }
 
 extern "C" void __wrap_glValidateProgram(GLuint program) {
@@ -691,6 +1159,13 @@ extern "C" void __wrap_glGetProgramiv(GLuint program, GLenum pname, GLint* param
         return;
     }
     __real_glGetProgramiv(program, pname, params);
+    if (pname == GL_ACTIVE_UNIFORMS && params != nullptr &&
+        program < kMaxTrackedPrograms &&
+        s_nextProgramSlots[program].hiddenUniformCount > 0u) {
+        const GLint hideCnt =
+            static_cast<GLint>(s_nextProgramSlots[program].hiddenUniformCount);
+        *params = (*params > hideCnt) ? (*params - hideCnt) : 0;
+    }
 }
 
 extern "C" void __wrap_glGetShaderInfoLog(GLuint shader, GLsizei bufSize,
@@ -795,7 +1270,17 @@ extern "C" void __wrap_glGetActiveUniform(GLuint program, GLuint index,
         }
         return;
     }
-    __real_glGetActiveUniform(program, index, bufSize, length, size, type, name);
+    GLuint realIndex = index;
+    if (program < kMaxTrackedPrograms) {
+        const PatchedProgramSlot& ps = s_nextProgramSlots[program];
+        for (uint8_t h = 0u; h < ps.hiddenUniformCount; ++h) {
+            if (ps.hiddenUniformIdx[h] >= 0 &&
+                static_cast<GLint>(realIndex) >= ps.hiddenUniformIdx[h]) {
+                ++realIndex;
+            }
+        }
+    }
+    __real_glGetActiveUniform(program, realIndex, bufSize, length, size, type, name);
 }
 
 extern "C" void __wrap_glGetAttachedShaders(GLuint program, GLsizei maxCount,
@@ -901,9 +1386,13 @@ GLfloat experimentalMaxAniso() {
         GLfloat maxAniso = 1.0f;
         if (supported) {
             __real_glGetFloatv(kGlMaxTextureMaxAnisotropyExt, &maxAniso);
-            const GLfloat cap = rr3::gfxExperimentalUltra() ? 16.0f : 8.0f;
+            // v0.29.1: unlock full hardware 16x AF on Docked / Ultra+, and crisp
+            // 8x AF in SwitchUltra Handheld to cut oblique asphalt TMU stalls on 307-384 MHz GM20B.
+            constexpr GLfloat cap = 16.0f;
+            const GLfloat targetCap =
+                (!rr3::switchPlatformIsDocked() && !rr3::gfxExperimentalUltra()) ? 8.0f : cap;
             if (maxAniso >= 2.0f) {
-                s_anisoLevel = maxAniso > cap ? cap : maxAniso;
+                s_anisoLevel = maxAniso > targetCap ? targetCap : maxAniso;
             }
         }
         char diag[96];
@@ -958,6 +1447,17 @@ extern "C" void __wrap_glTexParameteri(GLenum target, GLenum pname, GLint param)
                       param == kGlNearestMipmapLinear ||
                       param == kGlLinearMipmapLinear);
     }
+    if (target == GL_TEXTURE_2D && s_depthTexCount > 0u &&
+        (pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER)) {
+        GLint bound = 0;
+        __real_glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        if (isTrackedDepthTex(static_cast<GLuint>(bound))) {
+            // OpenGL ES 3.x spec §8.17: depth/stencil textures are not
+            // texture-filterable without GL_TEXTURE_COMPARE_MODE; GL_LINEAR
+            // marks them incomplete on strict GLES 3.x / Mesa drivers.
+            param = GL_NEAREST;
+        }
+    }
     __real_glTexParameteri(target, pname, param);
     if (applyAniso) {
         const GLfloat aniso = experimentalMaxAniso();
@@ -979,6 +1479,27 @@ extern "C" void __wrap_glTexImage2D(GLenum target, GLint level, GLint internalfo
     }
     __real_glTexImage2D(target, level, internalformat, width, height, border, format,
                         type, pixels);
+    if (isDepthTexFormat(internalformat, format)) {
+        GLint bound = 0;
+        __real_glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        trackDepthTex(static_cast<GLuint>(bound));
+        // Ensure depth/depth-stencil textures use GL_NEAREST + GL_CLAMP_TO_EDGE
+        // so Mesa/Tegra GLES treats them as texture-complete during DoF sampling.
+        if (target == GL_TEXTURE_2D) {
+            __real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            __real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            __real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            __real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            if (bound > 0 && width >= 640 && height >= 360) {
+                s_primaryDepthW.store(static_cast<int>(width),
+                                      std::memory_order_relaxed);
+                s_primaryDepthH.store(static_cast<int>(height),
+                                      std::memory_order_relaxed);
+                s_primaryDepthTex.store(static_cast<uint32_t>(bound),
+                                        std::memory_order_release);
+            }
+        }
+    }
     // Only apply anisotropy to real sampled textures (skip FBO render targets
     // with pixels == nullptr and small UI/glyph textures).
     if (pixels != nullptr && width >= 64 && height >= 64) {
@@ -1570,6 +2091,56 @@ extern "C" void __wrap_glGetShaderPrecisionFormat(GLenum shadertype,
 //
 // The Mesa path counts too now. The counter is incremented next to the real
 // call, so it counts what the guest actually asked the GPU to draw.
+extern "C" void __wrap_glEnable(GLenum cap) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    if (cap == GL_BLEND) {
+        s_blendEnabled = true;
+    }
+    __real_glEnable(cap);
+}
+
+extern "C" void __wrap_glDisable(GLenum cap) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    if (cap == GL_BLEND) {
+        s_blendEnabled = false;
+    }
+    __real_glDisable(cap);
+}
+
+extern "C" void __wrap_glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    s_blendDstRgb = dfactor;
+    __real_glBlendFunc(sfactor, dfactor);
+}
+
+extern "C" void __wrap_glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB,
+                                           GLenum srcAlpha, GLenum dstAlpha) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    s_blendDstRgb = dstRGB;
+    __real_glBlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha);
+}
+
+extern "C" void __wrap_glDepthMask(GLboolean flag) {
+    if (gfxNullActive()) {
+        gfxNoteVoidCall();
+        return;
+    }
+    s_depthMaskEnabled = (flag != GL_FALSE);
+    __real_glDepthMask(flag);
+}
+
 extern "C" void __wrap_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (gfxNullActive()) {
         gfxNoteVoidCall();
@@ -1577,6 +2148,7 @@ extern "C" void __wrap_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         return;
     }
     gfxNoteDrawArrays();
+    syncNextParamsForCurrentDraw();
     if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
         gfxTextProbeDraw(mode, first, count);
         __real_glDrawArrays(mode, first, count);
@@ -1597,6 +2169,7 @@ extern "C" void __wrap_glDrawElements(GLenum mode, GLsizei count, GLenum type,
         return;
     }
     gfxNoteDrawElements();
+    syncNextParamsForCurrentDraw();
     gfxTextProbeDrawElements(mode, count, type, indices);
     __real_glDrawElements(mode, count, type, indices);
     gfxTextProbeDrawFinished();
@@ -1940,6 +2513,29 @@ void* gfxProcAddress(const char* name) {
     }
     gfxNoteUnknownProc(name);
     return reinterpret_cast<void*>(&gfxGenericProcStub);
+}
+
+uint32_t gfxPrimarySceneDepthTex() {
+    return s_primaryDepthTex.load(std::memory_order_acquire);
+}
+
+int gfxPrimarySceneDepthWidth() {
+    return s_primaryDepthW.load(std::memory_order_relaxed);
+}
+
+int gfxPrimarySceneDepthHeight() {
+    return s_primaryDepthH.load(std::memory_order_relaxed);
+}
+
+bool gfxPrimarySceneDepthReversed() {
+    return s_primaryDepthReversed.load(std::memory_order_relaxed);
+}
+
+uint8_t gfxProgramShaderFamily(uint32_t program) {
+    if (program < kMaxTrackedPrograms) {
+        return s_nextProgramSlots[program].family;
+    }
+    return 0u;
 }
 
 } // namespace rr3

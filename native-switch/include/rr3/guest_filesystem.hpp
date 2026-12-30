@@ -53,6 +53,7 @@ ExternalDataStatus mountExternalData();
 void unmountExternalData();
 const ExternalDataStatus& externalDataStatus();
 bool externalDataReady();
+void guestFilesystemClearSdStatCache();
 
 // Pure path-contract probe. Expected mask is 0x1fff (bits 512/1024 added 2026-10-04:`r`n// for the leaf-scoped save exclusion -- see mapAppRootToContent).
 // 2026-10-22: bit 4 now asserts that the TWO SPELLINGS of one logical
@@ -212,11 +213,67 @@ struct SaveResetReport {
     char backupDir[192]{};
 };
 
+struct SaveSlotSwitchReport {
+    bool ok{};
+    int fromSlot{0};
+    int targetSlot{0};
+    bool resetToPreset{false};
+};
+
+constexpr int kGuestSaveSlotCount = 7;
+
+struct SaveSlotInfo {
+    int slot{0};
+    bool isActive{false};
+    bool hasData{false};
+    bool hasMeta{false};
+    uint64_t bytes{0};
+    int64_t rs{0};
+    int64_t gold{0};
+    int64_t ms{0};
+};
+
+struct SaveSlotCopyReport {
+    bool ok{};
+    int fromSlot{0};
+    int targetSlot{0};
+    unsigned copiedFiles{0};
+    uint64_t bytes{0};
+};
+
 // Back up active save payloads from doc/ and .depot/*.bak to save/reset-backup/,
 // remove them, lock further guest save writes in this session, and arm a
 // one-shot boot sweep so the next launch starts cleanly with a brand-new save.
 SaveResetReport resetGuestSaveData();
 bool guestSaveWritesLocked();
+
+// GBA-Style 7-Slot Save Manager:
+//   Slot 1: Preset A — Full-capacity / all-unlocked save (预设: 全解锁满存档)
+//   Slot 2: Preset B — Fresh start / linear career save (预设: 从零开始存档)
+//   Slot 0: User Save 1 — Default active save preserving existing progress (用户存档 1 / 原默认档)
+//   Slot 3..6: User Saves 2..5 — Blank user save slots for copy/save/new game (存档 2 ~ 存档 5)
+int guestActiveSaveSlot();
+bool guestSaveSlotHasData(int slot);
+bool guestFullSaveTemplateAvailable();
+SaveSlotInfo queryGuestSaveSlotInfo(int slot);
+SaveSlotCopyReport copyActiveSaveToSlot(int targetSlot, int64_t rs, int64_t gold, int64_t ms);
+bool eraseInactiveSaveSlot(int targetSlot);
+void writeActiveSaveSlotMeta(int slot, int64_t rs, int64_t gold, int64_t ms);
+SaveSlotSwitchReport requestGuestSaveSlotSwitch(int targetSlot, bool resetToPreset);
+
 bool hdVehiclesPackMounted();
+bool hdTracksPackMounted();
+bool hdModelsPackMounted();
+bool unifiedRomfsData();
+
+// Read-time non-destructive VFS hot-patch overlay (sdmc:/switch/rr3-native-rehost/edits.bin).
+// Fast-pathed to a single atomic bool check when absent.
+bool editsBinActive();
+bool editsBinHasOverlay(const char* path);
+bool editsBinHasReplacement(const char* path, size_t* sizeOut);
+bool editsBinCopyReplacement(const char* path, uint64_t offset, void* dst, size_t len,
+                             size_t* copiedOut, size_t* totalSizeOut, const char* via);
+size_t editsBinApplyToMemory(const char* path, uint64_t fileOffset, void* buf, size_t len,
+                             const char* via);
 
 } // namespace rr3

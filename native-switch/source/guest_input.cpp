@@ -81,6 +81,7 @@
 #include "rr3/race_state_probe.hpp"
 #include "rr3/recovery_guard.hpp"
 #include "rr3/switch_platform.hpp"
+#include "rr3/timetrial_mode.hpp"
 #include "rr3/ui_control_probe.hpp"
 #include "rr3/front_end_driver.hpp"
 
@@ -148,6 +149,33 @@ struct HudShortcutTap {
 };
 HudShortcutTap g_hudShortcut{};
 uint32_t g_prevCanonicalButtons = 0;
+uint64_t g_prevHeldNpad = 0;
+
+bool isSwitchBindHeld(uint64_t held, platform::SwitchBindButton btn) {
+    using platform::SwitchBindButton;
+    switch (btn) {
+        case SwitchBindButton::ZR: return (held & HidNpadButton_ZR) != 0;
+        case SwitchBindButton::ZL: return (held & HidNpadButton_ZL) != 0;
+        case SwitchBindButton::R: return (held & HidNpadButton_R) != 0;
+        case SwitchBindButton::L: return (held & HidNpadButton_L) != 0;
+        case SwitchBindButton::SR: return (held & HidNpadButton_AnySR) != 0;
+        case SwitchBindButton::SL: return (held & HidNpadButton_AnySL) != 0;
+        case SwitchBindButton::A: return (held & HidNpadButton_A) != 0;
+        case SwitchBindButton::B: return (held & HidNpadButton_B) != 0;
+        case SwitchBindButton::X: return (held & HidNpadButton_X) != 0;
+        case SwitchBindButton::Y: return (held & HidNpadButton_Y) != 0;
+        case SwitchBindButton::DpadUp: return (held & HidNpadButton_Up) != 0;
+        case SwitchBindButton::DpadDown: return (held & HidNpadButton_Down) != 0;
+        case SwitchBindButton::DpadLeft: return (held & HidNpadButton_Left) != 0;
+        case SwitchBindButton::DpadRight: return (held & HidNpadButton_Right) != 0;
+        case SwitchBindButton::L3: return (held & HidNpadButton_StickL) != 0;
+        case SwitchBindButton::R3: return (held & HidNpadButton_StickR) != 0;
+        case SwitchBindButton::Plus: return (held & HidNpadButton_Plus) != 0;
+        case SwitchBindButton::Minus: return (held & HidNpadButton_Minus) != 0;
+        case SwitchBindButton::None:
+        default: return false;
+    }
+}
 
 void serviceHudShortcutTap(void* jniEnvironment, void* activityObject,
                            unsigned int frame) {
@@ -758,6 +786,7 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     // This is a CALL INTO the guest, so it is pumped from the input pump,
     // which is the guest's own thread, and it installs the guest's TLS.
     pumpUiScreenOpen(g_frameCounter);
+    pumpTimeTrialMode(g_frameCounter);
     // THE SEMANTIC FRONT-END DRIVER IS NOT PUMPED YET.
     //
     // MEASURED 2026-11-09: the driver's ARCHITECTURE is right -- a table
@@ -822,8 +851,11 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     rr3::gamepad::State canonical = rr3::gamepad::canonicalFromNpad(physical);
     const bool startHeld =
         (canonical.buttons & (1u << rr3::gamepad::kInStart)) != 0;
+    const bool slSrHeld =
+        (held & (HidNpadButton_AnySL | HidNpadButton_AnySR)) != 0;
     const bool npadInUse =
-        rr3::gamepad::hasControllerInput(canonical, g_gamepadMapping) || startHeld;
+        rr3::gamepad::hasControllerInput(canonical, g_gamepadMapping) ||
+        startHeld || slSrHeld;
 
     // Poll raw HID while the Npad is idle. Probe every 15 frames until a
     // report is available, then poll each frame to catch the next input.
@@ -949,6 +981,8 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
                  kAxisLTrigger, &g_lastLt);
         emitAxis(jniEnvironment, activityObject, deviceId, scripted.rightTrigger,
                  kAxisRTrigger, &g_lastRt);
+        // Feed scripted steering/pedals into NFS19 dynamic chase cam too.
+        timeTrialSetLiveSteerInput(scripted.leftX, scripted.rightTrigger, scripted.leftTrigger);
         // THE INSTRUMENT FOR THIS PATH.  It says what the script asked for,
         // what the guest got, whether the closed loop overrode the steering
         // and whether a physical controller took over.  Without it a round
@@ -988,6 +1022,9 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     // race taps the HUD Camera icon (top-right) to cycle camera views cleanly.
     const uint32_t canonPressed = canonical.buttons & ~g_prevCanonicalButtons;
     g_prevCanonicalButtons = canonical.buttons;
+    const uint64_t npadPressed = held & ~g_prevHeldNpad;
+    g_prevHeldNpad = held;
+    const platform::SwitchSettings& swCfg = switchPlatformSettings();
     const bool canonStartHeld =
         (canonical.buttons & (1u << rr3::gamepad::kInStart)) != 0;
     if (canonStartHeld) {
@@ -997,13 +1034,137 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     const RaceMetricsValueSample& metricsNow = raceMetricsValueSample();
     const bool inRaceNow = raceNow.metricsCount > 0 || raceNow.activeIndex >= 0 ||
                            (metricsNow.ok && metricsNow.vptrOk);
-    if (!inRaceNow) {
-        pumpTutorialSpotlightGuard(g_frameCounter);
+    if (inRaceNow) {
+        // Immediately dismiss any lingering RookieChampionship tutorial spotlight
+        // (black backdrop + gloved hands + F1 callout) that survived entering a
+        // live race scene (e.g. launching Custom Race / TT over an active tutorial).
+        pumpTutorialSpotlightGuard(g_frameCounter, true);
+    } else {
+        pumpTutorialSpotlightGuard(g_frameCounter, false);
         if (guestTutorialSpotlightBlocksBack()) {
             // Suppress Android Back (Switch B) while a mandatory tutorial
             // spotlight is active so the player cannot accidentally pop the
             // screen out from under the spotlight and softlock the hub.
             guest.buttons &= ~(1u << kBtnB);
+        }
+    }
+    if (inRaceNow) {
+        // Apply configurable steering deadzone and linearity curve to L-Stick X.
+        const float rawSteerX = rawActive ? canonical.sticks[0] : physical.lx;
+        guest.axes[kAxisLThumbX] = platform::computeShapedAxis(
+            rawSteerX, swCfg.steerDeadzonePct, swCfg.steerCurvePct);
+
+        // Apply in-game custom Switch keymap bindings (supporting Joy-Con Wheel
+        // SL/SR triggers and dedicated Manual Sequential Paddle Shifting).
+        if (!rawActive) {
+            constexpr uint32_t kRaceActionMask =
+                (1u << kBtnA) | (1u << kBtnR2) | (1u << kBtnX) | (1u << kBtnL2) |
+                (1u << kBtnL1) | (1u << kBtnR1) | (1u << kBtnB) | (1u << kBtnY) |
+                (1u << kBtnStart);
+            guest.buttons &= ~kRaceActionMask;
+            guest.axes[kAxisRTrigger] = 0.0f;
+            guest.axes[kAxisLTrigger] = 0.0f;
+
+            auto bindAnalogValue = [&](platform::SwitchBindButton btn) -> float {
+                if (btn == platform::SwitchBindButton::ZR) {
+                    return triggerValue(pad, held, HidNpadButton_ZR, 1);
+                }
+                if (btn == platform::SwitchBindButton::ZL) {
+                    return triggerValue(pad, held, HidNpadButton_ZL, 0);
+                }
+                return isSwitchBindHeld(held, btn) ? 1.0f : 0.0f;
+            };
+
+            const float thrVal = bindAnalogValue(swCfg.keyThrottle);
+            const bool thrDown = isSwitchBindHeld(held, swCfg.keyThrottle);
+            if (thrVal > 0.01f) {
+                guest.axes[kAxisRTrigger] = thrVal;
+            }
+            if (thrDown && thrVal >= 0.99f) {
+                guest.buttons |= (1u << kBtnA) | (1u << kBtnR2);
+            }
+
+            const float brkVal = bindAnalogValue(swCfg.keyBrake);
+            const bool brkDown = isSwitchBindHeld(held, swCfg.keyBrake);
+            if (brkVal > 0.01f) {
+                guest.axes[kAxisLTrigger] = brkVal;
+            }
+            if (brkDown && brkVal >= 0.99f) {
+                guest.buttons |= (1u << kBtnX) | (1u << kBtnL2);
+            }
+
+            if (swCfg.manualTransmission) {
+                if (isSwitchBindHeld(held, swCfg.keyUpshift)) {
+                    guest.buttons |= (1u << kBtnL1);  // joystick_config: upshift = button 4
+                }
+                if (isSwitchBindHeld(held, swCfg.keyDownshift)) {
+                    guest.buttons |= (1u << kBtnR1);  // joystick_config: downshift = button 5
+                }
+            }
+            if (isSwitchBindHeld(held, swCfg.keyRearView)) {
+                guest.buttons |= (1u << kBtnB);
+            }
+            // Do NOT forward kBtnY (button 3 -> joystick_config camera) in-race because
+            // the rising-edge HUD camera tap below handles keyCamera / Minus / Y cleanly
+            // once per press. Sending BOTH kBtnY AND hud-camera-down double-cycled views!
+            if (isSwitchBindHeld(held, swCfg.keyPause)) {
+                guest.buttons |= (1u << kBtnStart);
+            }
+
+            // Preserve menu Confirm (A) and Back (B) on pause / post-race overlays
+            // whenever those physical buttons are not explicitly reassigned to a
+            // conflicting driving action.
+            auto isAssignedToOther = [&](platform::SwitchBindButton btn,
+                                         bool allowThrottle, bool allowRear) {
+                if (!allowThrottle && swCfg.keyThrottle == btn) return true;
+                if (swCfg.keyBrake == btn) return true;
+                if (swCfg.manualTransmission &&
+                    (swCfg.keyUpshift == btn || swCfg.keyDownshift == btn))
+                    return true;
+                if (swCfg.keyCamera == btn) return true;
+                if (!allowRear && swCfg.keyRearView == btn) return true;
+                if (swCfg.keyPause == btn) return true;
+                return false;
+            };
+            if ((held & HidNpadButton_A) != 0 &&
+                !isAssignedToOther(platform::SwitchBindButton::A, true, false)) {
+                guest.buttons |= (1u << kBtnA);
+            }
+            if ((held & HidNpadButton_B) != 0 &&
+                !isAssignedToOther(platform::SwitchBindButton::B, false, true)) {
+                guest.buttons |= (1u << kBtnB);
+            }
+        } else {
+            // Raw HID USB controller path: always clear L1/R1 so they never trigger
+            // unintended rear_view/camera or stray shifts, then map R1->upshift (button 4)
+            // and L1->downshift (button 5) when manual transmission is enabled.
+            guest.buttons &= ~((1u << kBtnL1) | (1u << kBtnR1));
+            if (swCfg.manualTransmission) {
+                if ((canonical.buttons & (1u << rr3::gamepad::kInR1)) != 0) {
+                    guest.buttons |= (1u << kBtnL1);  // joystick_config: upshift = button 4
+                }
+                if ((canonical.buttons & (1u << rr3::gamepad::kInL1)) != 0) {
+                    guest.buttons |= (1u << kBtnR1);  // joystick_config: downshift = button 5
+                }
+            }
+        }
+
+        // Right-Stick Y linear analog throttle (UP) and brake (DOWN), in-race only.
+        // Note: canonicalFromNpad negates Y so canonical.sticks[3] is DOWN-positive;
+        // negating back yields UP = +1.0 (throttle) and DOWN = -1.0 (brake).
+        if (swCfg.rightStickPedal) {
+            const float ryUp = -canonical.sticks[3];
+            float rsThr = 0.0f;
+            float rsBrk = 0.0f;
+            platform::computeRightStickPedals(ryUp, swCfg.steerDeadzonePct,
+                                              &rsThr, &rsBrk);
+            if (rsThr > guest.axes[kAxisRTrigger]) {
+                guest.axes[kAxisRTrigger] = rsThr;
+            }
+            if (rsBrk > guest.axes[kAxisLTrigger]) {
+                guest.axes[kAxisLTrigger] = rsBrk;
+            }
+            guest.axes[kAxisRThumbY] = 0.0f;
         }
     }
     {
@@ -1071,7 +1232,8 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
                 constexpr uint32_t kAssistsDismissButtons =
                     (1u << rr3::gamepad::kInA) | (1u << rr3::gamepad::kInB) |
                     (1u << rr3::gamepad::kInR2);
-                if ((canonPressed & kAssistsDismissButtons) != 0) {
+                const bool srAssistsDismiss = (npadPressed & HidNpadButton_AnySR) != 0;
+                if ((canonPressed & kAssistsDismissButtons) != 0 || srAssistsDismiss) {
                     triggerHudShortcutTap(jniEnvironment, activityObject,
                                           g_frameCounter, 633, 578,
                                           "hud-assists-ok");
@@ -1089,44 +1251,55 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
         }
     }
     if (inRaceNow) {
-        constexpr uint32_t kCameraButtons =
-            (1u << rr3::gamepad::kInY) | (1u << rr3::gamepad::kInSelect);
-        if ((canonPressed & kCameraButtons) != 0) {
+        // Prevent RR3's native ControllerManager (joystick_config: camera = button 3)
+        // from firing a SECOND camera cycle alongside hud-camera-down on Y / Triangle!
+        guest.buttons &= ~(1u << kBtnY);
+        const bool camEdge =
+            rawActive
+                ? ((canonPressed & ((1u << rr3::gamepad::kInY) |
+                                    (1u << rr3::gamepad::kInSelect))) != 0)
+                : (isSwitchBindHeld(npadPressed, swCfg.keyCamera) ||
+                   ((npadPressed & HidNpadButton_Minus) != 0 &&
+                    (held & (HidNpadButton_L | HidNpadButton_R)) == 0 &&
+                    swCfg.keyThrottle != platform::SwitchBindButton::Minus &&
+                    swCfg.keyBrake != platform::SwitchBindButton::Minus &&
+                    swCfg.keyUpshift != platform::SwitchBindButton::Minus &&
+                    swCfg.keyDownshift != platform::SwitchBindButton::Minus &&
+                    swCfg.keyPause != platform::SwitchBindButton::Minus));
+        const bool pauseEdge =
+            rawActive
+                ? ((canonPressed & (1u << rr3::gamepad::kInStart)) != 0)
+                : isSwitchBindHeld(npadPressed, swCfg.keyPause);
+        if (camEdge) {
             triggerHudShortcutTap(jniEnvironment, activityObject, g_frameCounter,
                                   1240, 26, "hud-camera-down");
-        } else if ((canonPressed & (1u << rr3::gamepad::kInStart)) != 0) {
+        } else if (pauseEdge) {
             triggerHudShortcutTap(jniEnvironment, activityObject, g_frameCounter,
                                   25, 25, "hud-pause-down");
         }
     }
 
-    // Switch SixAxis Gyro Steering (zero-drift gravity tilt) & Accel forwarding.
+    // Switch SixAxis Gyro Steering (zero-drift gravity tilt).
+    // Never forward raw Switch SixAxis gravity into RR3's Android Input_updateAccelValues:
+    // Switch axes put gravity onto Y (-9.81 m/s^2) while RR3's default Tilt A/B steering
+    // reads [InputMgr+4] and ADDS it directly onto joystick steering (libRealRacing3.so
+    // 0x115c300 / 0x115c380), causing persistent rightward pull even when gyroEnabled is OFF.
+    // When gyroEnabled is ON, sampleSwitchGyro() already computes calibrated, deadzoned,
+    // orientation-mapped steering and writes kAxisLThumbX cleanly.
     {
+        static bool s_prevInRaceForGyro = false;
+        static bool s_prevGyroEnabled = false;
+        const bool gyroNow = switchPlatformSettings().gyroEnabled;
+        if ((inRaceNow && !s_prevInRaceForGyro) || (gyroNow && !s_prevGyroEnabled)) {
+            resetSwitchGyroNeutral();
+        }
+        s_prevInRaceForGyro = inRaceNow;
+        s_prevGyroEnabled = gyroNow;
+
         float gyroSteer = 0.0f;
-        float ax = 0.0f;
-        float ay = -9.81f;
-        float az = 0.0f;
-        if (sampleSwitchGyro(pad, &gyroSteer, &ax, &ay, &az)) {
-            if (switchPlatformSettings().gyroEnabled && inRaceNow &&
-                std::fabs(guest.axes[kAxisLThumbX]) < 0.14f) {
+        if (gyroNow && sampleSwitchGyro(pad, &gyroSteer, nullptr, nullptr, nullptr)) {
+            if (inRaceNow && std::fabs(guest.axes[kAxisLThumbX]) < 0.14f) {
                 guest.axes[kAxisLThumbX] = gyroSteer;
-            }
-            if (guestAccelEnabled()) {
-                using UpdateAccelFn =
-                    void (*)(void* env, void* self, float x, float y, float z);
-                static UpdateAccelFn s_updateAccel = nullptr;
-                static bool s_accelResolved = false;
-                if (!s_accelResolved) {
-                    s_accelResolved = true;
-                    const uintptr_t addr = resolveMainImageExport(
-                        "Java_com_firemint_realracing_Input_updateAccelValues");
-                    if (addr != 0) {
-                        s_updateAccel = reinterpret_cast<UpdateAccelFn>(addr);
-                    }
-                }
-                if (s_updateAccel != nullptr) {
-                    s_updateAccel(jniEnvironment, activityObject, ax, ay, az);
-                }
             }
         }
     }
@@ -1181,6 +1354,17 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
             } else {
                 s_hasPrevCarPos = false;
             }
+            // v0.88.0: Feed live FMC surface contact (gravel / dirt / grass / kerb)
+            // directly into Switch HD Rumble for authentic road-texture & kerb tactile feel.
+            {
+                const float liveLoose = timeTrialLiveLooseFraction();
+                const bool liveKerb = timeTrialLiveOnKerb();
+                const float fmcRumble =
+                    liveKerb ? std::max(0.75f, liveLoose) : (liveLoose * 0.85f);
+                if (fmcRumble > offTrackNorm) {
+                    offTrackNorm = platform::clampFloat(fmcRumble, 0.0f, 1.0f);
+                }
+            }
 
             float decelSpike = 0.0f;
             if (s_prevSpeedNorm > 0.28f &&
@@ -1208,6 +1392,21 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
             updateSwitchRumble(pad, false, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                g_frameCounter);
         }
+        // Always feed live steering/pedals to the NFS 2015 Dynamic Chase Camera
+        // whenever in-race (never freeze inputs behind DriverAssists popup state).
+        if (inRaceNow) {
+            const float liveBrk =
+                (guest.axes[kAxisLTrigger] > 0.10f)
+                    ? guest.axes[kAxisLTrigger]
+                    : (((guest.buttons & (1u << kBtnX)) != 0) ? 1.0f : 0.0f);
+            const float liveThr =
+                (guest.axes[kAxisRTrigger] > 0.10f)
+                    ? guest.axes[kAxisRTrigger]
+                    : (((guest.buttons & (1u << kBtnA)) != 0) ? 1.0f : 0.0f);
+            timeTrialSetLiveSteerInput(guest.axes[kAxisLThumbX], liveThr, liveBrk);
+        } else {
+            timeTrialSetLiveSteerInput(0.0f, 0.0f, 0.0f);
+        }
     }
 
     // THE CLOSED LOOP'S OVERRIDES, IN GUEST SPACE.
@@ -1229,16 +1428,15 @@ void pumpGuestControllerInput(void* jniEnvironment, void* activityObject,
     bool loopOwnsBrake = false;
     if (driving && mode != rr3::gamepad::kAutopilotManual) {
         if (mode == rr3::gamepad::kAutopilotAssist) {
-            // The human wins on every control they are actively using.
-            loopOwnsSteer =
-                rr3::gamepad::mappingGuestAxisMagnitude(
-                    g_gamepadMapping, canonical, kAxisLThumbX) <= 0.0f;
+            // The human wins on every control they are actively using
+            // (including right-stick linear throttle/brake and gyro steering).
+            loopOwnsSteer = std::fabs(guest.axes[kAxisLThumbX]) <= 0.02f;
             loopOwnsThrottle =
-                !rr3::gamepad::mappingGuestButtonActive(g_gamepadMapping,
-                                                        canonical, kBtnA);
+                (guest.buttons & (1u << kBtnA)) == 0 &&
+                guest.axes[kAxisRTrigger] <= 0.02f;
             loopOwnsBrake =
-                !rr3::gamepad::mappingGuestButtonActive(g_gamepadMapping,
-                                                        canonical, kBtnX);
+                (guest.buttons & (1u << kBtnX)) == 0 &&
+                guest.axes[kAxisLTrigger] <= 0.02f;
         } else {
             // kAutopilotAuto: the loop owns the car.
             loopOwnsSteer = true;

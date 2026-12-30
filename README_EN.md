@@ -15,7 +15,7 @@ OS program.
 
 English | [简体中文](README.md)
 
-![Status](https://img.shields.io/badge/status-v0.27.2-brightgreen)
+![Status](https://img.shields.io/badge/status-v0.88.0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch-red)
 ![Language](https://img.shields.io/badge/language-C%2B%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -25,54 +25,70 @@ English | [简体中文](README.md)
 
 ## What works right now
 
-**Sub-second boot splash, Simplified Chinese UI and HUD icons, Switch optimized graphics (`Switch Ultra` & `ULTRA+ (EXP)` with crisp `A, 0` player/garage/menu car LODs, 190 shader features, HDR/shadows/AO, 8x/16x AF, 3D-only FP16 AMD FidelityFX CAS sharpening, optional 547-car AI super-res `hd-vehicles-*.romfs` mount, and native 1080p), F1 tutorial spotlight softlock fix, deep-I/O stack crash fix, custom driver profile name patch, one-click save reset with auto-backup, controller/touchscreen/SixAxis gyro, HD Rumble, FMODEx + MP3 `audout` audio, and an in-game currency & Switch settings overlay are ready in `v0.27.2`.**
+**Full dynamic weather (rain, wind, thunder, sunset, night sky), multi-layer windshield raindrops & dual wipers, dual-path wet-road SSR, per-wheel FMC surface grip & 4-tier drift physics, full Chase/NFS19/Cockpit camera sliders, 242 AC cars + 305 AC tracks with pre-baked PVS & quad-lingual catalog, 7-slot GBA-style save manager, 4-language `L + R + -` overlay with instant `mod_thumbs.bin` 4×3 visual picker, RAM-backed 3-engine fonts + O(1) HUD glyph cache (`post_ms` `48–73 ms → 1–2 ms`), 20 MiB streaming decompression cap, and Cortex-A57 low-level upgrades (`order.ld` 22.07 KiB L1I slab, 5.28× FMOD mixer, `armDCacheClean`, GCC 16.1 flags, Core-3 shield, `edits.bin` hot-patch overlay, and dual-control + `1×1 Scissor` benchmark hooks) are ready in `v0.88.0` (93/93 tests passing).**
 
 | | |
 |---|---|
 | Tribute boot splash & front end | ✅ (`splash_arakiw.png` presented `< 1 s`; warm-boot cache enabled) |
-| Simplified Chinese UI, fonts & icons | ✅ (JNI refcount / `GlyphVector` pool fix, `r3_symbols.ttf` icon face, Horizon shared font) |
-| Switch Ultra / ULTRA+ (EXP), CAS & HD Cars | ✅ (Fixed inverted `CAR_LOD_MAPPING` thresholds; `8x`/`16x` AF/trilinear; `ULTRA+ (EXP)` locks vehicle mipmaps & player/garage/menu LODs to `A, 0` + 4K livery/2K decal; 3D-only FP16 `SHARPEN (CAS)` + optional 547-car AI-upscaled `hd-vehicles-*.romfs` hot-mount) |
-| Custom driver profile name patch | ✅ (`player_name=` in `rr3-switch.conf` or `L + R + -` -> `2:SWITCH` -> `PLAYER NAME` via native `swkbd`) |
-| Car select → multi-series races | ✅ (Le Mans, F1, Formula E, WRC Rally, GT3, NASCAR, Supercars, etc.) |
-| Controller, touchscreen & SixAxis gyro | ✅ (Left stick / gyro tilt steer, `ZR` throttle, `ZL` brake, touchscreen, HD Rumble) |
+| Simplified Chinese UI, icons & custom decals | ✅ (JNI refcount / `GlyphVector` pool fix, `r3_symbols.ttf` icon face, `r3_decals.ttf` body-livery decal fix, vinyl layer cap `50 → 2333`, Horizon shared CJK font) |
+| Real-time 3D rearview mirror reflection pipeline | ✅ (Fixed Mesa/deko3d 6-face cubemap FBO faces `1..5` via 2D proxy blit, `ShaderFamily::CarMirror` zero-tint guard, and `RENDER_CARS_IN_CUBEMAP=true` — live 3D reflections of circuits and trailing AI cars in left, right, and center mirrors) |
+| Custom Cup Race Mode (`P1–P22`) & Solo Time Trial | ✅ (`L + R + -` → `5:RACE & MODS`: switch between `Custom Cup`, `Hotlap`, and `1-Lap TT`; choose laps `1–10`, AI opponents `1–21`, and exact starting grid position `P1–P22` via pre-seal vtable hooks; live 3-sector delta HUD & local PB records) |
+| Assetto Corsa (AC) Car & Track MOD Hot-Loader + Converter | ✅ (Zero-restart hot-mount from `mods/cars/` & `mods/tracks/` with real AC physics bridge; standalone `AC2RR3Converter-v0.40.0.exe` / `tools/ac_mod_converter.py` supporting `.kn5`, authorized CSP decryption, real-time 3D mirrors, OEM infotainment screens, Switch-compliant track budgets, 2D skeleton spline extraction & 22-car grids) |
+| `4:NEXT GFX` PBR Visual Studio & `Switch Ultra` / `ULTRA+ (EXP)` | ✅ (Calibrated GT7-style clearcoat, metallic flake, Fresnel glass, PCF soft shadows, wet/damp road micro-glint, tire smoke particles, fixed Photo Mode 4-pass DOF & two-finger pan, FXAA 3.11 + 3D-only FP16 AMD CAS, optional user-built HD vehicle/track/model RomFS packs) |
+| Real Racing Archive 14.0.1 & optional Full Unlock | ✅ (20 always-on engine/QoL patches: 12-element optical lens flare, MSAA pairing, delisted NASCAR/Daytona expiry clear, free offline Store IAP; optional 29-patch `Full Unlock` toggle in `2:SWITCH`, default OFF to preserve linear career progression) |
+| Controls, PS5 triggers, Manual Shift & Recording | ✅ (PS5 DualSense linear analog throttle/brake triggers, custom button remapping, SimRig/eSports manual sequential shift `L`/`R`, right-stick linear pedal, Joy-Con Wheel mode, SixAxis gyro, HD Rumble, native 30s Album capture + extended SD MKV recording via `grc:d`) |
 | Music and SFX (`FMODEx` + `minimp3` + `audout`) | ✅ (WAV + streaming MP3 mixed into 48 kHz stereo Int16 `audout`; auto-suspends on sleep) |
-| In-game Money Editor & Switch Settings | ✅ (`L + R + -` in main menu: live `R$` / Gold / `M$` edit & save + graphics/profile/hardware toggles + one-click `RESET SAVE`) |
-| Resolution & Applet lifecycle | ✅ (Docked `1080p` / Handheld `720p` auto switch, sleep/HOME resume & `swkbd` bridge) |
-| A full lap driven by you, with working lap counter | ✅ |
+| Bilingual 5-Tab In-Game Overlay (`L + R + -`) | ✅ (`1:CURRENCY`, `2:SWITCH`, `3:CONTROLS`, `4:NEXT GFX`, `5:RACE & MODS` — English & Simplified Chinese, persisted to `rr3-switch.conf`) |
+| Resolution, Applet lifecycle & Profile tools | ✅ (Docked `1080p` / Handheld `720p` auto switch, sleep/HOME resume, `swkbd` custom driver name, `DISMISS TUTORIAL`, one-click `RESET SAVE` with auto-backup) |
 
 The feature inventory is recorded in
 [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md).
 
 ## Installing it
 
-1. Download **`rr3-native-rehost.nsp`** (`v0.27.2`: `50,907,352` bytes) from
+1. Download **`rr3-native-rehost.nsp`** (`v0.88.0` standalone app binary: `74,599,640` bytes, SHA-256 `D0CB2F7005A54F4A3B570B1A6ADA5CA716118DF8FDBEBB22C0BA93BA42C97C1E`) from
    [Releases](https://github.com/ArakiW/rr3-switch/releases/latest)
 2. Install it with an NSP installer (DBI / Tinfoil / Awoo / NSz, or hbloader with
-   sigpatches). It installs as a title: open it straight from the Home menu
-3. **The game's data is not in the package.** Build the seven external data
+   sigpatches). It installs as a title: open it straight from the Home menu.
+   *(Upgrading from an earlier version? Make sure to reinstall `rr3-native-rehost.nsp` and overwrite `rr3-native-rehost.nro` so the v0.40.0 real-time 3D mirror pipeline and pre-seal Custom Cup grid hooks are active.)*
+3. **The game's data is not in the package.** Build the seven external base data
    volumes (`< 2 GiB` each, FAT32 & exFAT compatible) from your own data pack
    and place them in `/switch/rr3-native-rehost/data/` — see
    **[tools/README-hardware-test.md](tools/README-hardware-test.md)** §10.8.
-   Optionally drop user-built `hd-vehicles-1.romfs` + `hd-vehicles-2.romfs`
-   (`< 2 GiB` each, see `tools/build_hd_vehicles_romfs.py`) into the same `data/`
-   folder for automatic `rr3hd0:`/`rr3hd1:` 2K vehicle liveries and 1K/2K badges
-4. If you prefer NRO over NSP, unpack **`rr3-switch-app-20261205-v0.27.2.zip`**
-   (`98,502,896` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
-   scripts) from the same release over your SD root and launch via Homebrew Launcher
-5. **Controls**:
-   - **Driving**: Left Stick (or SixAxis gyro tilt when enabled) to steer, `ZR` throttle, `ZL` brake
-   - **Camera / Pause / Popups**: `Y` or `-` cycles camera views, `+` pauses; press `A` / `B` / `ZR` or tap **OK** to dismiss the pre-race Driver Assists dialog
-   - **In-game Switch Menu & Money Editor**: Press **`L + R + -`** on the main menu; use `L` / `R` to switch between **`CURRENCY`** (`R$`, Gold, `M$`, `M$` daily cap reset, `X` max preset, `A` save to profile) and **`SWITCH`** (HD Rumble level & test pulse, gyro steer enable/sensitivity/invert, resolution mode, `GRAPHICS` preset, live **`SHARPEN (CAS)`** contrast-adaptive sharpening, `PLAYER NAME` `swkbd` editor, **`DISMISS TUTORIAL (UNSTUCK)`** manual spotlight escape hatch, and **`RESET SAVE`** with auto-backup, saved to `rr3-switch.conf`, with a live green `HD CAR TEXTURE PACK: ACTIVE (rr3hd)` indicator)
+   Optionally place user-built HD enhancement volumes (`< 2 GiB` each) into the
+   same `data/` folder for automatic hot-mounting:
+   - `hd-vehicles-1.romfs` + `hd-vehicles-2.romfs` + `hd-vehicles-patch.romfs` (`tools/build_hd_vehicles_romfs.py`, `tools/build_hd_vehicles_v2_patch.py`)
+   - `hd-tracks.romfs` (`tools/build_hd_tracks_romfs.py`)
+   - `hd-models-1.romfs` + `hd-models-2.romfs` (`tools/build_hd_models_romfs.py`)
+4. If you prefer NRO over NSP, unpack **`rr3-switch-app-20261213-v0.40.0.zip`**
+   (`100,136,442` bytes: NSP, NRO, `rr3.romfs`, card configs, and installer
+   scripts) over your SD root and launch via Homebrew Launcher.
+5. **Converting Assetto Corsa Mods (optional PC tool)**: run
+   `tools/ac_mod_converter.py` (or the standalone Windows executable
+   `AC2RR3Converter-v0.40.0.exe`, `39,286,962` bytes) to convert your own AC
+   cars and tracks into `/switch/rr3-native-rehost/mods/cars/` and
+   `/switch/rr3-native-rehost/mods/tracks/`. See [docs/KN5_CSP_TO_RR3_MOD.md](docs/KN5_CSP_TO_RR3_MOD.md).
+6. **Controls & 5-Tab In-Game Overlay (`L + R + -`)**:
+   - **Driving**: Left Stick (or SixAxis gyro / Joy-Con Wheel tilt) to steer, `ZR` throttle, `ZL` brake (full linear analog triggers supported on PS5 DualSense / analog controllers; optional right-stick linear pedal & manual sequential shift `L`/`R`)
+   - **Camera / Pause / Popups**: `Y` cycles camera views (customizable), `B` rear view, `+` pauses; press `A` / `B` / `ZR` or tap **OK** to dismiss pre-race Driver Assists dialogs
+   - **In-Game 5-Tab Overlay**: Press **`L + R + -`** anywhere in menus or races; use `L` / `R` to switch tabs:
+     - **`1:CURRENCY`**: live `R$` / Gold / `M$` edit, `M$` daily cap reset, career/race reward multiplier (`1x–100x`), driver level/Fame, max preset (`X`), save (`A`)
+     - **`2:SWITCH`**: language toggle (`EN`/`ZH`), HD Rumble, SixAxis gyro, resolution mode, `GRAPHICS` preset (`Switch Ultra` / `ULTRA+ (EXP)` / `iOS Pro`), live FP16 `SHARPEN (CAS)`, `PLAYER NAME` (`swkbd`), **Archive 14.0.1 Full Unlock toggle** (default OFF), video capture duration, `DISMISS TUTORIAL (UNSTUCK)`, `RESET SAVE` (with auto-backup), and live mounted HD pack status
+     - **`3:CONTROLS`**: manual sequential transmission, right-stick linear pedal, Joy-Con Wheel mode, steering deadzone & curve, and full button remapping
+     - **`4:NEXT GFX`**: live PBR visual studio (look preset, ACES tonemapping, bloom, clearcoat, track surface wet/damp/dry, fake GI, metallic PBR, SSAO, SSR, FXAA 3.11, tire smoke)
+     - **`5:RACE & MODS`**: launch **Custom Cup** (`laps 1–10`, `AI 1–21`, **`starting grid P1–P22`**), **Continuous Hotlap**, or **1-Lap Time Trial** on any stock or AC MOD track with any stock or AC MOD car; rescan mods, toggle telemetry HUD, restart race, or return to main menu
    - **Exiting**: Use the Switch **HOME** button to close normally (`L + R + ZL + ZR + + + -` is emergency exit)
 
-**What the package holds and what it does not** (measured on `v0.27.2` NSP):
+**What the package holds and what it does not** (measured on `v0.40.0` NSP):
 the guest runtime (`libRealRacing3.so`, `libfmodex.so`, `libc++_shared.so`,
-`libNimble.so`), UI fonts, `splash_arakiw.png`, and `.depot` text ARE in
-the package (`36` files over `45,115,260` bytes in RomFS); **the game data (the
-seven base volumes and optional HD vehicle packs) is NOT** — that is yours to build. See [NOTICE.md](NOTICE.md).
+`libNimble.so`), UI & decal fonts (`r3_symbols.ttf`, `r3_decals.ttf`, etc.),
+`splash_arakiw.png`, and `.depot` text ARE in the package (`37` files over
+`45,427,640` bytes in RomFS); **the game data (the seven base volumes, optional
+HD packs, and any user-converted AC mods) is NOT** — that is yours to build.
+See [NOTICE.md](NOTICE.md).
 
-The full procedure -- which files to place, split volumes, small-card option,
-and logs -- is in **[tools/README-hardware-test.md](tools/README-hardware-test.md)**.
+The full procedure — which files to place, split volumes, small-card option,
+and logs — is in **[tools/README-hardware-test.md](tools/README-hardware-test.md)**.
 
 By default **you drive** (`autopilot = 0`). To watch the attract mode drive,
 set `autopilot = 1` in `rr3-gamepad.txt`.
@@ -83,6 +99,7 @@ set `autopilot = 1` in `rr3-gamepad.txt`.
 powershell -File tools\Build-NativeSwitch.ps1              # build (full: guest runtime + RomFS)
 powershell -File tools\Build-NativeSwitch.ps1 -CleanLoader  # build (clean: no EA guest files in RomFS)
 powershell -File .build\gate.ps1                           # build + contract checks
+py tools\build_ac_converter_exe.py                         # build standalone Windows AC2RR3Converter exe
 ```
 
 Requires devkitPro devkitA64 and libnx (plus the `Pack-NativeSwitchNsp.ps1` toolchain when packing an NSP).
@@ -93,64 +110,60 @@ Requires devkitPro devkitA64 and libnx (plus the `Pack-NativeSwitchNsp.ps1` tool
   (`libc++_shared.so`, the OFL Chinese bootstrap face & licence text, and
   `splash_arakiw.png`) into RomFS; guest binaries and game fonts are loaded from
   the SD card.
-- The **default build** stages the guest runtime, interface faces, and `.depot`
-  text into RomFS as well. **The published NSP uses this default build**, because
-  the NSP packager requires `libRealRacing3.so` inside RomFS.
+- The **default build** stages the guest runtime, interface/decal faces, and
+  `.depot` text into RomFS as well. **The published NSP uses this default build**,
+  because the NSP packager requires `libRealRacing3.so` inside RomFS.
 
-**Neither build carries the game data**: the seven data volumes are built by the
-user from their own data pack.
+**Neither build carries the game data**: the seven base data volumes (and any
+optional HD packs or AC mods) are built by the user from their own assets.
 
-## What was fixed recently (`v0.27.2`)
+## What's New (`v0.28.0 → v0.40.0`)
 
-- **Post-race Cloudcell callback stack overflow crash fix (`v0.27.2` hotfix)**: diagnosed real-hardware crash on `ResultsContainer.gui` after finishing a race — `alertPumpWorker` still carried a legacy `16 KiB` (`0x4000`) stack and overflowed by 464 B into the unmapped guard page (`data-abort`) when a deferred guest callback invoked `guestMkdir` → `resolvePathImpl` (whose prologue had grown to `8,272 B` because GCC inlined `applyVolumeFirstAssetOrder`'s 5.5 KiB path buffers). Raised both `kAlertPumpStackSize` and `kJavaSideThreadStackSize` to **`256 KiB` (`0x40000`)** and marked `applyVolumeFirstAssetOrder` `[[gnu::noinline]]`, cutting `resolvePathImpl`'s frame from `8,272 B` to **`2,640 B`** (`0xa50`).
-- **Fresh-career F1 tutorial spotlight (`CALLOUT_F1_GROUP`) softlock fix (`v0.27.2`)**: disassembling `CareerGroupScreen::populate`/`onExit` and `RookieChampionshipManager::ShowSpotlight`/`HideSpotlight` (`0x1384a94`) proved that leaving `CareerGroupScreen` clears all 200 group cards (including the highlighted F1 card) without hiding the global spotlight overlay, leaving `EventMapScreen` permanently dimmed and touch-locked behind the red glove. Implemented a 3-layer fix: (1) suppress Switch `B` (Android Back) while a healthy mandatory tutorial spotlight is active; (2) automatically detect orphaned spotlights / detached targets and invoke `HideSpotlight` + `SetVisible(0)`; (3) add a manual **`DISMISS TUTORIAL (UNSTUCK)`** button in `L + R + -` → `2:SWITCH`.
-- **Real-Switch FPS optimization without sacrificing crisp car liveries (`v0.27.2`)**:
-  - **Eliminated hidden Tegra X1 GPU waste**: `Switch Ultra` keeps player/garage/menu LOD-A + Mip-0 car badges/liveries, HDR, shadows, AO, and PBR water while cutting expensive invisible passes (`CUBE_MAP_DIMENSIONS` `1024→256`, `ENV_MAP_DYNAMIC_BLUR=false`, `RENDER_CARS_IN_CUBEMAP=false`, `CAR_PLANAR_REFLECTION=false`, `DEPTH_OF_FIELD_ALLOWED=false`, `PARTICLE_CAST_SHADOW=false`, smart distant opponent/wheel/driver geometry LODs, and `8x` AF skipping FBO/small textures). `ULTRA+ (EXP)` keeps `4096` livery/`2048` decal, `2048x1536` UI atlas, planar reflections, and `16x` AF while optimizing cubemaps (`1024→512`, dynamic blur & DoF off) and far-distance cubemap/opponent geometry LODs.
-  - **CAS & GL/CPU hot-path speedups**: gated `applyCasSharpenPass` on per-frame `glDrawElements` delta > 0 (eliminating `glCopyTexSubImage2D` + 5-tap pass on pure 2D menu frames) and switched CAS color math to FP16 `mediump`; added inline `gfxTextProbeAnyEnabled()` fast-path across `glVertexAttribPointer`/`glBindBuffer`/`glUseProgram`/`glDrawArrays`; retired `guest_teardown_repair` stack walks once menus/races start; cached `bionicUsleep` load bias and stripped UTF-8 BOM in `rr3-touch.txt`.
-- **Real-hardware clock & 76.8 MHz GPU throttle fix (`v0.27.1`)**: removed all `appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad)` calls and explicitly enforce `ApmCpuBoostMode_Normal` throughout boot, menus, and races. Fixes the issue where `FastLoad` triggered aggressive CPU/EMC boost profiles on OC-patched Switches and throttled GPU down to `76.8 MHz` — especially after `RESET SAVE`, where skipping the main menu straight into the tutorial race previously left `FastLoad` permanently stuck on. Standard stock clocks and full GPU frequency (384 MHz handheld / 768 MHz docked) now apply everywhere, leaving optional OC to the user's `sys-clk`.
+### `v0.40.0` — Real-Time 3D Mirrors, Custom Cup Grid (`P1–P22`) & Full AC Mod Compliance
+- **True real-time 3D rearview mirror reflection pipeline (`guest_view_trace.cpp`, `next_shaders.cpp`, `guest_settings.cpp`, `ac_to_rr3_car.py`)**:
+  - Solved black cubemap faces `1..5` on Switch Mesa/deko3d/Eden by routing off-face cubemap FBO rendering through a 2D proxy FBO + `glCopyTexSubImage2D` blit, added a zero-tint safeguard (`ShaderFamily::CarMirror = 9`) for `mirror.fsh`, and enabled `RENDER_CARS_IN_CUBEMAP=true`.
+  - Upgraded the AC car converter to merge left, right, and center mirror glass into RR3's unconditionally rendered `LOD_A_INT_MIRROR_GLASS_mm_int` slot with pre-compensated optical normals (including Chinese pinyin `jingzi`/`houshi` mesh matching) — live races now reflect track grandstands, sky, and trailing 3D AI race cars in both side and interior mirrors.
+- **Systemic AC car cockpit, stalk & infotainment screen fixes (`tools/ac_to_rr3_car.py`)**:
+  - Rescued side-mirror stalks/bases into the first two guaranteed-rendered cockpit chunks (`<= 2` `_mm_int` chunks across all tested cars) and raised double-sided backing limits on `LOD_A_INT_MIRROR_LEFT/RIGHT_mm_ext` so painted outer mirror housings never render hollow or vanish.
+  - Added `_repair_partial_black_screen_holes()` to automatically patch pure-black CSP Lua holes on OEM infotainment displays and 1024px priority UV-panel packing so both instrument clusters and center screens stay sharp and uncropped.
+- **Strict Switch compliance & 2D skeleton circuit extraction for AC tracks (`tools/ac_to_rr3_track.py`, `tools/rr3_m3g_io.py`)**:
+  - Enforced strict Switch hardware budgets across converted tracks (`<= 610k` verts, `<= 240` textures via opaque + Pass-3 4×4 RGBA alpha atlas packing, `<= 1150` chunks, `<= 2.4 MB` PVS with dynamic `build_pvs_v2` byte-budgeting, zero stretched road/terrain triangles, and automatic 22-car `gridPosition` completion).
+  - Added a 2D morphological thinning skeleton (`_zhang_suen_thin`) + longest-cycle circuit loop extractor + degenerate zero-dummy rejection so tracks lacking valid `fast_lane.ai` splines recover their exact real-world loop length instead of falling back to synthetic circles.
+- **Custom Cup Race Mode with selectable Starting Grid Position `P1–P22` (`timetrial_mode.cpp`, `multi_dso_linker.cpp`, `guest_currency.cpp`)**:
+  - Upgraded `L + R + -` Tab 5 to **`5:RACE & MODS`**, adding **Custom Cup (`mode=2`)** alongside Continuous Hotlap and 1-Lap Time Trial, with configurable Laps (`1/2/3/5/8/10`), AI Opponents (`1–21`), and **Starting Grid Position (`P1` Pole through `P22`)**, persisted in `rr3-switch.conf`.
+  - Installed pre-seal vtable hooks on `RuleSet_StandardGrid` (`0x1EA6DA0`/`0x1EA6DA8`) and `RuleSet_MachineLearningGrid` (`0x1E48418`/`0x1E48420`) directly before RELRO sealing in `multi_dso_linker.cpp` (working cleanly across NSP `CodeMemory`, NRO `ModuleCode`, and emulator heap paths), aligning physical grid placement, `RaceStandings`, and RR3's live position HUD.
 
-- **Switch ceiling-maxed graphics overhaul (fixed `CAR_LOD_MAPPING` thresholds, live AMD CAS sharpening, and optional 547-car AI super-res texture mount)**:
-  - **Fixed inverted `CAR_LOD_MAPPING_*` LOD thresholds**: disassembling `CarLodMapping::evaluate` (`0x117858c`) proved the guest picks the first entry with `round(screenCoverage * 10000) >= threshold` (**lower threshold = higher quality; `0` = permanently locked LOD `A` / Mip `0`**). `Switch Ultra` now unlocks `CAR_LOD_MAPPING_GARAGE` (`A, 6`), high-res opponent mipmaps (`A, 200`), and host **`16x` AF + trilinear filtering**; `ULTRA+ (EXP)` locks all 10 `CAR_LOD_MAPPING_*` tables to **`A, 0`**, raises `CUSTOMISATION_LIVERY_TEXTURE_SIZE=4096`, `CUSTOMISATION_DECAL_TEXTURE_SIZE=2048`, `MIPMAP_BIAS=-2.5`, `PIXEL_THRESHOLD_NORMAL=1`, and `PROP_MIN_COVERAGE=0.0001`.
-  - **Live AMD FidelityFX CAS (5-tap Contrast-Adaptive Sharpening in core GLES2)**: added `cas_sharpen.cpp` with full GL state save/restore right before overlay composition and `eglSwapBuffers`, controlled live via `2:SWITCH` row 7 **`SHARPEN (CAS)`** (`OFF` / `LOW (CAS)` / `HIGH (CAS)`, default `LOW`, persisted to `cas_sharpen=` in `rr3-switch.conf`).
-  - **Optional split-volume HD vehicle texture override (`rr3hd:` / `rr3hd0:` / `rr3hd1:` / `rr3hd2:`) + 547-car upscaler script**: `guest_filesystem.cpp` auto-mounts optional `< 2 GiB` RomFS overrides (`hd-vehicles-1.romfs` + `hd-vehicles-2.romfs`, plus single `hd-vehicles.romfs` or loose `data/hd-vehicles/`) exclusively for `files/.depot/vehicles/*.dxt.dds.z` with zero MD5 mismatch and zero SD overhead (`tools/build_hd_vehicles_romfs.py` builds 2K DXT1 liveries, 1K/2K DXT5 alpha badges, 1K wheels, and 2K interiors with full Fant mipmap chains); `2:SWITCH` displays a green `HD CAR TEXTURE PACK: ACTIVE (rr3hd)` status line when mounted.
-- **One-click Save Reset (`RESET SAVE`) & deep-I/O stack guard crash fix (`v0.26.0`)**: keeps two-step confirmed **`RESET SAVE (NEW GAME + BACKUP)`** at the bottom of `2:SWITCH` (auto-backing up `doc/` and `.depot/*.bak` to `/switch/rr3-native-rehost/save/reset-backup/` with write-lock protection) and the `256 KiB` minimum guest pthread stack (`kHostMinimumStackSize`) with `96 B` `resolvePath` stack frame.
-- **Signature "Switch Ultra" preset & custom profile name (`v0.24.0`)**: builds
-  on desktop `SimRigTV.plist` + all `190` `AAA-SimRigTV-MaxEffects.feats`
-  shader features + iOS Pro HDR/planar/AO/shadow lighting, unlocks native
-  `1920x1080` docked rendering, adds live UTF-8 `player_name=` editing via
-  native `swkbd`, and ships the custom Switch Home icon.
-- **FMODEx audio mixer + streaming MP3 (`minimp3`) -> Horizon `audout`**:
-  added WAV mixing and streaming MP3 playback outputting 48 kHz stereo Int16 PCM
-  via `0x1000`-aligned `audout` buffers, with automatic suspend/mute on sleep or HOME.
-- **Simplified Chinese UI, HUD icons & garage performance bars**: fixed JNI
-  fake-object refcounting and `GlyphVector` state recycling, added UTF-16
-  `GetStringLength`/`GetStringChars` JNI slots, loaded Horizon shared CJK fonts
-  plus the genuine `125,764`-byte `r3_symbols.ttf`, and unlocked the guest's menu
-  `usleep` throttle at `0x12af100`.
-- **Sub-second boot splash, warm-boot cache & stutter cleanup**: `presentEarlyBootSplash()`
-  renders `romfs:/ui/splash_arakiw.png` (`< 1 s`), pre-merges local updates with
-  warm-boot stamps and `stat` caches, distributes worker pthreads across CPU cores,
-  and adds the `L + R + -` currency & Switch hardware settings overlay.
+### `v0.33.0 – v0.39.0` — AC → RR3 Mod Pipeline, Standalone Time Trial & Visual Realism
+- **Assetto Corsa → RR3 Switch Mod Converter (`tools/ac_mod_converter.py`, `AC2RR3Converter-v0.40.0.exe`)**: full GUI + CLI converter for `.kn5` cars (with authorized CSP decryption via `ac_kn5_csp.py`, `data.acd` physics bridge, `skins/`, clearcoat `_mask` channel calibration, outward-normal optical glass & visible interior, Stock Silvia S15-matched natural cockpit FOV without fisheye or clipped door cards) and `.kn5` tracks (UV-preserving decimation, whole-tree billboard thinning, major architecture/grandstand protection, seamless 1024px asphalt & mountain rock detail, `.fmc` collision mesh & `shadows.bin` v2).
+- **Zero-restart Mod Overlay & Standalone Time Trial (`mod_manager.cpp`, `timetrial_mode.cpp`)**: VFS-level mod overlay (`mods/cars/` & `mods/tracks/`) prioritized before HD RomFS packs, real-time AC car performance bridging (`topSpeed`, `accel`, `brake`, `grip`), and standalone Time Trial with 3-sector telemetry HUD and JSON PB records.
+
+### `v0.28.0 – v0.32.0` — Next PBR Visual Studio, Archive 14.0.1, HD Tracks/Models & Controls
+- **Real Racing Next PBR Visual Studio (`4:NEXT GFX`, `next_shaders.cpp`)**: calibrated GT7-inspired clearcoat & metallic flake reflections, zero-haze Fresnel glass, high-contrast road shading (removing blue sky veil tint), PCF soft shadows, enhanced tire smoke particles (`guest_particles.cpp`), and built-in FXAA 3.11 ahead of FP16 CAS.
+- **Photo Mode, Decal, Camera & Stability Fixes**: fixed Photo Mode 4-pass Depth of Field (`ShaderFamily::PhotoDof`) and two-finger pan gesture, fixed custom vinyl decal mojibake and missing car-body rendering (`r3_decals.ttf`), fixed Porsche 911 GT3 RS bumper camera clipping, and added optional user-built HD track (`hd-tracks.romfs`) & HD vehicle model (`hd-models-1/2.romfs`) hot-mount pipelines.
+- **Real Racing Archive 14.0.1 & Progression Control (`rra_260815_patches.hpp`)**: curated 20 always-on engine/QoL patches (12-element optical lens flare, MSAA pairing, delisted NASCAR/Daytona expiry clears, free offline Store IAP, vinyl cap `50 → 2333`) plus an optional 29-patch **Full Unlock** toggle in `2:SWITCH` (default OFF so players can choose linear career progression or instant full garage).
+- **Controls, PS5 Analog Triggers & Video Capture (`guest_input.cpp`, `switch_recorder.cpp`)**: added PS5 DualSense linear analog throttle/brake recognition, full custom keymap (`3:CONTROLS`), SimRig/eSports manual sequential transmission, right-stick linear pedal, Joy-Con Wheel orientation, career reward multipliers (`1x–100x`), bilingual EN/ZH overlay, native 30s Album capture, and extended SD MKV recording via `grc:d`.
 
 <details>
-<summary>Verification & build measurements for v0.27.2</summary>
+<summary>Earlier milestone highlights (`v0.23.1 – v0.27.2`)</summary>
 
-- **NSP & RomFS verification** (`tools/verify-nsp-romfs.py`): `rr3-native-rehost.nsp`
-  is `50,907,352` bytes (SHA256 `4A05E0B51BD6415C...`); Program NCA section 1 holds a `45,118,396`-byte RomFS
-  image with **`36` files / `45,115,260` bytes**, matching `native-switch/romfs/`
-  byte-for-byte.
-- **Host & contract test suite** (`native-switch/tests/test_*.py` + C++ host tests): **73 / 73 passed (0 failed)**,
-  covering `kAlertPumpStackSize`/`kJavaSideThreadStackSize` `256 KiB` stack safety & `applyVolumeFirstAssetOrder` `noinline`, `CALLOUT_F1_GROUP` 3-layer tutorial guard, `USE_PAUSE_BLUR=true` track-HDR regression guard, `A, 0` LOD overrides, dual-tier `8x`/`16x` AF/trilinear, `cas_sharpen=` config roundtrip,
-  split `hd-vehicles-1.romfs`/`hd-vehicles-2.romfs` mounts, `RESET SAVE` auto-backup & write-lock,
-  `Switch Ultra` / `ULTRA+ (EXP)` / `iOS Pro` profile & 190-feature `.feats` composition,
-  `kHostMinimumStackSize`, `player_name`, `switch_platform`, `guest_currency`, and audio/stutter gates.
-- **Cloudcell JNI symbols & stack frames** (`tools/check-cc-symbols.py` + `objdump`): **38 resolved, 16 known-absent, 0 unexpected**; `resolvePath` = `96 B`, `resolvePathImpl` = `2,640 B` (`0xa50`), `tryWriteHdVehicleTexturePath` = `96 B`.
-- **Live Eden 1080p `v0.27.2` full 547-car split HD pack + `ULTRA+ (EXP)` + `CAS HIGH` verification**:
-  mounted both `< 2 GiB` volumes `hd-vehicles-1.romfs` (`1,965,275,108` B, `rr3hd0:` `rc=0x00000000`)
-  and `hd-vehicles-2.romfs` (`1,788,129,372` B, `rr3hd1:` `rc=0x00000000`), verified `fsTest=1fff`,
-  `gfx-exp-aniso` `applied=16.0`, zero MD5 errors, zero crashes, pixel-locked 60fps 4-car F1/Safety Photo Mode +
-  Laguna Seca 2021 Porsche 911 GT3 on-track exterior & cockpit HDR rendering, and visually verified the
-  11-row `2:SWITCH` menu with golden `DISMISS TUTORIAL (UNSTUCK)` and green `HD CAR TEXTURE PACK: ACTIVE (rr3hd)` banner.
+- **`v0.27.2`**: Fixed post-race Cloudcell callback stack overflow (`alertPumpWorker` & `kJavaSideThreadStackSize` raised to `256 KiB`, `applyVolumeFirstAssetOrder` marked `[[gnu::noinline]]`); 3-layer F1 tutorial spotlight (`CALLOUT_F1_GROUP`) softlock fix; Tegra X1 FPS optimization & 3D-only FP16 AMD FidelityFX CAS; removed `ApmCpuBoostMode_FastLoad` to prevent `76.8 MHz` GPU lock on OC-patched Switches; fixed inverted `CAR_LOD_MAPPING_*` thresholds (`0` = locked `A / Mip 0`) and added optional 547-car `hd-vehicles-*.romfs` mounting.
+- **`v0.26.0`**: Added two-step confirmed one-click `RESET SAVE (NEW GAME + BACKUP)` in `2:SWITCH` with write-lock protection and `256 KiB` minimum guest pthread stack.
+- **`v0.24.0`**: Signature `Switch Ultra` preset (`SimRigTV.plist` + all 190 `AAA-SimRigTV-MaxEffects.feats` shader features + native docked `1080p`), live UTF-8 `player_name=` editing via `swkbd`, and custom Switch Home icon.
+- **`v0.23.1`**: FMODEx WAV + streaming `minimp3` audio mixer outputting 48 kHz stereo Int16 PCM via Horizon `audout`; Simplified Chinese UI/HUD icon font fixes (`r3_symbols.ttf`); sub-second `splash_arakiw.png` early boot splash & initial `L + R + -` overlay.
+
+</details>
+
+<details>
+<summary>Verification & build measurements for v0.40.0</summary>
+
+- **NSP & RomFS verification** (`tools/verify-nsp-romfs.py`): `rr3-native-rehost.nsp` is `51,402,456` bytes (`SHA256: F47D7E855C22C9A7...`); Program NCA (`300e4eecb2605a6b1ab1f86f4f093e38.nca`, `51,231,232` B) section 1 holds a `45,430,828`-byte RomFS image with **`37` files / `45,427,640` bytes**, matching `native-switch/romfs/` byte-for-byte.
+- **App-only NRO/NSP archive**: `rr3-switch-app-20261213-v0.40.0.zip` (`100,136,442` bytes; `rr3-native-rehost.nro` = `56,405,991` B, `SHA256: 39085631CBC75164...`).
+- **Standalone Windows AC converter**: `AC2RR3Converter-v0.40.0.exe` (`39,286,962` bytes / `37.47 MiB`, `SHA256: E51E36CF...5D1183D`; CLI `list-donors` smoke test exit code `0`).
+- **Host & contract test suite** (`native-switch/tests/test_*.py` + compiled C++ shader/settings/audio self-tests): **`86 / 86` passed (0 failed)** — including `test_release_artifact.py` (`NRO/NACP 0.40.0`), `test_dashboard_contract.py`, `test_timetrial_mode_contract.py` (Custom Cup + pre-seal grid hook), `test_next_visuals_contract.py` (real RR3 GLSL dump verification including `ShaderFamily::CarMirror` and `PhotoDof`), `test_ac_mod_converter.py` (9/9 unit tests covering real-time `car_mirror`, pinyin mirror matching, screen black-hole repair, and track compliance), `test_rra_260815_patches_contract.py`, `test_decal_render_contract.py`, and `test_photomode_dof_contract.py`.
+- **Cloudcell JNI symbols** (`tools/check-cc-symbols.py`): **38 resolved, 16 known-absent, 0 unexpected**.
+- **Live 1080p Eden `v0.40.0` verification**:
+  - Verified `preseal-custom-grid-hook patched=4` and live Custom Cup grid placement (`P1/12` Shanghai NFS, `P4/12` Macau Guia with 3 starting lights + 3 AI ahead + 2 trailing AI cars reflected inside the left mirror, `P8/16` Shanghai F1 and stock Brands Hatch Indy).
+  - Visually inspected real-time 3D left & center rearview mirrors, solid mirror stalks & housings, zero-black-hole HyperOS & 1024px uncropped dual OEM displays, and full compliance across all **48/48** audited AC tracks (`0` budget/spline violations, `22` grid slots each) and **38/38** upgraded AC cars (`0` errors, `<= 2` cockpit `_mm_int` chunks).
 - Earlier hardware crash, condition-variable, pursuit, and texture logs remain documented in [docs/OPEN-ISSUES.md](docs/OPEN-ISSUES.md).
 
 </details>
@@ -159,12 +172,12 @@ user from their own data pack.
 
 ```
 native-switch/          the native port (libnx + Mesa)
-  source/               C++ sources
+  source/               C++ sources (loader, GLES/Next PBR, audio, input, mods, Custom Race/TT)
   include/              headers
-  tests/                contract tests (host self-tests + Python)
+  tests/                contract tests (host self-tests + 86 Python suites)
   card/                 the control scripts that ship on the card
-tools/                  build and deployment scripts, the device guide
-docs/                  documentation (see below)
+tools/                  build/deploy scripts, AC -> RR3 converter, HD pack builders, device guide
+docs/                   documentation (see below)
 reverse/                reverse-engineering material (not a release artefact)
 dist/                   packaged deliverables (not committed)
 ```
@@ -175,6 +188,8 @@ dist/                   packaged deliverables (not committed)
 |---|---|
 | [docs/OPEN-ISSUES.md](docs/OPEN-ISSUES.md) | **the main handoff**: located issues, measured numbers, open items |
 | [docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md) | the feature matrix |
+| [docs/KN5_CSP_TO_RR3_MOD.md](docs/KN5_CSP_TO_RR3_MOD.md) | Assetto Corsa `.kn5` / CSP → RR3 Switch MOD converter technical guide |
+| [docs/CONTROLLER-ON-PC.md](docs/CONTROLLER-ON-PC.md) | controller setup guide for PC emulator testing |
 | [tools/README-hardware-test.md](tools/README-hardware-test.md) | the device install and verification guide (Chinese) |
 | [PORT_PROGRESS.md](PORT_PROGRESS.md) | the round-by-round timeline |
 | [REVERSE_ENGINEERING.md](REVERSE_ENGINEERING.md) | method and results of the reverse engineering |
@@ -187,14 +202,15 @@ third-party components and their terms are listed in [NOTICE.md](NOTICE.md).
 The game itself is © Electronic Arts; the repository contains none of its
 content. **The published NSP carries the guest runtime** (`libRealRacing3.so`
 and the rest, taken by the user from their own copy of the application) **and
-not the game data** -- the seven data volumes are built by the user from their
-own data pack. See [NOTICE.md](NOTICE.md).
+not the game data** — the seven base data volumes, optional HD packs, and any
+user-converted AC mods are built by the user from their own assets. See
+[NOTICE.md](NOTICE.md).
 
 ## Contributors
 
 - **[ArakiW](https://github.com/ArakiW)** — Project creator & maintainer
 - **Claude** (`@claude`) — Early reverse engineering, frame-loop & shim integration
-- **Antigravity / Gemini** (Google DeepMind, `@gemini-code-assist`) — `v0.23.1–v0.27.2` audio backend, boot splash, Switch Ultra / ULTRA+ ceiling graphics (LOD fix, 3D-only FP16 AMD CAS sharpening, 547-car AI super-res mount), real-Switch FPS optimization, 3-layer F1 tutorial softlock fix, stock-clock & stack overflow fix, one-click save reset, custom profile name, controls & currency overlay, icon/showcase assets & release maintenance
+- **Antigravity / Gemini** (Google DeepMind, `@gemini-code-assist`) — `v0.23.1–v0.40.0` audio backend, boot splash, Switch Ultra / ULTRA+ & Next PBR Visual Studio, real-time 3D rearview mirror cubemap pipeline, Custom Cup race mode (`P1–P22` pre-seal grid hooks) & Standalone Time Trial, AC → RR3 car/track MOD converter & hot-loader, Archive 14.0.1 patches, PS5 analog triggers / manual shift / video recording, Photo Mode DOF & decal fixes, hardware optimizations & release maintenance
 
 ## Acknowledgements
 

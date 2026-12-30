@@ -149,9 +149,9 @@ def main() -> None:
     for forbidden in ('std::', 'malloc(', 'free(', 'fopen(', 'snprintf(', 'completeGuardedAction'):
         assert forbidden not in handler, forbidden
     assert 'svcExitProcess();' in handler
-    assert 'fsFileWrite(&g_crashFile, 0, g_crashText, g_crashLength, FsWriteOption_Flush)' in handler
+    assert 'fsFileWrite(&out, 0, g_crashText, g_crashLength, FsWriteOption_Flush)' in handler
     assert '__nx_exception_stack[0x10000]' in recovery
-    assert 'fsFsCreateFile(sd, path, 0, 0)' in recovery
+    assert 'fsFsCreateFile(sd, g_crashFilePath, 0, 0)' in recovery
     for api, phase, stage in (('CreateShader', 'create-shader', 38),
                               ('ShaderSource', 'shader-source', 40),
                               ('CompileShader', 'compile-shader', 42),
@@ -174,7 +174,7 @@ def main() -> None:
     libcxx = (root / 'source' / 'libcxx_shims.cpp').read_text(encoding='utf-8')
     assert 'thread_local char gAbortMessage[1024]' in libcxx
     assert 'gAbortMessage[sizeof(gAbortMessage) - 1] = ' in libcxx
-    assert 'fsFileWrite(&g_crashFile, 0, text, size, FsWriteOption_Flush)' in terminal
+    assert 'fsFileWrite(&out, 0, text, size, FsWriteOption_Flush)' in terminal
     ordered(view_probe, ('probe.renderReturned = true;', '"onViewRenderJNI-return", 46',
                          '"view-gl-finish-enter", 47', 'glFinish();', '"view-gl-finish-return", 48',
                          '"view-swap-enter", 49', 'probe.swapped = eglSwapBuffers',

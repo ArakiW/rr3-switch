@@ -33,7 +33,7 @@
 
              NOTE: an XML comment may not contain a double hyphen, which is
              why this block is worded around it. -->
-        <ApplicationId>0x0100ac50f00d8001</ApplicationId>
+        <ApplicationId>0x0100ac50f00d8000</ApplicationId>
         <ProgramIndex>0</ProgramIndex>
         <MainThreadStackSize>0x100000</MainThreadStackSize>
         <Is64BitInstruction>True</Is64BitInstruction>
@@ -53,11 +53,11 @@
             <Language>AmericanEnglish</Language>
             <IconPath>@SDK_SAMPLE_ICON@</IconPath>
         </Icon>
-        <DisplayVersion>0.27.2</DisplayVersion>
+        <DisplayVersion>0.88.0</DisplayVersion>
         <StartupUserAccount>None</StartupUserAccount>
         <UserAccountSwitchLock>Disable</UserAccountSwitchLock>
         <Screenshot>Allow</Screenshot>
-        <VideoCapture>Disable</VideoCapture>
+        <VideoCapture>Manual</VideoCapture>
         <SupportedLanguage>AmericanEnglish</SupportedLanguage>
         <Rating>
             <Organization>ESRB</Organization>

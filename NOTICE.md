@@ -38,6 +38,18 @@ If any of those adapter files is ever replaced by a straight copy from
 no longer be accurate. That would have to be fixed by re-deriving the
 interface, not by re-licensing the repository.
 
+## CSP key material (`tools/csp_key_table.json`)
+
+`tools/csp_key_table.json` maps CSP key ids to the 32-byte key matrices that
+Custom Shaders Patch uses to decrypt protected Assetto Corsa `.kn5` assets.
+The key data itself was published by the **Kn5Decrypt** project
+(<https://github.com/SeizureSaladd/Kn5Decrypt>, **GPL-3.0**), which extracted it
+from CSP.
+
+Only the key data is taken from that project. The decryption logic in
+`tools/ac_kn5_csp.py` is an independent implementation written for this
+project; no Kn5Decrypt code is copied, linked, or vendored.
+
 ## Game data
 
 No Real Racing 3 code, assets, or data are committed to this repository. The

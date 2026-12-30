@@ -5,7 +5,9 @@
 #include "rr3/guest_filesystem.hpp"
 #include "rr3/guest_frame_probe.hpp"
 #include "rr3/guest_teardown_repair.hpp"
+#include "rr3/live_dash_hud.hpp"
 #include "rr3/recovery_guard.hpp"
+#include "rr3/timetrial_mode.hpp"
 
 #include <EGL/egl.h>
 #include <switch.h>
@@ -50,6 +52,42 @@ unsigned int g_vectorGrowth240Calls = 0;
 unsigned int g_vectorStorage40Calls = 0;
 bool g_postStage30MemcpyReturned = false;
 bool g_postStage30FreeTraced = false;
+// Unconditional tracker for currently bound 2D texture (used by live_dash_hud
+// even when g_glStatsEnabled is false).
+GLuint g_liveBound2DTex = 0;
+GLuint g_liveGuestProgram = 0;
+GLuint g_lastActiveDrawFbo = 0;
+uint32_t g_liveViewportW = 0;
+uint32_t g_liveViewportH = 0;
+bool g_captureSceneDepth = false;
+bool g_captureCockpitMask = false;
+bool g_sceneCaptureArmed = false;
+GLuint g_sceneCaptureFbo = 0;
+int g_sceneCaptureW = 0;
+int g_sceneCaptureH = 0;
+unsigned g_sceneCarDraws = 0;
+unsigned g_sceneInteriorDraws = 0;
+unsigned g_sceneWorldDraws = 0;
+unsigned g_sceneGeneric3dDraws = 0;
+bool g_sceneCockpitBlitted = false;
+bool g_sceneCockpitExtMerged = false;
+bool g_sceneFinalBlitted = false;
+GLuint g_liveDepthFbo = 0;
+GLuint g_liveDepthTex = 0;
+int g_liveDepthW = 0;
+int g_liveDepthH = 0;
+GLuint g_cockpitDepthFbo = 0;
+GLuint g_cockpitDepthTex = 0;
+int g_cockpitDepthW = 0;
+int g_cockpitDepthH = 0;
+GLuint g_cockpitMaskProg = 0;
+GLuint g_cockpitMaskVbo = 0;
+GLint g_cockpitMaskLocZ = -1;
+GLint g_cockpitMaskLocA = -1;
+GLuint g_cockpitMergeProg = 0;
+GLint g_cockpitMergeLocTex = -1;
+bool g_loggedSceneDepthBlit = false;
+bool g_loggedCockpitDepthBlit = false;
 
 // ---------------------------------------------------------------------------
 // Deallocation-sequence observer.
@@ -402,7 +440,10 @@ void noteGlCallWithoutContext(const char* fn, uintptr_t callerPc) {
         return;
     }
     // The check has to be cheap: it runs on every traced GL call.
+    // When eglMakeCurrent moves the context to a worker render thread, latch
+    // the new owner handle so subsequent calls take the fast path above.
     if (::eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        g_glContextOwnerHandle.store(s_selfHandle, std::memory_order_relaxed);
         return;
     }
     s_inObserver = true;
@@ -460,6 +501,10 @@ uint32_t guestViewGlNoContextCount() {
 
 uint32_t guestViewGlNoContextRecorded() {
     return g_glNoContextRecorded.load(std::memory_order_relaxed);
+}
+
+void guestViewSetGlContextOwner(uint32_t threadHandle) {
+    g_glContextOwnerHandle.store(threadHandle, std::memory_order_relaxed);
 }
 
 void hostDrawMagentaQuad() {
@@ -527,6 +572,8 @@ static void reportGlFailure(const char* tag, unsigned long long ordinal,
     }
 }
 
+static Mutex g_progCacheMutex = 0;
+
 struct TrackedShaderEntry {
     GLuint shader;
     GLuint program;
@@ -534,24 +581,31 @@ struct TrackedShaderEntry {
     uint64_t srcHash;
     uint32_t srcLen;
 };
-constexpr size_t kMaxTrackedShaders = 2048;
+constexpr size_t kMaxTrackedShaders = 8192;
 static TrackedShaderEntry g_trackedShaders[kMaxTrackedShaders]{};
 static size_t g_trackedShaderCount = 0;
+static size_t g_trackedShaderEvictCursor = 0;
 
 static void recordShaderCreated(GLuint shader, GLenum type) {
     if (shader == 0) return;
+    mutexLock(&g_progCacheMutex);
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
             g_trackedShaders[i].program = 0;
             g_trackedShaders[i].type = type;
             g_trackedShaders[i].srcHash = 0;
             g_trackedShaders[i].srcLen = 0;
+            mutexUnlock(&g_progCacheMutex);
             return;
         }
     }
     if (g_trackedShaderCount < kMaxTrackedShaders) {
         g_trackedShaders[g_trackedShaderCount++] = {shader, 0, type, 0, 0};
+    } else {
+        const size_t slot = g_trackedShaderEvictCursor++ % kMaxTrackedShaders;
+        g_trackedShaders[slot] = {shader, 0, type, 0, 0};
     }
+    mutexUnlock(&g_progCacheMutex);
 }
 
 static void recordShaderSourceHash(GLuint shader, GLsizei count,
@@ -578,18 +632,25 @@ static void recordShaderSourceHash(GLuint shader, GLsizei count,
         total += static_cast<uint32_t>(len);
     }
     if (h == 0) h = 1;
+    mutexLock(&g_progCacheMutex);
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
             g_trackedShaders[i].srcHash = h;
             g_trackedShaders[i].srcLen = total;
+            mutexUnlock(&g_progCacheMutex);
             return;
         }
     }
     if (g_trackedShaderCount < kMaxTrackedShaders) {
         g_trackedShaders[g_trackedShaderCount++] = {shader, 0, 0, h, total};
+    } else {
+        const size_t slot = g_trackedShaderEvictCursor++ % kMaxTrackedShaders;
+        g_trackedShaders[slot] = {shader, 0, 0, h, total};
     }
+    mutexUnlock(&g_progCacheMutex);
 }
 
+// Caller must hold g_progCacheMutex.
 static const TrackedShaderEntry* findTrackedShader(GLuint shader) {
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
@@ -599,7 +660,7 @@ static const TrackedShaderEntry* findTrackedShader(GLuint shader) {
     return nullptr;
 }
 
-static void recordShaderAttached(GLuint program, GLuint shader) {
+static void recordShaderAttachedLocked(GLuint program, GLuint shader) {
     if (shader == 0) return;
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
@@ -609,16 +670,43 @@ static void recordShaderAttached(GLuint program, GLuint shader) {
     }
     if (g_trackedShaderCount < kMaxTrackedShaders) {
         g_trackedShaders[g_trackedShaderCount++] = {shader, program, 0, 0, 0};
+    } else {
+        const size_t slot = g_trackedShaderEvictCursor++ % kMaxTrackedShaders;
+        g_trackedShaders[slot] = {shader, program, 0, 0, 0};
+    }
+}
+
+static void removeTrackedShaderLocked(GLuint shader) {
+    if (shader == 0) return;
+    for (size_t i = 0; i < g_trackedShaderCount; ++i) {
+        if (g_trackedShaders[i].shader == shader) {
+            g_trackedShaders[i] = g_trackedShaders[g_trackedShaderCount - 1];
+            --g_trackedShaderCount;
+            return;
+        }
+    }
+}
+
+static void clearProgramFromTrackedShadersLocked(GLuint program) {
+    if (program == 0) return;
+    for (size_t i = 0; i < g_trackedShaderCount; ++i) {
+        if (g_trackedShaders[i].program == program) {
+            g_trackedShaders[i].program = 0;
+        }
     }
 }
 
 static GLuint findProgramForShader(GLuint shader) {
+    mutexLock(&g_progCacheMutex);
+    GLuint prog = 0;
     for (size_t i = 0; i < g_trackedShaderCount; ++i) {
         if (g_trackedShaders[i].shader == shader) {
-            return g_trackedShaders[i].program;
+            prog = g_trackedShaders[i].program;
+            break;
         }
     }
-    return 0;
+    mutexUnlock(&g_progCacheMutex);
+    return prog;
 }
 
 // ---------------------------------------------------------------------------
@@ -663,7 +751,7 @@ struct TrackedProgramEntry {
     bool uncacheable{};
 };
 
-constexpr size_t kMaxTrackedPrograms = 2048;
+constexpr size_t kMaxTrackedPrograms = 4096;
 TrackedProgramEntry g_trackedPrograms[kMaxTrackedPrograms]{};
 size_t g_trackedProgramCount = 0;
 
@@ -693,7 +781,6 @@ struct ProgramBinaryCacheState {
 };
 
 ProgramBinaryCacheState g_progCache{};
-Mutex g_progCacheMutex = 0;
 std::atomic<bool> g_progCacheUnsupported{false};
 
 uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t len) {
@@ -1042,6 +1129,7 @@ struct GuestTextureSize {
 constexpr size_t kMaxGuestTextures = 64;
 GuestTextureSize g_guestTextures[kMaxGuestTextures];
 size_t g_guestTextureCount = 0;
+size_t g_guestTextureEvict = 0;
 
 struct GuestFramebufferAttachment {
     uint32_t fbo;
@@ -1050,8 +1138,10 @@ struct GuestFramebufferAttachment {
 constexpr size_t kMaxGuestAttachments = 32;
 GuestFramebufferAttachment g_guestAttachments[kMaxGuestAttachments];
 size_t g_guestAttachmentCount = 0;
+size_t g_guestAttachmentEvict = 0;
 
 void guestRememberTextureSize(uint32_t id, uint32_t width, uint32_t height) {
+    if (id == 0) return;
     for (size_t i = 0; i < g_guestTextureCount; ++i) {
         if (g_guestTextures[i].id == id) {
             g_guestTextures[i].width = width;
@@ -1064,10 +1154,25 @@ void guestRememberTextureSize(uint32_t id, uint32_t width, uint32_t height) {
         g_guestTextures[g_guestTextureCount].width = width;
         g_guestTextures[g_guestTextureCount].height = height;
         g_guestTextureCount += 1;
+    } else {
+        const size_t slot = g_guestTextureEvict++ % kMaxGuestTextures;
+        g_guestTextures[slot] = {id, width, height};
+    }
+}
+
+void guestForgetTextureSize(uint32_t id) {
+    if (id == 0) return;
+    for (size_t i = 0; i < g_guestTextureCount; ++i) {
+        if (g_guestTextures[i].id == id) {
+            g_guestTextures[i] = g_guestTextures[g_guestTextureCount - 1];
+            --g_guestTextureCount;
+            return;
+        }
     }
 }
 
 void guestRememberAttachment(uint32_t fbo, uint32_t texture) {
+    if (fbo == 0) return;
     for (size_t i = 0; i < g_guestAttachmentCount; ++i) {
         if (g_guestAttachments[i].fbo == fbo) {
             g_guestAttachments[i].texture = texture;
@@ -1078,6 +1183,20 @@ void guestRememberAttachment(uint32_t fbo, uint32_t texture) {
         g_guestAttachments[g_guestAttachmentCount].fbo = fbo;
         g_guestAttachments[g_guestAttachmentCount].texture = texture;
         g_guestAttachmentCount += 1;
+    } else {
+        const size_t slot = g_guestAttachmentEvict++ % kMaxGuestAttachments;
+        g_guestAttachments[slot] = {fbo, texture};
+    }
+}
+
+void guestForgetAttachment(uint32_t fbo) {
+    if (fbo == 0) return;
+    for (size_t i = 0; i < g_guestAttachmentCount; ++i) {
+        if (g_guestAttachments[i].fbo == fbo) {
+            g_guestAttachments[i] = g_guestAttachments[g_guestAttachmentCount - 1];
+            --g_guestAttachmentCount;
+            return;
+        }
     }
 }
 
@@ -1448,23 +1567,37 @@ GLuint guestViewTracedGlCreateProgram() {
 void guestViewTracedGlDeleteProgram(GLuint program) {
     noteGlCallWithoutContext("glDeleteProgram",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    if (program != 0 && !g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+    if (program != 0) {
         mutexLock(&g_progCacheMutex);
-        removeTrackedProgram(program);
+        clearProgramFromTrackedShadersLocked(program);
+        if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
+            removeTrackedProgram(program);
+        }
         mutexUnlock(&g_progCacheMutex);
     }
     ::glDeleteProgram(program);
 }
 
+void guestViewTracedGlDeleteShader(GLuint shader) {
+    noteGlCallWithoutContext("glDeleteShader",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (shader != 0) {
+        mutexLock(&g_progCacheMutex);
+        removeTrackedShaderLocked(shader);
+        mutexUnlock(&g_progCacheMutex);
+    }
+    ::glDeleteShader(shader);
+}
+
 void guestViewTracedGlAttachShader(GLuint program, GLuint shader) {
     noteGlCallWithoutContext("glAttachShader",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    recordShaderAttached(program, shader);
+    mutexLock(&g_progCacheMutex);
+    recordShaderAttachedLocked(program, shader);
     if (!g_progCacheUnsupported.load(std::memory_order_relaxed)) {
-        mutexLock(&g_progCacheMutex);
         trackProgramAttach(program, shader);
-        mutexUnlock(&g_progCacheMutex);
     }
+    mutexUnlock(&g_progCacheMutex);
     ::glAttachShader(program, shader);
 }
 
@@ -1813,11 +1946,68 @@ void resetGuestViewGlStats() {
     g_glStats = {};
 }
 
+static bool blitSceneDepthFromFbo(GLuint srcFbo, GLuint& dstFbo, GLuint& dstTex,
+                                  int& dstW, int& dstH, int wantW, int wantH,
+                                  const char* tag, bool& loggedFlag);
+static bool captureCockpitAlphaMaskFromFbo(GLuint srcFbo, int wantW, int wantH,
+                                           bool mergeWithNearCar, bool allowLog);
+static void markActiveCubeFboProxyDirty();
+
 void guestViewTracedGlClear(GLbitfield mask) {
     noteGlCallWithoutContext("glClear",
                               reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     if (g_glStatsEnabled) {
         ++g_glStats.clears;
+    }
+    if (!g_hostBinding) {
+        markActiveCubeFboProxyDirty();
+    }
+    if (!g_hostBinding && g_captureSceneDepth &&
+        (mask & GL_DEPTH_BUFFER_BIT) != 0 &&
+        !g_sceneFinalBlitted) {
+        // Ignore sub-rectangle scissored clears (e.g. 1/4-res bottom-left
+        // auxiliary pass or HUD widget clears) so they never reset or hijack
+        // g_sceneCaptureFbo.
+        bool subRectScissor = false;
+        if (::glIsEnabled(GL_SCISSOR_TEST)) {
+            GLint sc[4] = {0, 0, 0, 0};
+            ::glGetIntegerv(GL_SCISSOR_BOX, sc);
+            subRectScissor =
+                (sc[0] > 0 || sc[1] > 0 ||
+                 sc[2] < static_cast<GLint>(g_liveViewportW) ||
+                 sc[3] < static_cast<GLint>(g_liveViewportH));
+        }
+        if (!subRectScissor) {
+            const unsigned total3d =
+                g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws;
+            if (g_sceneCaptureArmed &&
+                g_lastActiveDrawFbo == g_sceneCaptureFbo &&
+                total3d >= 10u) {
+                // Full-screen 3D scene already drew into this FBO: snapshot its
+                // depth BEFORE a second clear on the same FBO can wipe it.
+                g_sceneFinalBlitted = blitSceneDepthFromFbo(
+                    g_sceneCaptureFbo, g_liveDepthFbo, g_liveDepthTex,
+                    g_liveDepthW, g_liveDepthH,
+                    g_sceneCaptureW, g_sceneCaptureH,
+                    "scene-depth-blit", g_loggedSceneDepthBlit);
+            } else if (total3d < 10u &&
+                       g_liveViewportW == static_cast<uint32_t>(rr3::gfxRealSurfaceWidth()) &&
+                       g_liveViewportH == static_cast<uint32_t>(rr3::gfxRealSurfaceHeight()) &&
+                       g_liveViewportW >= 640u && g_liveViewportH >= 360u) {
+                // Allow both offscreen HDR FBO and direct FBO 0 fallback.
+                g_sceneCaptureArmed = true;
+                g_sceneCaptureFbo = g_lastActiveDrawFbo;
+                g_sceneCaptureW = static_cast<int>(g_liveViewportW);
+                g_sceneCaptureH = static_cast<int>(g_liveViewportH);
+                g_sceneCarDraws = 0;
+                g_sceneInteriorDraws = 0;
+                g_sceneWorldDraws = 0;
+                g_sceneGeneric3dDraws = 0;
+                g_sceneCockpitBlitted = false;
+                g_sceneCockpitExtMerged = false;
+                g_sceneFinalBlitted = false;
+            }
+        }
     }
     ::glClear(mask);
 }
@@ -1895,6 +2085,21 @@ void guestViewTracedGlDrawArrays(GLenum mode, GLint first, GLsizei count) {
                                 "draw-detail", 249, 0, diag);
         }
     }
+    if (!g_hostBinding) {
+        markActiveCubeFboProxyDirty();
+        static const bool kBenchScissor1x1 = rr3::gfxBenchScissor1x1();
+        if (__builtin_expect(kBenchScissor1x1, 0)) {
+            static bool s_loggedScissor1x1 = false;
+            if (!s_loggedScissor1x1) {
+                s_loggedScissor1x1 = true;
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "bench-control", 1, 0,
+                                    "mode=scissor_1x1 enabled=1 scope=guest_draws");
+            }
+            ::glEnable(GL_SCISSOR_TEST);
+            ::glScissor(0, 0, 1, 1);
+        }
+    }
     ::glDrawArrays(mode, first, count);
 }
 
@@ -1927,7 +2132,660 @@ void guestViewTracedGlDrawElements(GLenum mode, GLsizei count, GLenum type,
                              static_cast<unsigned long long>(type));
         }
     }
+    if (!g_hostBinding) {
+        markActiveCubeFboProxyDirty();
+    }
+    if (!g_hostBinding && g_captureSceneDepth && g_sceneCaptureArmed &&
+        g_lastActiveDrawFbo == g_sceneCaptureFbo) {
+        const bool wantCockpitMask = g_captureCockpitMask;
+        const uint8_t fam = rr3::gfxProgramShaderFamily(g_liveGuestProgram);
+        if (fam == 5u) {
+            // Stage 1: CarInterior (dash/wheel/console) is unconditionally masked.
+            ++g_sceneInteriorDraws;
+            ++g_sceneCarDraws;
+        } else if (fam == 1u || fam == 9u) {
+            if (fam == 1u && wantCockpitMask && !g_sceneCockpitBlitted &&
+                g_sceneInteriorDraws > 0u) {
+                g_sceneCockpitBlitted = captureCockpitAlphaMaskFromFbo(
+                    g_sceneCaptureFbo, g_sceneCaptureW, g_sceneCaptureH, false, false);
+            }
+            ++g_sceneCarDraws;
+        } else if (fam == 2u || fam == 4u || fam == 6u) {
+            if (wantCockpitMask && g_sceneInteriorDraws > 0u) {
+                if (!g_sceneCockpitBlitted) {
+                    g_sceneCockpitBlitted = captureCockpitAlphaMaskFromFbo(
+                        g_sceneCaptureFbo, g_sceneCaptureW, g_sceneCaptureH, false, true);
+                } else if (!g_sceneCockpitExtMerged &&
+                           g_sceneCarDraws > g_sceneInteriorDraws) {
+                    // Stage 2: Union near-camera fam==1 cabin trim (A-pillars,
+                    // roof header, side mirror housings) right before world draws
+                    // so cars with exterior-slot A-pillars (e.g. SU7 Ultra) have
+                    // zero rain streak bleed while keeping opponent cars unmasked!
+                    g_sceneCockpitExtMerged = captureCockpitAlphaMaskFromFbo(
+                        g_sceneCaptureFbo, g_sceneCaptureW, g_sceneCaptureH, true, true);
+                }
+            }
+            ++g_sceneWorldDraws;
+        } else if (count >= 12 && !g_sceneFinalBlitted &&
+                   (g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws) < 10u &&
+                   static_cast<int>(g_liveViewportW) == g_sceneCaptureW &&
+                   static_cast<int>(g_liveViewportH) == g_sceneCaptureH) {
+            // Count 3D depth-writing geometry even when Next Shaders are OFF
+            // (fam == 0) so early depth snapshot never skips!
+            GLboolean depthMask = GL_FALSE;
+            if (::glIsEnabled(GL_DEPTH_TEST)) {
+                ::glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+            }
+            if (depthMask == GL_TRUE) {
+                ++g_sceneGeneric3dDraws;
+            }
+        }
+    }
+    if (!g_hostBinding) {
+        static const bool kBenchScissor1x1 = rr3::gfxBenchScissor1x1();
+        if (__builtin_expect(kBenchScissor1x1, 0)) {
+            static bool s_loggedScissor1x1 = false;
+            if (!s_loggedScissor1x1) {
+                s_loggedScissor1x1 = true;
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "bench-control", 1, 0,
+                                    "mode=scissor_1x1 enabled=1 scope=guest_draws");
+            }
+            ::glEnable(GL_SCISSOR_TEST);
+            ::glScissor(0, 0, 1, 1);
+        }
+    }
     ::glDrawElements(mode, count, type, indices);
+}
+
+struct CubeTexMeta {
+    GLuint tex{0};
+    GLsizei w{0};
+    GLsizei h{0};
+    GLint internalformat{GL_RGBA};
+    GLenum format{GL_RGBA};
+    GLenum type{GL_UNSIGNED_BYTE};
+};
+constexpr size_t kMaxCubeTexMeta = 32;
+CubeTexMeta g_cubeTexMeta[kMaxCubeTexMeta]{};
+size_t g_cubeTexMetaCount = 0;
+
+struct CubeFboProxy {
+    GLuint fbo{0};
+    GLuint cubeTex{0};
+    GLenum faceTarget{0};
+    GLuint proxyTex{0};
+    GLsizei w{0};
+    GLsizei h{0};
+    GLint intFmt{GL_RGBA};
+    bool active{false};
+    bool dirty{false};
+};
+constexpr size_t kMaxCubeFboProxy = 128;
+CubeFboProxy g_cubeFboProxies[kMaxCubeFboProxy]{};
+size_t g_cubeFboProxyCount = 0;
+CubeFboProxy* g_activeCubeProxy = nullptr;
+
+static void markActiveCubeFboProxyDirty() {
+    if (g_activeCubeProxy != nullptr && g_activeCubeProxy->active &&
+        g_activeCubeProxy->fbo == g_lastActiveDrawFbo) {
+        g_activeCubeProxy->dirty = true;
+    }
+}
+
+static bool blitSceneDepthFromFbo(GLuint srcFbo, GLuint& dstFbo, GLuint& dstTex,
+                                  int& dstW, int& dstH, int wantW, int wantH,
+                                  const char* tag, bool& loggedFlag) {
+    if (wantW <= 0 || wantH <= 0) {
+        return false;
+    }
+    using PFNBlitFbo = void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                                GLbitfield, GLenum);
+    static PFNBlitFbo s_blit = nullptr;
+    static bool s_blitResolved = false;
+    if (!s_blitResolved) {
+        s_blitResolved = true;
+        s_blit = reinterpret_cast<PFNBlitFbo>(eglGetProcAddress("glBlitFramebuffer"));
+    }
+    if (s_blit == nullptr) {
+        return false;
+    }
+
+    static constexpr GLenum kGlReadFramebuffer = 0x8CA8;
+    static constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
+    static constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
+    static constexpr GLenum kGlDrawFramebufferBinding = 0x8CA6;
+    static constexpr GLenum kGlDepth24Stencil8 = 0x88F0;
+    static constexpr GLenum kGlDepthStencil = 0x84F9;
+    static constexpr GLenum kGlUnsignedInt248 = 0x84FA;
+    static constexpr GLenum kGlDepthStencilAttachment = 0x821A;
+
+    const bool prevHost = g_hostBinding;
+    g_hostBinding = true;
+
+    GLint prevReadFbo = 0;
+    GLint prevDrawFbo = 0;
+    GLint prevTex2D = 0;
+    ::glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
+    ::glGetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
+    ::glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+    const GLboolean hadScissor = ::glIsEnabled(GL_SCISSOR_TEST);
+
+    if (dstFbo == 0) {
+        ::glGenFramebuffers(1, &dstFbo);
+    }
+    if (dstTex == 0) {
+        ::glGenTextures(1, &dstTex);
+    }
+    bool ready = (dstW == wantW && dstH == wantH && dstFbo != 0 && dstTex != 0);
+    if (!ready) {
+        ::glBindTexture(GL_TEXTURE_2D, dstTex);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        ::glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(kGlDepth24Stencil8),
+                       wantW, wantH, 0, kGlDepthStencil, kGlUnsignedInt248, nullptr);
+        ::glBindFramebuffer(kGlDrawFramebuffer, dstFbo);
+        ::glFramebufferTexture2D(kGlDrawFramebuffer, kGlDepthStencilAttachment,
+                                 GL_TEXTURE_2D, dstTex, 0);
+        const GLenum st = ::glCheckFramebufferStatus(kGlDrawFramebuffer);
+        ready = (st == GL_FRAMEBUFFER_COMPLETE);
+        if (ready) {
+            dstW = wantW;
+            dstH = wantH;
+        }
+        if (!loggedFlag) {
+            char det[192];
+            std::snprintf(det, sizeof(det),
+                          "init srcFbo=%u dstFbo=%u dstTex=%u size=%dx%d status=0x%x ready=%d",
+                          srcFbo, dstFbo, dstTex, wantW, wantH,
+                          static_cast<unsigned>(st), ready ? 1 : 0);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                tag, dstTex, st, det);
+        }
+    }
+
+    bool ok = false;
+    if (ready) {
+        if (hadScissor) ::glDisable(GL_SCISSOR_TEST);
+        ::glBindFramebuffer(kGlReadFramebuffer, srcFbo);
+        ::glBindFramebuffer(kGlDrawFramebuffer, dstFbo);
+        const bool checkErr = !loggedFlag;
+        if (checkErr) {
+            while (::glGetError() != GL_NO_ERROR) {}
+        }
+        s_blit(0, 0, wantW, wantH, 0, 0, wantW, wantH, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        const GLenum err = checkErr ? ::glGetError() : GL_NO_ERROR;
+        ok = (err == GL_NO_ERROR);
+        if (!loggedFlag) {
+            loggedFlag = true;
+            char det[192];
+            std::snprintf(det, sizeof(det),
+                          "blit srcFbo=%u -> dstTex=%u size=%dx%d err=0x%x ok=%d carD=%u worldD=%u",
+                          srcFbo, dstTex, wantW, wantH, static_cast<unsigned>(err),
+                          ok ? 1 : 0, g_sceneCarDraws, g_sceneWorldDraws);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                tag, dstTex, err, det);
+        }
+        if (hadScissor) ::glEnable(GL_SCISSOR_TEST);
+    }
+
+    ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D));
+    ::glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prevReadFbo));
+    ::glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(prevDrawFbo));
+    g_hostBinding = prevHost;
+    return ok;
+}
+
+static bool captureCockpitAlphaMaskFromFbo(GLuint srcFbo, int wantW, int wantH,
+                                           bool mergeWithNearCar, bool allowLog) {
+    if (wantW <= 0 || wantH <= 0) {
+        return false;
+    }
+    using PFNBlitFbo = void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                                GLbitfield, GLenum);
+    static PFNBlitFbo s_blit = nullptr;
+    static bool s_blitResolved = false;
+    if (!s_blitResolved) {
+        s_blitResolved = true;
+        s_blit = reinterpret_cast<PFNBlitFbo>(eglGetProcAddress("glBlitFramebuffer"));
+    }
+    if (s_blit == nullptr) {
+        return false;
+    }
+
+    static constexpr GLenum kGlReadFramebuffer = 0x8CA8;
+    static constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
+    static constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
+    static constexpr GLenum kGlDrawFramebufferBinding = 0x8CA6;
+
+    const bool prevHost = g_hostBinding;
+    g_hostBinding = true;
+
+    // Save ALL guest GL state before executing our alpha-only depth-tested mask quads.
+    GLint prevProg = 0, prevArrBuf = 0, prevElemBuf = 0;
+    GLint prevReadFbo = 0, prevDrawFbo = 0, prevTex2D = 0, prevActiveTex = GL_TEXTURE0;
+    GLint prevBlendSrcRgb = GL_ONE, prevBlendDstRgb = GL_ZERO;
+    GLint prevBlendSrcA = GL_ONE, prevBlendDstA = GL_ZERO;
+    GLint prevVp[4] = {0, 0, 0, 0};
+    GLint prevDepthFunc = GL_LESS;
+    GLfloat prevDepthRange[2] = {0.0f, 1.0f};
+    GLfloat clearDepthVal = 0.0f;
+    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    GLboolean prevDepthMask = GL_TRUE;
+    const GLboolean hadDepth = ::glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean hadBlend = ::glIsEnabled(GL_BLEND);
+    const GLboolean hadScissor = ::glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean hadCull = ::glIsEnabled(GL_CULL_FACE);
+    const GLboolean hadStencil = ::glIsEnabled(GL_STENCIL_TEST);
+
+    ::glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    ::glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrBuf);
+    ::glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prevElemBuf);
+    ::glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
+    ::glGetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
+    ::glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    ::glActiveTexture(GL_TEXTURE0);
+    ::glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+    ::glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRgb);
+    ::glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRgb);
+    ::glGetIntegerv(GL_BLEND_SRC_ALPHA, &prevBlendSrcA);
+    ::glGetIntegerv(GL_BLEND_DST_ALPHA, &prevBlendDstA);
+    ::glGetIntegerv(GL_VIEWPORT, prevVp);
+    ::glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
+    ::glGetFloatv(GL_DEPTH_RANGE, prevDepthRange);
+    ::glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clearDepthVal);
+    ::glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+    ::glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+
+    GLint a0En = 0, a0Size = 0, a0Type = GL_FLOAT, a0Norm = 0, a0Stride = 0, a0Buf = 0;
+    void* a0Ptr = nullptr;
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a0En);
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a0Size);
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a0Type);
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a0Norm);
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a0Stride);
+    ::glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a0Buf);
+    ::glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a0Ptr);
+
+    // One-time compile of trivial fullscreen alpha-mask & alpha-merge shaders & VBO
+    if (g_cockpitMaskProg == 0) {
+        static const char* kVs =
+            "attribute highp vec2 aPos;\n"
+            "uniform highp float uZ;\n"
+            "void main() { gl_Position = vec4(aPos, uZ, 1.0); }\n";
+        static const char* kFs =
+            "precision mediump float;\n"
+            "uniform mediump float uA;\n"
+            "void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, uA); }\n";
+        const GLuint vs = ::glCreateShader(GL_VERTEX_SHADER);
+        const GLuint fs = ::glCreateShader(GL_FRAGMENT_SHADER);
+        ::glShaderSource(vs, 1, &kVs, nullptr);
+        ::glCompileShader(vs);
+        ::glShaderSource(fs, 1, &kFs, nullptr);
+        ::glCompileShader(fs);
+        const GLuint pr = ::glCreateProgram();
+        ::glAttachShader(pr, vs);
+        ::glAttachShader(pr, fs);
+        ::glBindAttribLocation(pr, 0, "aPos");
+        ::glLinkProgram(pr);
+        ::glDeleteShader(vs);
+        ::glDeleteShader(fs);
+        GLint linked = 0;
+        ::glGetProgramiv(pr, GL_LINK_STATUS, &linked);
+        if (linked == GL_TRUE) {
+            g_cockpitMaskProg = pr;
+            g_cockpitMaskLocZ = ::glGetUniformLocation(pr, "uZ");
+            g_cockpitMaskLocA = ::glGetUniformLocation(pr, "uA");
+        } else {
+            ::glDeleteProgram(pr);
+        }
+    }
+    if (mergeWithNearCar && g_cockpitMergeProg == 0) {
+        static const char* kMVs =
+            "attribute highp vec2 aPos;\n"
+            "varying highp vec2 vUv;\n"
+            "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+        static const char* kMFs =
+            "precision mediump float;\n"
+            "varying highp vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, texture2D(uTex, vUv).a); }\n";
+        const GLuint vs = ::glCreateShader(GL_VERTEX_SHADER);
+        const GLuint fs = ::glCreateShader(GL_FRAGMENT_SHADER);
+        ::glShaderSource(vs, 1, &kMVs, nullptr);
+        ::glCompileShader(vs);
+        ::glShaderSource(fs, 1, &kMFs, nullptr);
+        ::glCompileShader(fs);
+        const GLuint pr = ::glCreateProgram();
+        ::glAttachShader(pr, vs);
+        ::glAttachShader(pr, fs);
+        ::glBindAttribLocation(pr, 0, "aPos");
+        ::glLinkProgram(pr);
+        ::glDeleteShader(vs);
+        ::glDeleteShader(fs);
+        GLint linked = 0;
+        ::glGetProgramiv(pr, GL_LINK_STATUS, &linked);
+        if (linked == GL_TRUE) {
+            g_cockpitMergeProg = pr;
+            g_cockpitMergeLocTex = ::glGetUniformLocation(pr, "uTex");
+        } else {
+            ::glDeleteProgram(pr);
+        }
+    }
+    if (g_cockpitMaskVbo == 0) {
+        static const float kQ[8] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+        ::glGenBuffers(1, &g_cockpitMaskVbo);
+        ::glBindBuffer(GL_ARRAY_BUFFER, g_cockpitMaskVbo);
+        ::glBufferData(GL_ARRAY_BUFFER, sizeof(kQ), kQ, GL_STATIC_DRAW);
+    }
+
+    // Ensure RGBA8 destination FBO/texture for hardware-resolved cockpit alpha mask
+    if (g_cockpitDepthFbo == 0) {
+        ::glGenFramebuffers(1, &g_cockpitDepthFbo);
+    }
+    if (g_cockpitDepthTex == 0) {
+        ::glGenTextures(1, &g_cockpitDepthTex);
+    }
+    bool ready = (g_cockpitDepthW == wantW && g_cockpitDepthH == wantH &&
+                  g_cockpitMaskProg != 0 && g_cockpitMaskVbo != 0 &&
+                  g_cockpitDepthFbo != 0 && g_cockpitDepthTex != 0);
+    if (!ready && g_cockpitMaskProg != 0 && g_cockpitMaskVbo != 0) {
+        ::glBindTexture(GL_TEXTURE_2D, g_cockpitDepthTex);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        ::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wantW, wantH, 0,
+                       GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        ::glBindFramebuffer(kGlDrawFramebuffer, g_cockpitDepthFbo);
+        ::glFramebufferTexture2D(kGlDrawFramebuffer, GL_COLOR_ATTACHMENT0,
+                                 GL_TEXTURE_2D, g_cockpitDepthTex, 0);
+        const GLenum st = ::glCheckFramebufferStatus(kGlDrawFramebuffer);
+        ready = (st == GL_FRAMEBUFFER_COMPLETE);
+        if (ready) {
+            g_cockpitDepthW = wantW;
+            g_cockpitDepthH = wantH;
+        }
+    }
+
+    bool ok = false;
+    if (ready && (!mergeWithNearCar || g_cockpitMergeProg != 0)) {
+        ::glBindFramebuffer(kGlDrawFramebuffer, srcFbo);
+        ::glViewport(0, 0, wantW, wantH);
+        ::glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        ::glDepthMask(GL_FALSE);
+        ::glEnable(GL_DEPTH_TEST);
+        ::glDisable(GL_BLEND);
+        ::glDisable(GL_SCISSOR_TEST);
+        ::glDisable(GL_CULL_FACE);
+        ::glDisable(GL_STENCIL_TEST);
+        ::glDepthRangef(0.0f, 1.0f);
+
+        ::glUseProgram(g_cockpitMaskProg);
+        ::glBindBuffer(GL_ARRAY_BUFFER, g_cockpitMaskVbo);
+        ::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        ::glEnableVertexAttribArray(0);
+        ::glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, nullptr);
+
+        const bool revClear = (clearDepthVal < 0.5f);
+        if (!mergeWithNearCar) {
+            // Stage 1: Stamp alpha=1.0 on ALL fam==5 interior geometry (bufDepth != clearZ)
+            // and alpha=0.0 on untouched window/sky openings.
+            ::glDepthFunc(GL_ALWAYS);
+            if (g_cockpitMaskLocZ >= 0) ::glUniform1f(g_cockpitMaskLocZ, 0.0f);
+            if (g_cockpitMaskLocA >= 0) ::glUniform1f(g_cockpitMaskLocA, 1.0f);
+            ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            ::glDepthFunc(revClear ? GL_GREATER : GL_LESS);
+            if (g_cockpitMaskLocZ >= 0) ::glUniform1f(g_cockpitMaskLocZ, revClear ? -0.9998f : 0.9998f);
+            if (g_cockpitMaskLocA >= 0) ::glUniform1f(g_cockpitMaskLocA, 0.0f);
+            ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        } else {
+            // Stage 2: Union near-camera fam==1 cabin trim (A-pillars, roof header,
+            // side mirror housings) with Stage 1's fam==5 interior mask BEFORE world draws!
+            // Under glDepthRangef(0,1), winZ = 0.018 => uZ = -0.964 (Reversed-Z):
+            //   GL_LESS passes iff 0.018 < bufDepth (closer than ~2m; rejects sky 0.0 & AI cars >= 4.5m!).
+            ::glDepthFunc(GL_ALWAYS);
+            if (g_cockpitMaskLocZ >= 0) ::glUniform1f(g_cockpitMaskLocZ, 0.0f);
+            if (g_cockpitMaskLocA >= 0) ::glUniform1f(g_cockpitMaskLocA, 0.0f);
+            ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            ::glDepthFunc(revClear ? GL_LESS : GL_GREATER);
+            if (g_cockpitMaskLocZ >= 0) ::glUniform1f(g_cockpitMaskLocZ, revClear ? -0.964f : 0.964f);
+            if (g_cockpitMaskLocA >= 0) ::glUniform1f(g_cockpitMaskLocA, 1.0f);
+            ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            // Additive alpha-only union with Stage 1 fam==5 interior mask stored in g_cockpitDepthTex!
+            ::glDisable(GL_DEPTH_TEST);
+            ::glEnable(GL_BLEND);
+            ::glBlendFunc(GL_ONE, GL_ONE);
+            ::glUseProgram(g_cockpitMergeProg);
+            ::glActiveTexture(GL_TEXTURE0);
+            ::glBindTexture(GL_TEXTURE_2D, g_cockpitDepthTex);
+            if (g_cockpitMergeLocTex >= 0) ::glUniform1i(g_cockpitMergeLocTex, 0);
+            ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            ::glDisable(GL_BLEND);
+        }
+
+        // Step 2: Resolve/copy srcFbo RGBA8 color+alpha -> g_cockpitDepthTex (plain GL_RGBA8!)
+        ::glBindFramebuffer(kGlReadFramebuffer, srcFbo);
+        ::glBindFramebuffer(kGlDrawFramebuffer, g_cockpitDepthFbo);
+        const bool checkErr = (allowLog && !g_loggedCockpitDepthBlit);
+        if (checkErr) {
+            while (::glGetError() != GL_NO_ERROR) {}
+        }
+        s_blit(0, 0, wantW, wantH, 0, 0, wantW, wantH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        const GLenum err = checkErr ? ::glGetError() : GL_NO_ERROR;
+        ok = (err == GL_NO_ERROR);
+
+        if (checkErr) {
+            g_loggedCockpitDepthBlit = true;
+            ::glBindFramebuffer(kGlReadFramebuffer, g_cockpitDepthFbo);
+            auto readA = [&](float ux, float uy) -> int {
+                uint8_t px[4] = {0, 0, 0, 0};
+                const int x = static_cast<int>(ux * static_cast<float>(wantW - 1));
+                const int y = static_cast<int>(uy * static_cast<float>(wantH - 1));
+                ::glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                return static_cast<int>(px[3]);
+            };
+            const int aWheel = readA(0.50f, 0.15f);
+            const int aDash = readA(0.25f, 0.28f);
+            const int aPillar = readA(0.77f, 0.65f);
+            const int aMirror = readA(0.10f, 0.88f);
+            const int aMidWin = readA(0.50f, 0.50f);
+            const int aSky = readA(0.50f, 0.72f);
+            const int aHill = readA(0.92f, 0.58f);
+            char det[288];
+            std::snprintf(det, sizeof(det),
+                          "srcFbo=%u dstTex=%u size=%dx%d err=0x%x clearZ=%.2f df=0x%x carD=%u stage=%d "
+                          "alpha[wheel=%d dash=%d pillar=%d mirror=%d mid=%d sky=%d hill=%d]",
+                          srcFbo, g_cockpitDepthTex, wantW, wantH, static_cast<unsigned>(err),
+                          static_cast<double>(clearDepthVal), static_cast<unsigned>(prevDepthFunc),
+                          g_sceneCarDraws, mergeWithNearCar ? 2 : 1,
+                          aWheel, aDash, aPillar, aMirror, aMidWin, aSky, aHill);
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "cockpit-alpha-mask", g_cockpitDepthTex, err, det);
+        }
+    }
+
+    // Restore ALL saved guest GL state bit-for-bit!
+    ::glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(a0Buf));
+    if (a0Size >= 1 && a0Size <= 4) {
+        ::glVertexAttribPointer(0, a0Size, static_cast<GLenum>(a0Type),
+                                a0Norm ? GL_TRUE : GL_FALSE, a0Stride, a0Ptr);
+    }
+    if (a0En) ::glEnableVertexAttribArray(0); else ::glDisableVertexAttribArray(0);
+    ::glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrBuf));
+    ::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(prevElemBuf));
+    ::glUseProgram(static_cast<GLuint>(prevProg));
+    ::glActiveTexture(GL_TEXTURE0);
+    ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D));
+    ::glActiveTexture(static_cast<GLenum>(prevActiveTex));
+    ::glBlendFuncSeparate(static_cast<GLenum>(prevBlendSrcRgb),
+                          static_cast<GLenum>(prevBlendDstRgb),
+                          static_cast<GLenum>(prevBlendSrcA),
+                          static_cast<GLenum>(prevBlendDstA));
+    ::glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    ::glDepthMask(prevDepthMask);
+    ::glDepthFunc(static_cast<GLenum>(prevDepthFunc));
+    ::glDepthRangef(prevDepthRange[0], prevDepthRange[1]);
+    if (hadDepth) ::glEnable(GL_DEPTH_TEST); else ::glDisable(GL_DEPTH_TEST);
+    if (hadBlend) ::glEnable(GL_BLEND); else ::glDisable(GL_BLEND);
+    if (hadScissor) ::glEnable(GL_SCISSOR_TEST); else ::glDisable(GL_SCISSOR_TEST);
+    if (hadCull) ::glEnable(GL_CULL_FACE); else ::glDisable(GL_CULL_FACE);
+    if (hadStencil) ::glEnable(GL_STENCIL_TEST); else ::glDisable(GL_STENCIL_TEST);
+    ::glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+    ::glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prevReadFbo));
+    ::glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(prevDrawFbo));
+    g_hostBinding = prevHost;
+    return ok;
+}
+
+void guestViewConfigureSceneDepthCapture(bool enableSceneDepth, bool enableCockpitMask) {
+    g_captureSceneDepth = enableSceneDepth;
+    g_captureCockpitMask = enableSceneDepth && enableCockpitMask;
+    if (!enableSceneDepth) {
+        g_sceneCaptureArmed = false;
+        g_sceneFinalBlitted = false;
+        g_sceneCockpitBlitted = false;
+        g_sceneCockpitExtMerged = false;
+    } else if (!enableCockpitMask) {
+        g_sceneCockpitBlitted = false;
+        g_sceneCockpitExtMerged = false;
+    }
+}
+
+uint32_t guestViewLiveSceneDepthTex() {
+    if (!g_sceneFinalBlitted && g_captureSceneDepth && g_sceneCaptureArmed &&
+        (g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws) >= 10u) {
+        // Direct FBO 0 fallback (or end-of-frame snapshot if scene FBO stayed
+        // bound with untouched 3D depth).
+        g_sceneFinalBlitted = blitSceneDepthFromFbo(
+            g_sceneCaptureFbo, g_liveDepthFbo, g_liveDepthTex,
+            g_liveDepthW, g_liveDepthH, g_sceneCaptureW, g_sceneCaptureH,
+            "scene-depth-blit", g_loggedSceneDepthBlit);
+    }
+    return g_sceneFinalBlitted ? static_cast<uint32_t>(g_liveDepthTex) : 0u;
+}
+
+int guestViewLiveSceneDepthWidth() {
+    return g_liveDepthW;
+}
+
+int guestViewLiveSceneDepthHeight() {
+    return g_liveDepthH;
+}
+
+uint32_t guestViewCockpitDepthTex() {
+    return g_sceneCockpitBlitted ? static_cast<uint32_t>(g_cockpitDepthTex) : 0u;
+}
+
+bool guestViewCockpitDepthValid() {
+    return g_sceneCockpitBlitted && g_cockpitDepthTex != 0 &&
+           g_cockpitDepthW > 0 && g_cockpitDepthH > 0;
+}
+
+void guestViewResetFrameDepthState() {
+    g_sceneCaptureArmed = false;
+    g_sceneFinalBlitted = false;
+    g_sceneCockpitBlitted = false;
+    g_sceneCockpitExtMerged = false;
+    g_sceneCarDraws = 0;
+    g_sceneInteriorDraws = 0;
+    g_sceneWorldDraws = 0;
+    g_sceneGeneric3dDraws = 0;
+}
+
+void guestViewReleaseDepthCaptureGl() {
+    if (g_liveDepthFbo != 0) {
+        ::glDeleteFramebuffers(1, &g_liveDepthFbo);
+        g_liveDepthFbo = 0;
+    }
+    if (g_liveDepthTex != 0) {
+        ::glDeleteTextures(1, &g_liveDepthTex);
+        g_liveDepthTex = 0;
+    }
+    if (g_cockpitDepthFbo != 0) {
+        ::glDeleteFramebuffers(1, &g_cockpitDepthFbo);
+        g_cockpitDepthFbo = 0;
+    }
+    if (g_cockpitDepthTex != 0) {
+        ::glDeleteTextures(1, &g_cockpitDepthTex);
+        g_cockpitDepthTex = 0;
+    }
+    if (g_cockpitMaskProg != 0) {
+        ::glDeleteProgram(g_cockpitMaskProg);
+        g_cockpitMaskProg = 0;
+    }
+    if (g_cockpitMergeProg != 0) {
+        ::glDeleteProgram(g_cockpitMergeProg);
+        g_cockpitMergeProg = 0;
+        g_cockpitMergeLocTex = -1;
+    }
+    if (g_cockpitMaskVbo != 0) {
+        ::glDeleteBuffers(1, &g_cockpitMaskVbo);
+        g_cockpitMaskVbo = 0;
+    }
+    g_liveDepthW = 0;
+    g_liveDepthH = 0;
+    g_cockpitDepthW = 0;
+    g_cockpitDepthH = 0;
+    g_sceneCaptureArmed = false;
+    g_sceneFinalBlitted = false;
+    g_sceneCockpitBlitted = false;
+    g_sceneCockpitExtMerged = false;
+}
+
+void rememberCubeTexMeta(GLuint tex, GLsizei w, GLsizei h,
+                         GLint internalformat, GLenum format, GLenum type) {
+    if (tex == 0 || w <= 0 || h <= 0) return;
+    for (size_t i = 0; i < g_cubeTexMetaCount; ++i) {
+        if (g_cubeTexMeta[i].tex == tex) {
+            g_cubeTexMeta[i] = {tex, w, h, internalformat, format, type};
+            return;
+        }
+    }
+    if (g_cubeTexMetaCount < kMaxCubeTexMeta) {
+        g_cubeTexMeta[g_cubeTexMetaCount++] = {tex, w, h, internalformat, format, type};
+    }
+}
+
+const CubeTexMeta* findCubeTexMeta(GLuint tex) {
+    for (size_t i = 0; i < g_cubeTexMetaCount; ++i) {
+        if (g_cubeTexMeta[i].tex == tex) return &g_cubeTexMeta[i];
+    }
+    return nullptr;
+}
+
+CubeFboProxy* findCubeFboProxy(GLuint fbo) {
+    if (fbo == 0) return nullptr;
+    for (size_t i = 0; i < g_cubeFboProxyCount; ++i) {
+        if (g_cubeFboProxies[i].fbo == fbo && g_cubeFboProxies[i].active) {
+            return &g_cubeFboProxies[i];
+        }
+    }
+    return nullptr;
+}
+
+void flushCubeFboProxy(CubeFboProxy& e) {
+    if (!e.active || !e.dirty || e.cubeTex == 0 || e.w <= 0 || e.h <= 0) return;
+    e.dirty = false;
+    static constexpr GLenum kGlReadFramebuffer = 0x8CA8;
+    static constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
+    GLint prevReadFbo = 0;
+    GLint prevCube = 0;
+    ::glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
+    ::glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &prevCube);
+    const bool prevHost = g_hostBinding;
+    g_hostBinding = true;
+    ::glBindFramebuffer(kGlReadFramebuffer, e.fbo);
+    ::glBindTexture(GL_TEXTURE_CUBE_MAP, e.cubeTex);
+    ::glCopyTexSubImage2D(e.faceTarget, 0, 0, 0, 0, 0, e.w, e.h);
+    ::glBindTexture(GL_TEXTURE_CUBE_MAP, static_cast<GLuint>(prevCube));
+    ::glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prevReadFbo));
+    g_hostBinding = prevHost;
 }
 
 void guestViewTracedGlTexImage2D(GLenum target, GLint level, GLint internalformat,
@@ -1944,23 +2802,13 @@ void guestViewTracedGlTexImage2D(GLenum target, GLint level, GLint internalforma
                                  static_cast<uint32_t>(width),
                                  static_cast<uint32_t>(height));
         // 512x0 is the broken guest upload (empty atlas slot). Replace with a
-        // valid 128x128 neutral dark-grey image so the texture object is complete
-        // without injecting bright magenta artifacts.
+        // valid 16x16 fully transparent RGBA(0,0,0,0) image so empty/missing
+        // RR3 HUD atlas slots render invisibly instead of solid gray blocks.
         if ((width <= 0 || height <= 0) && pixels == nullptr) {
-            width = 128;
-            height = 128;
-            static unsigned char fill[128 * 128 * 4];
-            static bool fillInit = false;
-            if (!fillInit) {
-                fillInit = true;
-                for (int i = 0; i < 128 * 128; ++i) {
-                    fill[i * 4 + 0] = 32;
-                    fill[i * 4 + 1] = 32;
-                    fill[i * 4 + 2] = 32;
-                    fill[i * 4 + 3] = 255;
-                }
-            }
-            pixels = fill;
+            width = 16;
+            height = 16;
+            static const unsigned char kTransparentFill[16 * 16 * 4] = {};
+            pixels = kTransparentFill;
             guestViewWideLog("texImage2D-fixup",
                              (static_cast<unsigned long long>(width) << 16) |
                                  static_cast<unsigned>(height),
@@ -2029,6 +2877,14 @@ void guestViewTracedGlTexImage2D(GLenum target, GLint level, GLint internalforma
 
     ::glTexImage2D(target, level, internalformat, width, height, border,
                    format, type, pixels);
+    if (target >= 0x8515u && target <= 0x851Au && level == 0 && width > 0 && height > 0) {
+        GLint boundCube = 0;
+        ::glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &boundCube);
+        if (boundCube > 0) {
+            rememberCubeTexMeta(static_cast<GLuint>(boundCube), width, height,
+                                internalformat, format, type);
+        }
+    }
 
     if (checkErr) {
         const GLenum err = ::glGetError();
@@ -2075,12 +2931,23 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
     }
 
     static unsigned s_ctexDiagLines = 0;
+    static unsigned s_ctex2kDiagLines = 0;
     constexpr unsigned kMaxCtexDiagLines = 32;
+    constexpr unsigned kMaxCtex2kDiagLines = 24;
+    ServedTextureRecord recentPre{};
+    const bool hasRecentPre = (level == 0) && getRecentServedTexture(0, &recentPre);
+    const bool isVehOr2k =
+        hasRecentPre &&
+        (recentPre.width >= 2048u || recentPre.height >= 2048u ||
+         std::strstr(recentPre.path, "/vehicles/") != nullptr ||
+         std::strstr(recentPre.path, "/Vehicles/") != nullptr);
     const bool wantDiag = s_ctexDiagLines < kMaxCtexDiagLines;
+    const bool want2kDiag =
+        (level == 0 && (width >= 2048 || isVehOr2k) && s_ctex2kDiagLines < kMaxCtex2kDiagLines);
     // Check base-level (level == 0) compressed texture uploads once after upload
     // while failure budget remains so zero 3D/car texture upload errors go unseen,
     // without draining glGetError() twice on every mipmap level 1..10.
-    const bool drainBefore = wantDiag || g_enabled || rr3::gfxPerCallLog();
+    const bool drainBefore = wantDiag || want2kDiag || g_enabled || rr3::gfxPerCallLog();
     const bool checkErr =
         drainBefore ||
         (level == 0 && !g_glFailureBudgetSpent.load(std::memory_order_relaxed));
@@ -2091,11 +2958,15 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
 
     ::glCompressedTexImage2D(target, level, internalformat, width, height,
                              border, imageSize, data);
+    if (target == GL_TEXTURE_2D && data != nullptr) {
+        liveDashHudOnCompressedTexImage2D(target, level, internalformat,
+                                          width, height, imageSize, data,
+                                          g_liveBound2DTex);
+    }
 
     const GLenum err = checkErr ? ::glGetError() : GL_NO_ERROR;
 
-    if (wantDiag) {
-        ++s_ctexDiagLines;
+    if (wantDiag || want2kDiag) {
         ServedTextureRecord recent{};
         const bool hasRecent = getRecentServedTexture(0, &recent);
         const char* internalStr = "unknown";
@@ -2120,12 +2991,21 @@ void guestViewTracedGlCompressedTexImage2D(GLenum target, GLint level,
                       hasRecent ? recent.width : 0,
                       hasRecent ? recent.height : 0,
                       hasRecent ? recent.mips : 0);
-        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                            "ctex-upload", s_ctexDiagLines,
-                            g_glStats.lastBoundTexture, detail);
-        if (s_ctexDiagLines == kMaxCtexDiagLines) {
+        if (wantDiag) {
+            ++s_ctexDiagLines;
             appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
-                                "ctex-upload", 0, 0, "budget exhausted (32 lines)");
+                                "ctex-upload", s_ctexDiagLines,
+                                g_glStats.lastBoundTexture, detail);
+            if (s_ctexDiagLines == kMaxCtexDiagLines) {
+                appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                    "ctex-upload", 0, 0, "budget exhausted (32 lines)");
+            }
+        }
+        if (want2kDiag) {
+            ++s_ctex2kDiagLines;
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "ctex-2k", s_ctex2kDiagLines,
+                                g_glStats.lastBoundTexture, detail);
         }
     }
 
@@ -2315,6 +3195,26 @@ void guestViewTracedGlBindFramebuffer(GLenum target, GLuint framebuffer) {
                                 "fbo-bind", 249, 0, diag);
         }
     }
+    if (!g_hostBinding && (target == kGlFramebuffer || target == kGlDrawFramebuffer)) {
+        if (g_captureSceneDepth && g_sceneCaptureArmed &&
+            g_lastActiveDrawFbo == g_sceneCaptureFbo &&
+            bindFrame != g_sceneCaptureFbo &&
+            !g_sceneFinalBlitted &&
+            (g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws) >= 10u) {
+            g_sceneFinalBlitted = blitSceneDepthFromFbo(
+                g_sceneCaptureFbo, g_liveDepthFbo, g_liveDepthTex,
+                g_liveDepthW, g_liveDepthH, g_sceneCaptureW, g_sceneCaptureH,
+                "scene-depth-blit", g_loggedSceneDepthBlit);
+        }
+        if (g_lastActiveDrawFbo != 0 && g_lastActiveDrawFbo != bindFrame) {
+            CubeFboProxy* prevProxy = findCubeFboProxy(g_lastActiveDrawFbo);
+            if (prevProxy != nullptr && prevProxy->dirty) {
+                flushCubeFboProxy(*prevProxy);
+            }
+        }
+        g_lastActiveDrawFbo = bindFrame;
+        g_activeCubeProxy = findCubeFboProxy(bindFrame);
+    }
     ::glBindFramebuffer(target, bindFrame);
 }
 
@@ -2325,6 +3225,42 @@ void guestViewTracedGlGenFramebuffers(GLsizei n, GLuint* framebuffers) {
         g_glStats.genFramebuffers += static_cast<uint32_t>(n);
     }
     ::glGenFramebuffers(n, framebuffers);
+}
+
+void guestViewTracedGlDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
+    noteGlCallWithoutContext("glDeleteFramebuffers",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (n > 0 && framebuffers != nullptr) {
+        for (GLsizei i = 0; i < n; ++i) {
+            const GLuint fbo = framebuffers[i];
+            if (fbo == 0) continue;
+            guestForgetAttachment(fbo);
+            if (g_lastActiveDrawFbo == fbo) {
+                g_lastActiveDrawFbo = 0;
+                g_activeCubeProxy = nullptr;
+            }
+            if (g_sceneCaptureArmed && g_sceneCaptureFbo == fbo) {
+                g_sceneCaptureArmed = false;
+                g_sceneCaptureFbo = 0;
+            }
+            for (size_t j = 0; j < g_cubeFboProxyCount; ++j) {
+                if (g_cubeFboProxies[j].fbo == fbo) {
+                    if (g_cubeFboProxies[j].active && g_cubeFboProxies[j].dirty) {
+                        flushCubeFboProxy(g_cubeFboProxies[j]);
+                    }
+                    if (g_activeCubeProxy == &g_cubeFboProxies[j]) {
+                        g_activeCubeProxy = nullptr;
+                    }
+                    g_cubeFboProxies[j].active = false;
+                    g_cubeFboProxies[j].dirty = false;
+                    g_cubeFboProxies[j].fbo = 0;
+                    g_cubeFboProxies[j].cubeTex = 0;
+                    break;
+                }
+            }
+        }
+    }
+    ::glDeleteFramebuffers(n, framebuffers);
 }
 
 void guestViewTracedGlFramebufferTexture2D(GLenum target, GLenum attachment,
@@ -2338,6 +3274,109 @@ void guestViewTracedGlFramebufferTexture2D(GLenum target, GLenum attachment,
         // sizes this gives the size of the guest's scene framebuffer.
         if (g_glStats.lastBoundFramebuffer != 0) {
             guestRememberAttachment(g_glStats.lastBoundFramebuffer, texture);
+        }
+    }
+    if (attachment == 0x8CE0u && textarget >= 0x8515u && textarget <= 0x851Au &&
+        level == 0 && texture != 0) {
+        // Mesa 20.1 / deko3d / Eden workaround: rendering directly to cubemap
+        // FBO array slices > 0 (faces 1..5) leaves faces 1..5 black (0,0,0),
+        // making cockpit rearview & side mirrors pitch black. Render into a
+        // standard 2D texture proxy and copy into the cubemap face on unbind
+        // OR immediately before switching faceTarget / cubeTex on a reused FBO!
+        GLint curFbo = 0;
+        if (!g_hostBinding && g_lastActiveDrawFbo != 0) {
+            curFbo = static_cast<GLint>(g_lastActiveDrawFbo);
+        } else {
+            ::glGetIntegerv(GL_FRAMEBUFFER_BINDING, &curFbo);
+        }
+        if (curFbo > 0) {
+            const CubeTexMeta* meta = findCubeTexMeta(texture);
+            const GLsizei w = meta != nullptr ? meta->w : 512;
+            const GLsizei h = meta != nullptr ? meta->h : 512;
+            const GLint intFmt = meta != nullptr ? meta->internalformat : GL_RGBA;
+            const GLenum fmt = meta != nullptr ? meta->format : GL_RGBA;
+            const GLenum typ = meta != nullptr ? meta->type : GL_UNSIGNED_BYTE;
+
+            CubeFboProxy* slot = nullptr;
+            for (size_t i = 0; i < g_cubeFboProxyCount; ++i) {
+                if (g_cubeFboProxies[i].fbo == static_cast<GLuint>(curFbo)) {
+                    slot = &g_cubeFboProxies[i];
+                    break;
+                }
+            }
+            if (slot == nullptr && g_cubeFboProxyCount < kMaxCubeFboProxy) {
+                slot = &g_cubeFboProxies[g_cubeFboProxyCount++];
+            }
+            if (slot != nullptr) {
+                // CRITICAL: when RR3 reuses a single FBO across all 6 cubemap
+                // faces (0..5), flush the previously rendered face BEFORE
+                // overwriting faceTarget / cubeTex or reallocating proxyTex!
+                if (slot->active && slot->dirty &&
+                    (slot->faceTarget != textarget || slot->cubeTex != texture)) {
+                    flushCubeFboProxy(*slot);
+                }
+                const bool needAlloc =
+                    (slot->proxyTex == 0 || slot->w != w || slot->h != h || slot->intFmt != intFmt);
+                // Fast-path: proxyTex is ALREADY attached & validated on curFbo —
+                // skip redundant glFramebufferTexture2D & pipeline-flushing glCheckFramebufferStatus!
+                if (slot->active && !needAlloc) {
+                    slot->cubeTex = texture;
+                    slot->faceTarget = textarget;
+                    slot->dirty = false;
+                    if (static_cast<GLuint>(curFbo) == g_lastActiveDrawFbo) {
+                        g_activeCubeProxy = slot;
+                    }
+                    return;
+                }
+                if (needAlloc) {
+                    GLint prev2D = 0;
+                    ::glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev2D);
+                    if (slot->proxyTex == 0) {
+                        ::glGenTextures(1, &slot->proxyTex);
+                    }
+                    ::glBindTexture(GL_TEXTURE_2D, slot->proxyTex);
+                    ::glTexImage2D(GL_TEXTURE_2D, 0, intFmt, w, h, 0, fmt, typ, nullptr);
+                    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev2D));
+                }
+
+                ::glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, slot->proxyTex, 0);
+                const GLenum st = ::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                if (st == GL_FRAMEBUFFER_COMPLETE) {
+                    slot->fbo = static_cast<GLuint>(curFbo);
+                    slot->cubeTex = texture;
+                    slot->faceTarget = textarget;
+                    slot->w = w;
+                    slot->h = h;
+                    slot->intFmt = intFmt;
+                    slot->active = true;
+                    slot->dirty = false;
+                    if (static_cast<GLuint>(curFbo) == g_lastActiveDrawFbo) {
+                        g_activeCubeProxy = slot;
+                    }
+                    return;
+                }
+                slot->active = false;
+                if (g_activeCubeProxy == slot) {
+                    g_activeCubeProxy = nullptr;
+                }
+            }
+        }
+    } else if (attachment == 0x8CE0u) {
+        GLint curFbo = 0;
+        ::glGetIntegerv(GL_FRAMEBUFFER_BINDING, &curFbo);
+        if (CubeFboProxy* oldSlot = findCubeFboProxy(static_cast<GLuint>(curFbo))) {
+            if (oldSlot->dirty) {
+                flushCubeFboProxy(*oldSlot);
+            }
+            oldSlot->active = false;
+            oldSlot->dirty = false;
+            if (g_activeCubeProxy == oldSlot) {
+                g_activeCubeProxy = nullptr;
+            }
         }
     }
     ::glFramebufferTexture2D(target, attachment, textarget, texture, level);
@@ -2356,6 +3395,9 @@ void guestViewTracedGlUseProgram(GLuint program) {
     // draw the HUD's own 2D program makes.
     if (__builtin_expect(gfxTextProbeAnyEnabled(), 0)) {
         gfxTextProbeUseProgram(program);
+    }
+    if (!g_hostBinding) {
+        g_liveGuestProgram = program;
     }
     ::glUseProgram(program);
 }
@@ -2428,6 +3470,23 @@ void guestViewTracedGlViewport(GLint x, GLint y, GLsizei width, GLsizei height) 
             }
         }
     }
+    if (!g_hostBinding && width > 0 && height > 0) {
+        // If RR3 shrinks the viewport on our live full-screen 3D scene FBO (e.g. a quarter-res
+        // sub-pass at (0,0,W/4,H/4)) after full-screen 3D draws, snapshot full-screen depth
+        // BEFORE that sub-viewport pass can overwrite the bottom-left corner!
+        if (g_captureSceneDepth && g_sceneCaptureArmed &&
+            g_lastActiveDrawFbo == g_sceneCaptureFbo &&
+            !g_sceneFinalBlitted &&
+            (g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws) >= 10u &&
+            (x > 0 || y > 0 || width < g_sceneCaptureW || height < g_sceneCaptureH)) {
+            g_sceneFinalBlitted = blitSceneDepthFromFbo(
+                g_sceneCaptureFbo, g_liveDepthFbo, g_liveDepthTex,
+                g_liveDepthW, g_liveDepthH, g_sceneCaptureW, g_sceneCaptureH,
+                "scene-depth-blit", g_loggedSceneDepthBlit);
+        }
+        g_liveViewportW = static_cast<uint32_t>(width);
+        g_liveViewportH = static_cast<uint32_t>(height);
+    }
     ::glViewport(x, y, useWidth, useHeight);
 }
 
@@ -2461,6 +3520,19 @@ void guestViewTracedGlScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
             appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
                                 "scissor", 249, 0, diag);
         }
+    }
+    // Snapshot full-screen 3D scene depth BEFORE any sub-rectangle glScissor
+    // shrink (e.g. RR3's 1/4-res bottom-left (0,0,W/4,H/4) pass) overwrites it.
+    if (!g_hostBinding && g_captureSceneDepth && g_sceneCaptureArmed &&
+        g_lastActiveDrawFbo == g_sceneCaptureFbo &&
+        !g_sceneFinalBlitted &&
+        (g_sceneCarDraws + g_sceneWorldDraws + g_sceneGeneric3dDraws) >= 10u &&
+        width > 0 && height > 0 &&
+        (x > 0 || y > 0 || width < g_sceneCaptureW || height < g_sceneCaptureH)) {
+        g_sceneFinalBlitted = blitSceneDepthFromFbo(
+            g_sceneCaptureFbo, g_liveDepthFbo, g_liveDepthTex,
+            g_liveDepthW, g_liveDepthH, g_sceneCaptureW, g_sceneCaptureH,
+            "scene-depth-blit", g_loggedSceneDepthBlit);
     }
     ::glScissor(x, y, width, height);
 }
@@ -2535,7 +3607,44 @@ void guestViewTracedGlBindTexture(GLenum target, GLuint texture) {
             }
         }
     }
+    if (target == GL_TEXTURE_2D) {
+        g_liveBound2DTex = texture;
+    }
     ::glBindTexture(target, texture);
+}
+
+void guestViewTracedGlDeleteTextures(GLsizei n, const GLuint* textures) {
+    noteGlCallWithoutContext("glDeleteTextures",
+                              reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    if (n > 0 && textures != nullptr) {
+        for (GLsizei i = 0; i < n; ++i) {
+            const GLuint tex = textures[i];
+            if (tex == 0) continue;
+            if (tex == g_liveBound2DTex) {
+                g_liveBound2DTex = 0;
+            }
+            guestForgetTextureSize(tex);
+            for (size_t j = 0; j < g_cubeTexMetaCount; ++j) {
+                if (g_cubeTexMeta[j].tex == tex) {
+                    g_cubeTexMeta[j] = g_cubeTexMeta[g_cubeTexMetaCount - 1];
+                    --g_cubeTexMetaCount;
+                    break;
+                }
+            }
+            for (size_t j = 0; j < g_cubeFboProxyCount; ++j) {
+                if (g_cubeFboProxies[j].cubeTex == tex) {
+                    if (g_activeCubeProxy == &g_cubeFboProxies[j]) {
+                        g_activeCubeProxy = nullptr;
+                    }
+                    g_cubeFboProxies[j].active = false;
+                    g_cubeFboProxies[j].dirty = false;
+                    g_cubeFboProxies[j].cubeTex = 0;
+                }
+            }
+        }
+        liveDashHudOnDeleteTextures(n, textures);
+    }
+    ::glDeleteTextures(n, textures);
 }
 
 void guestViewTracedGlGenTextures(GLsizei n, GLuint* textures) {

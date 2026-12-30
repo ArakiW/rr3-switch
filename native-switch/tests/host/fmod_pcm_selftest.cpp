@@ -67,6 +67,9 @@ std::FILE* guestFopen(const char* path,const char*) {
     auto* f=std::tmpfile(); assert(f); std::fputs("bank",f); std::fwrite(wav.data(),1,wav.size(),f);return f;
 }
 uint32_t fmodAudioOutputHeadroom() { return room; }
+int weatherEffectiveMode() { return 0; }
+uint32_t weatherThunderSeq() { return 0; }
+float weatherEffectiveIntensity() { return 0.0f; }
 uint64_t fmodAudioStubEnqueuePcmInterleaved(const int16_t* p,uint32_t frames,uint32_t ch) {
     assert(ch==2 && frames<=4096); ++writes; captured.assign(p,p+frames*2);return frames*4;
 }
@@ -147,6 +150,117 @@ int main(int argc,char** argv){
     rr3::fmodShimPumpFrame();
     assert(groupEdges.size()==2 && groupEdges[1].find("from=0 to=0.5 chain=master:0.5")!=std::string::npos);
     fmodSoundRelease(s);
+    // Null-handle safety across every FMOD instance entry point (regression for
+    // hardware crash port-nro+0x16714 / far=0x45a from fmodChannelStop(nullptr)).
+    {
+        unsigned u = 0, u2 = 0; int iv = 0, iv2 = 0; bool bv = false, bv2 = false;
+        void* vp = nullptr; FMOD_SOUND_FORMAT sf{}; FMOD_DSP_RESAMPLER dr{};
+        FMOD_OUTPUTTYPE ot{}; FMOD_OPENSTATE os{}; FMOD_VECTOR vec{};
+        Sound* dummySound = reinterpret_cast<Sound*>(0x1234);
+        DSP* dummyDsp = reinterpret_cast<DSP*>(0x1234);
+        ChannelGroup* dummyGroup = reinterpret_cast<ChannelGroup*>(0x1234);
+        DSPConnection* dummyConn = reinterpret_cast<DSPConnection*>(0x1234);
+        Channel* dummyCh = reinterpret_cast<Channel*>(0x1234);
+        System* dummySys = reinterpret_cast<System*>(0x1234);
+
+        assert(fmodSystemInit(nullptr, 64, 0, nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemCreateSound(nullptr, "x", 0, nullptr, &dummySound) == FMOD_ERR_INVALID_HANDLE && dummySound == nullptr);
+        dummySound = reinterpret_cast<Sound*>(0x1234);
+        assert(fmodSystemCreateStream(nullptr, "x", 0, nullptr, &dummySound) == FMOD_ERR_INVALID_HANDLE && dummySound == nullptr);
+        assert(fmodSystemCreateDSPByType(nullptr, static_cast<FMOD_DSP_TYPE>(0), &dummyDsp) == FMOD_ERR_INVALID_HANDLE && dummyDsp == nullptr);
+        dummyDsp = reinterpret_cast<DSP*>(0x1234);
+        assert(fmodSystemCreateDSP(nullptr, nullptr, &dummyDsp) == FMOD_ERR_INVALID_HANDLE && dummyDsp == nullptr);
+        assert(fmodSystemCreateChannelGroup(nullptr, "g", &dummyGroup) == FMOD_ERR_INVALID_HANDLE && dummyGroup == nullptr);
+        assert(fmodSystemAddDSP(nullptr, nullptr, &dummyConn) == FMOD_ERR_INVALID_HANDLE && dummyConn == nullptr);
+        assert(fmodSystemGetDSPClock(nullptr, &u, &u2) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemGetDSPBufferSize(nullptr, &u, &iv) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemSetDSPBufferSize(nullptr, 1024, 4) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemGetSoftwareFormat(nullptr, &iv, &sf, &iv2, &iv, &dr, &iv2) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemSetSoftwareFormat(nullptr, 48000, sf, 2, 2, dr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemGetOutput(nullptr, &ot) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemPlaySound(nullptr, FMOD_CHANNEL_INVALID, nullptr, false, &dummyCh) == FMOD_ERR_INVALID_HANDLE && dummyCh == nullptr);
+        dummyCh = reinterpret_cast<Channel*>(0x1234);
+        assert(fmodSystemPlaySound(sys, FMOD_CHANNEL_INVALID, nullptr, false, &dummyCh) != FMOD_OK && dummyCh == nullptr);
+        assert(fmodSystemSetSpeakerMode(nullptr, static_cast<FMOD_SPEAKERMODE>(0)) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemSet3DNumListeners(nullptr, 1) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemSet3DListenerAttributes(nullptr, 0, &vec, &vec, &vec, &vec) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemGetVersion(nullptr, &u) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemUpdate(nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSystemRelease(nullptr) == FMOD_ERR_INVALID_HANDLE);
+
+        dummyConn = reinterpret_cast<DSPConnection*>(0x1234);
+        assert(fmodChannelGroupAddDSP(nullptr, nullptr, &dummyConn) == FMOD_ERR_INVALID_HANDLE && dummyConn == nullptr);
+        assert(fmodChannelGroupAddGroup(nullptr, nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelGroupSetVolume(nullptr, 1.f) == FMOD_ERR_INVALID_HANDLE);
+
+        assert(fmodDSPSetParameter(nullptr, 0, 1.f) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodDSPGetUserData(nullptr, &vp) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodDSPGetSystemObject(nullptr, &dummySys) == FMOD_ERR_INVALID_HANDLE && dummySys == nullptr);
+        assert(fmodDSPRelease(nullptr) == FMOD_ERR_INVALID_HANDLE);
+
+        assert(fmodSoundGetUserData(nullptr, &vp) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSoundSetUserData(nullptr, nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSoundGetOpenState(nullptr, &os, &u, &bv, &bv2) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSoundGetLength(nullptr, &u, 1) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodSoundRelease(nullptr) == FMOD_ERR_INVALID_HANDLE);
+
+        assert(fmodChannelGetPosition(nullptr, &u, 1) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelGetUserData(nullptr, &vp) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetUserData(nullptr, nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetCallback(nullptr, channelCb) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetPosition(nullptr, 0, 1) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetFrequency(nullptr, 48000.f) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetLoopCount(nullptr, 0) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetLoopPoints(nullptr, 0, 2, 0, 2) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSet3DAttributes(nullptr, &vec, &vec) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetChannelGroup(nullptr, nullptr) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSet3DDopplerLevel(nullptr, 1.f) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSet3DMinMaxDistance(nullptr, 1.f, 10.f) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelStop(nullptr) == FMOD_ERR_INVALID_HANDLE);
+        dummyConn = reinterpret_cast<DSPConnection*>(0x1234);
+        assert(fmodChannelAddDSP(nullptr, nullptr, &dummyConn) == FMOD_ERR_INVALID_HANDLE && dummyConn == nullptr);
+        assert(fmodChannelGetMode(nullptr, &u) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetMode(nullptr, 0) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelGetPaused(nullptr, &bv) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetPaused(nullptr, true) == FMOD_ERR_INVALID_HANDLE);
+        assert(fmodChannelSetVolume(nullptr, 1.f) == FMOD_ERR_INVALID_HANDLE);
+    }
+
+    // Expanded pool capacity (>256 sounds) & FMOD Ex voice stealing (>1024 channels)
+    // for 20-43 car races (Spa, Daytona Speedway, multi-race sessions).
+    {
+        FMOD_CREATESOUNDEXINFO mi{};
+        mi.cbsize = sizeof(mi);
+        mi.length = wav.size();
+        std::vector<Sound*> burstSounds;
+        burstSounds.reserve(300);
+        for (int k = 0; k < 300; ++k) {
+            Sound* bs = nullptr;
+            assert(fmodSystemCreateSound(sys, reinterpret_cast<const char*>(wav.data()),
+                                         0x10000012, &mi, &bs) == FMOD_OK && bs != nullptr);
+            burstSounds.push_back(bs);
+        }
+        // Saturate all 1024 channels with paused voices, then exceed capacity and verify
+        // voice stealing succeeds cleanly (never returning null or crashing).
+        std::vector<Channel*> burstCh;
+        burstCh.reserve(1050);
+        int stolenTag = 42;
+        for (int k = 0; k < 1050; ++k) {
+            Channel* ch = nullptr;
+            assert(fmodSystemPlaySound(sys, FMOD_CHANNEL_INVALID, burstSounds[k % burstSounds.size()],
+                                       true, &ch) == FMOD_OK && ch != nullptr);
+            fmodChannelSetUserData(ch, &stolenTag);
+            burstCh.push_back(ch);
+        }
+        // Stop every channel cleanly and release all 300 sounds.
+        for (Channel* ch : burstCh) {
+            assert(fmodChannelStop(ch) == FMOD_OK);
+        }
+        for (Sound* bs : burstSounds) {
+            assert(fmodSoundRelease(bs) == FMOD_OK);
+        }
+    }
+
     if(argc>1) {
         realFile=argv[1];fmodSystemCreateStream(sys,realFile,0,nullptr,&s);
         assert((s->clip.data || s->mp3Stream) && gStats.mp3Loads==1); fmodSystemPlaySound(sys,FMOD_CHANNEL_INVALID,s,false,&voice);

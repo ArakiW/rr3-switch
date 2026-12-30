@@ -74,15 +74,25 @@ GUEST_REQUESTS = (
     "minion_pro_italic.otf",
     "myriadp0.otf",
     "r3_symbols.ttf",
+    "r3_decals.ttf",
 )
 
-# The ICON font, and the decal face that is not drawn with.
+# The ICON and DECAL art fonts — BOTH are opened as themselves (never drawn
+# as Latin letters).
 ICON_FACE = "r3_symbols.ttf"
 DECAL_FACE = "r3_decals.ttf"
 
-# THE SIZE OF THE ICON FONT THE GUEST REALLY MAPS.  The card's loose copy
-# is 72,468 bytes and is a DIFFERENT font.
+# Exact sizes of the art fonts mapped by RR3 from files/.depot/.
 ICON_FONT_BYTES = 125764
+DECAL_FONT_BYTES = 312380
+
+# Custom vinyl codepoints in r3_decals.ttf (U+00D0..U+00DC showed mojibake
+# Latin letters in Customisation Vinyls before r3_decals.ttf was opened).
+DECAL_CODEPOINTS = (
+    0x0023, 0x0029, 0x0036,
+    0x00D0, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5,
+    0x00D6, 0x00D7, 0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC,
+)
 
 # The codepoints the guest draws with the icon font, measured from the
 # q121 run (archive 20261102-172615-eden-rr3-q121-no-early-gl). Every one
@@ -148,13 +158,25 @@ def check_table(source: str):
     assert table[ICON_FACE] == ICON_FACE, (
         f"the icon font is mapped to {table.get(ICON_FACE)}")
 
-    # 3. THE DECAL FONT IS NOT DRAWN WITH.
-    assert DECAL_FACE not in table, (
-        f"{DECAL_FACE} is the game's decal font and the guest has not asked "
-        "for it")
-    assert f'"{DECAL_FACE}"' in source, (
-        f"{DECAL_FACE} is not even listed as a non-text face, so the port does "
-        "not know it is art")
+    # 3. THE DECAL FONT IS OPENED AS ITSELF AND MARKED AS ART (NO TEXT SUBSTITUTION).
+    assert DECAL_FACE in table, (
+        f"{DECAL_FACE} is the game's customisation vinyl font; without an "
+        "entry custom vinyl thumbnails render as Latin mojibake letters")
+    assert table[DECAL_FACE] == DECAL_FACE, (
+        f"the decal font is mapped to {table.get(DECAL_FACE)}")
+    assert "kArtFaces[]" in source and f'"{DECAL_FACE}"' in source and f'"{ICON_FACE}"' in source, (
+        "both r3_symbols.ttf and r3_decals.ttf must be registered in kArtFaces[] "
+        "so missing art codepoints never fall back to CJK/shared text fonts")
+    # Systemic depot coverage: if the .depot staging directory is present,
+    # EVERY single .ttf / .otf file inside it must be covered by kGameFaces[].
+    if DEPOT.is_dir():
+        depot_fonts = sorted(
+            p.name for p in DEPOT.iterdir()
+            if p.is_file() and p.suffix.lower() in (".ttf", ".otf")
+        )
+        missing_from_table = [f for f in depot_fonts if f not in table]
+        assert not missing_from_table, (
+            f"depot fonts missing from kGameFaces[]: {missing_from_table}")
 
     # 4. NO SUBSTRING NEEDLE IS LEFT.
     old_style = re.findall(r'\{"([A-Za-z]+)(?:-Bold)?",\s*"romfs:/ui/', source)
@@ -167,18 +189,16 @@ def check_table(source: str):
 def check_build():
     build = BUILD.read_text(encoding="utf-8")
     for name in GUEST_REQUESTS:
-        assert f"'{name}'" in build or name == ICON_FACE, (
+        assert f"'{name}'" in build or name in (ICON_FACE, DECAL_FACE), (
             f"the build does not copy {name} into the romfs")
     assert "ConduitITCPro-Regular.otf" in build and "ConduitITCPro-Bold.otf" in build, (
         "the two Conduit faces are the port's universal fallback and must "
         "stay REQUIRED")
-    # THE ICON FONT IS STAGED, AND THE WRONG COPY IS REFUSED.
-    assert ICON_FACE in build, (
-        "the build does not stage the icon font, so the icons stay letters")
-    assert str(ICON_FONT_BYTES) in build, (
-        "the build does not check the icon font's size, so the card's other "
-        "72,468-byte file could be shipped and the icons would be the wrong "
-        "art")
+    # BOTH ART FONTS ARE STAGED AND SIZE-CHECKED.
+    assert ICON_FACE in build and str(ICON_FONT_BYTES) in build, (
+        "the build does not stage & size-check r3_symbols.ttf")
+    assert DECAL_FACE in build and str(DECAL_FONT_BYTES) in build, (
+        "the build does not stage & size-check r3_decals.ttf")
     stage = STAGE.read_text(encoding="utf-8")
     assert "files/.depot/" in stage, (
         "the staging tool does not read the game's depot")
@@ -227,6 +247,31 @@ def check_shipped_faces():
             f"only {wider} of {len(ICON_CODEPOINTS)} icon code points are "
             "wider in the icon font than in Conduit; the fix would not change "
             "anything on screen")
+    # Also verify r3_decals.ttf (if staged in romfs or depot) carries real
+    # decal shapes at U+00D0..U+00DC instead of Conduit Latin letters.
+    decal = ROMFS_UI / DECAL_FACE
+    if not decal.is_file():
+        decal = DEPOT / DECAL_FACE
+    if decal.is_file():
+        dsize = decal.stat().st_size
+        assert dsize == DECAL_FONT_BYTES, (
+            f"{DECAL_FACE} is {dsize} bytes, expected {DECAL_FONT_BYTES}")
+        dupem, dascent, dcmap = font_facts(decal)
+        assert dupem == 2048, f"r3_decals.ttf em is {dupem}, expected 2048"
+        assert abs(dascent - 2.748) < 0.02, f"r3_decals.ttf ascent is {dascent:.3f} em"
+        dmissing = [cp for cp in DECAL_CODEPOINTS if cp not in dcmap]
+        assert not dmissing, (
+            "r3_decals.ttf missing decal codepoints: "
+            + ", ".join("U+%04X" % cp for cp in dmissing))
+        if conduit.is_file():
+            dwider = 0
+            for cp in DECAL_CODEPOINTS:
+                art = ink_of(decal, cp)
+                letter = ink_of(conduit, cp)
+                if art is not None and letter is not None and art[0] > letter[0]:
+                    dwider += 1
+            assert dwider >= len(DECAL_CODEPOINTS) - 2, (
+                f"only {dwider} of {len(DECAL_CODEPOINTS)} decal code points are wider than Conduit")
     return len(ICON_CODEPOINTS)
 
 
@@ -236,9 +281,8 @@ def main() -> int:
     check_build()
     pinned = check_shipped_faces()
 
-    print(f"PASS: the port's face table matches {len(GUEST_REQUESTS)} guest "
-          f"requests by exact name, the icon font ({ICON_FACE}) is opened as "
-          "itself, and the decal font is excluded")
+    print(f"PASS: the port's face table matches all {len(GUEST_REQUESTS)} guest "
+          f"requests by exact name, including {ICON_FACE} and {DECAL_FACE}")
     if pinned:
         print(f"      {pinned} icon code points measured in the shipped "
               "faces: art in the icon font, letters in Conduit")

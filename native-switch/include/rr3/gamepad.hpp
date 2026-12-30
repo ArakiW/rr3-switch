@@ -294,8 +294,11 @@ inline int guestFromName(const char* name) {
 // paddle either -- the mapping file can still be extended for them.)
 
 inline float byteToUnit(uint8_t value) {
-    // 0..255 -> -1..+1, with 128 at the centre.
-    return (static_cast<float>(value) - 128.0f) / 127.0f;
+    // 0..255 -> -1..+1 symmetrically, with 127/128 neutral at exact 0.0f.
+    if (value == 127u || value == 128u) {
+        return 0.0f;
+    }
+    return (static_cast<float>(value) - 127.5f) / 127.5f;
 }
 
 inline float byteToPositive(uint8_t value) {
@@ -328,12 +331,12 @@ inline void applyHat(uint8_t hat, uint32_t* bits) {
 }
 
 // The SONY BUTTON MASKS (the Linux driver's, again):
-//   buttons[0]  bits 0..1 the hat, bit 4 square, 5 cross, 6 circle, 7 triangle
+//   buttons[0]  bits 0..3 the hat (0..7 directions, 8 = neutral), bit 4 square, 5 cross, 6 circle, 7 triangle
 //   buttons[1]  0 L1, 1 R1, 2 L2, 3 R2, 4 create/share, 5 options, 6 L3, 7 R3
 //   buttons[2]  0 PS/home, 1 touchpad, 2 mic mute
 inline uint32_t sonyButtons(const uint8_t* buttons) {
     uint32_t bits = 0;
-    applyHat(static_cast<uint8_t>(buttons[0] & 0x03u), &bits);
+    applyHat(static_cast<uint8_t>(buttons[0] & 0x0Fu), &bits);
     if (buttons[0] & 0x10u) bits |= (1u << kInX);      // square
     if (buttons[0] & 0x20u) bits |= (1u << kInA);      // cross
     if (buttons[0] & 0x40u) bits |= (1u << kInB);      // circle

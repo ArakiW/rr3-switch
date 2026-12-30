@@ -1,7 +1,10 @@
 #include "rr3/elf_preflight.hpp"
 #include "rr3/fmod_audio_stub.hpp"
 #include "rr3/recovery_guard.hpp"
+#include "rr3/rra_260815_patches.hpp"
+#include "rr3/switch_platform.hpp"
 #include "rr3/symbol_resolver.hpp"
+#include "rr3/timetrial_mode.hpp"
 #include "rr3/tls_probe.hpp"
 
 #include <switch.h>
@@ -305,6 +308,7 @@ extern "C" void* guestCodeWritableAddress(uintptr_t guestAddress) {
 }
 bool rebaseImagesToRuntimeBase(const uintptr_t* abandonedBiases,
                                ElfLoaderSession* result);
+void applyMainGameCustomGridVtableHooks(CrossImage& image);
 
 uint64_t alignDown(uint64_t value) {
     return value & ~(kPageSize - 1);
@@ -2004,6 +2008,7 @@ bool rebaseImagesToRuntimeBase(const uintptr_t* abandonedBiases,
         verifyLoaderLifecycleArray(image, image.finiArrayAddress, image.finiArraySize,
                                    &check.finalizers, &check);
         auditRelro(image, &check);
+        applyMainGameCustomGridVtableHooks(image);
         if (check.invalidRelocations != 0 ||
             check.verifiedWrites != check.patchedRelocations) {
             char diag[200];
@@ -2378,6 +2383,373 @@ bool isMainGameImage(const CrossImage& image) {
     return image.soname == "libRealRacing3.so";
 }
 
+void applyMainGameCustomGridVtableHooks(CrossImage& image) {
+    if (!isMainGameImage(image)) {
+        return;
+    }
+    uintptr_t applyHook = 0;
+    uintptr_t placeHook = 0;
+    timeTrialGetCustomGridHooks(&applyHook, &placeHook);
+    if (applyHook == 0 || placeHook == 0) {
+        return;
+    }
+    const uintptr_t bias = image.loadBias();
+    constexpr uint64_t kStdGridVtApplyVa = 0x1EA6DA0ULL;
+    constexpr uint64_t kStdGridVtPlaceVa = 0x1EA6DA8ULL;
+    constexpr uint64_t kMlGridVtApplyVa  = 0x1E48418ULL;
+    constexpr uint64_t kMlGridVtPlaceVa  = 0x1E48420ULL;
+    constexpr uint64_t kStdGridApplyOrig = 0x101F1D8ULL;
+    constexpr uint64_t kStdGridPlaceOrig = 0x101F25CULL;
+    const uintptr_t expectedApply = bias + kStdGridApplyOrig;
+    const uintptr_t expectedPlace = bias + kStdGridPlaceOrig;
+    int patched = 0;
+    auto patchVt = [&](uint64_t slotVa, uintptr_t expected, uintptr_t hook) {
+        if (!image.containsFileData(slotVa, sizeof(uintptr_t))) {
+            return;
+        }
+        unsigned char* dst = image.pointer(slotVa);
+        uintptr_t cur = 0;
+        std::memcpy(&cur, dst, sizeof(cur));
+        if (cur == hook) {
+            ++patched;
+            return;
+        }
+        if (cur != expected) {
+            return;
+        }
+        std::memcpy(dst, &hook, sizeof(hook));
+        ++patched;
+    };
+    patchVt(kStdGridVtApplyVa, expectedApply, applyHook);
+    patchVt(kStdGridVtPlaceVa, expectedPlace, placeHook);
+    patchVt(kMlGridVtApplyVa, expectedApply, applyHook);
+    patchVt(kMlGridVtPlaceVa, expectedPlace, placeHook);
+    timeTrialNotifyCustomGridPreSealed(expectedApply, expectedPlace, patched);
+    char diag[160];
+    __builtin_snprintf(diag, sizeof(diag),
+                       "preseal-custom-grid-hook patched=%d bias=0x%llx apply_orig=0x%llx place_orig=0x%llx",
+                       patched, static_cast<unsigned long long>(bias),
+                       static_cast<unsigned long long>(expectedApply),
+                       static_cast<unsigned long long>(expectedPlace));
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "custom-grid-hook-preseal", static_cast<unsigned long long>(patched),
+                        static_cast<unsigned long long>(bias), diag);
+
+    // v0.42.0: Pre-seal RaceCamera::BuildMatrix (0x1341974) hook for NFS 2015 Dynamic Chase Camera.
+    // Patches both the 16 view-mode dispatch slots (0x1ecc2f8..0x1ecc4d8) in .data.rel.ro AND writes
+    // the 64-bit host hook pointer at cave 0x00987718 (used by the direct-call trampoline at 0x00987710).
+    uintptr_t chaseHookAddr = 0;
+    timeTrialGetChaseCamHook(&chaseHookAddr);
+    if (chaseHookAddr != 0) {
+        constexpr uintptr_t kBuildMatrixOrigVa = 0x01341974ULL;
+        const uintptr_t expectedBuildMatrix = bias + kBuildMatrixOrigVa;
+        constexpr uintptr_t kRaceCamVtSlots[16] = {
+            0x1ECC2F8ULL, 0x1ECC308ULL, 0x1ECC318ULL, 0x1ECC328ULL,
+            0x1ECC338ULL, 0x1ECC348ULL, 0x1ECC358ULL, 0x1ECC378ULL,
+            0x1ECC3D8ULL, 0x1ECC478ULL, 0x1ECC488ULL, 0x1ECC498ULL,
+            0x1ECC4A8ULL, 0x1ECC4B8ULL, 0x1ECC4C8ULL, 0x1ECC4D8ULL,
+        };
+        int camPatched = 0;
+        for (uintptr_t slotVa : kRaceCamVtSlots) {
+            if (image.containsFileData(slotVa, sizeof(uintptr_t))) {
+                unsigned char* dst = image.pointer(slotVa);
+                uintptr_t cur = 0;
+                std::memcpy(&cur, dst, sizeof(cur));
+                if (cur == expectedBuildMatrix || cur == chaseHookAddr) {
+                    std::memcpy(dst, &chaseHookAddr, sizeof(chaseHookAddr));
+                    ++camPatched;
+                }
+            }
+        }
+        // Populate the 64-bit literal target for the direct-call trampoline at 0x00987710..0x0098771F
+        constexpr uintptr_t kChaseTrampolineLitVa = 0x00987718ULL;
+        if (image.containsFileData(kChaseTrampolineLitVa, sizeof(uintptr_t))) {
+            std::memcpy(image.pointer(kChaseTrampolineLitVa), &chaseHookAddr, sizeof(uintptr_t));
+            ++camPatched;
+        }
+        timeTrialNotifyChaseCamPreSealed(expectedBuildMatrix, camPatched);
+        char cdiag[160];
+        __builtin_snprintf(cdiag, sizeof(cdiag),
+                           "preseal-chase-cam-hook patched=%d orig=0x%llx hook=0x%llx",
+                           camPatched,
+                           static_cast<unsigned long long>(expectedBuildMatrix),
+                           static_cast<unsigned long long>(chaseHookAddr));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            "chase-cam-hook-preseal", static_cast<unsigned long long>(camPatched),
+                            static_cast<unsigned long long>(bias), cdiag);
+    }
+}
+
+// Pre-seal guest .text patches for libRealRacing3.so.
+// Applied directly to image.image BEFORE mapSegmentedImages() (NSP CodeMemory)
+// and BEFORE mapProcessCodeImages() (NRO ModuleCode / Eden heap) flush D-cache
+// and seal executable pages. Never calls armICacheInvalidate on live aliases.
+void applyMainGamePreSealPatches(CrossImage& image) {
+    if (!isMainGameImage(image)) {
+        return;
+    }
+
+    // Patch 1: EventLeaderboardScreen::OnLeaderboardReceived (0xDA2954..0xDA2AC8)
+    // Prevent empty/zero offline CC_Sync leaderboard responses from overwriting
+    // local EventSaveData best lap times with 0 or resetting them to -1.
+    // Turning 0xDA2A68 (`tbz w0, #0, 0xda2a7c`, 0x360000A0) into `nop`
+    // (0xD503201F) takes the existing clean early-return epilogue at 0xDA2A6C.
+    constexpr uint64_t kTimeTrialLeaderboardPatchVa = 0xDA2A68ULL;
+    constexpr uint32_t kTimeTrialLeaderboardOriginal = 0x360000A0U;
+    constexpr uint32_t kArm64Nop = 0xD503201FU;
+
+    // Patch 2: EventSaveData::UpdateBest (0x9B9ECC..0x9B9ED0)
+    // Widen empty bestTimeMs check from `cmn w8, #1; b.eq` (== -1) to
+    // `cmp w8, #0; b.le` (<= 0) so existing saves clobbered to 0 by older
+    // fake leaderboard responses self-heal on the next Time Trial finish.
+    constexpr uint64_t kTimeTrialZeroHealCmpVa = 0x9B9ECCULL;
+    constexpr uint32_t kTimeTrialZeroHealCmpOriginal = 0x3100051FU;
+    constexpr uint32_t kTimeTrialZeroHealCmpPatched = 0x7100011FU;
+    constexpr uint64_t kTimeTrialZeroHealBrVa = 0x9B9ED0ULL;
+    constexpr uint32_t kTimeTrialZeroHealBrOriginal = 0x54000080U;
+    constexpr uint32_t kTimeTrialZeroHealBrPatched = 0x5400008DU;
+
+    auto patchWord = [&](uint64_t va, uint32_t expected, uint32_t replacement,
+                         const char* tag) -> bool {
+        if (!image.containsFileData(va, sizeof(uint32_t))) {
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "timetrial-best-patch-oob", va, 0);
+            return false;
+        }
+        unsigned char* dst = image.pointer(va);
+        uint32_t current = 0;
+        std::memcpy(&current, dst, sizeof(current));
+        if (current == replacement) {
+            return true;
+        }
+        if (current != expected) {
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "timetrial-best-patch-mismatch", va, current);
+            return false;
+        }
+        std::memcpy(dst, &replacement, sizeof(replacement));
+        appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                            tag, va, replacement);
+        return true;
+    };
+
+    patchWord(kTimeTrialLeaderboardPatchVa, kTimeTrialLeaderboardOriginal,
+              kArm64Nop, "timetrial-best-patch-applied");
+    if (image.containsFileData(kTimeTrialZeroHealCmpVa, 8)) {
+        uint32_t cur0 = 0;
+        uint32_t cur1 = 0;
+        std::memcpy(&cur0, image.pointer(kTimeTrialZeroHealCmpVa), sizeof(cur0));
+        std::memcpy(&cur1, image.pointer(kTimeTrialZeroHealBrVa), sizeof(cur1));
+        if (cur0 == kTimeTrialZeroHealCmpOriginal &&
+            cur1 == kTimeTrialZeroHealBrOriginal) {
+            patchWord(kTimeTrialZeroHealCmpVa, kTimeTrialZeroHealCmpOriginal,
+                      kTimeTrialZeroHealCmpPatched, "timetrial-zero-heal-cmp");
+            patchWord(kTimeTrialZeroHealBrVa, kTimeTrialZeroHealBrOriginal,
+                      kTimeTrialZeroHealBrPatched, "timetrial-zero-heal-br");
+        }
+    }
+
+    // Patch 3: Car::Load m_ExpiryTime clear (0xC65508)
+    // RR3 v13.x bakes past license-expiry Unix timestamps into Car+784
+    // (m_ExpiryTime) for NASCAR / Daytona and other expired motorsport cars.
+    // With live CLOCK_REALTIME in 2026+, Car::IsExpired (0xC67084) and
+    // CarMarket::GetSeriesExpiryTime (0x1548254) hide every unowned expired
+    // car and series, leaving NASCAR completely empty (0/0) and blocking
+    // Daytona NASCAR events offline. Changing `str x8, [x20, #784]`
+    // (0xF9018A88) to `str xzr, [x20, #784]` (0xF9018A9F) keeps real wall
+    // time intact while marking all cars non-expiring (m_ExpiryTime = 0).
+    constexpr uint64_t kCarExpiryPatchVa = 0xC65508ULL;
+    constexpr uint32_t kCarExpiryOriginal = 0xF9018A88U;
+    constexpr uint32_t kCarExpiryPatched = 0xF9018A9FU;
+    patchWord(kCarExpiryPatchVa, kCarExpiryOriginal,
+              kCarExpiryPatched, "car-expiry-patch-applied");
+
+    // Patch 3b: TrackManager::VerifyTrackFmcHash bypass (0x14232A4..0x14232A8)
+    // RR3 checks loaded track .fmc MD5 hashes against stock eds-AndroidHigh.plist
+    // entries at RaceLoadingStep stage 36 (0xB06C9C). Custom AC track mods produce
+    // new collision .fmc files with new hashes; failing this check aborts the race
+    // with GAMETEXT_TRACK_DATA_FAILED_TO_LOAD_ERROR_MESSAGE and crashes in async
+    // pause cleanup (0xB107A8). VerifyTrackFmcHash is a pure bool query; returning
+    // true (`mov w0, #1; ret`) cleanly allows custom AC track mods to load and run.
+    constexpr uint64_t kTrackFmcHashBypassVa0 = 0x14232A4ULL;
+    constexpr uint32_t kTrackFmcHashOrig0 = 0xA9BC7BFDU;  // stp x29, x30, [sp, #-64]!
+    constexpr uint32_t kTrackFmcHashPatch0 = 0x52800020U; // mov w0, #1
+    constexpr uint64_t kTrackFmcHashBypassVa1 = 0x14232A8ULL;
+    constexpr uint32_t kTrackFmcHashOrig1 = 0xF9000BF7U;  // str x23, [sp, #16]
+    constexpr uint32_t kTrackFmcHashPatch1 = 0xD65F03C0U; // ret
+    if (image.containsFileData(kTrackFmcHashBypassVa0, 8)) {
+        uint32_t f0 = 0;
+        uint32_t f1 = 0;
+        std::memcpy(&f0, image.pointer(kTrackFmcHashBypassVa0), sizeof(f0));
+        std::memcpy(&f1, image.pointer(kTrackFmcHashBypassVa1), sizeof(f1));
+        if (f0 == kTrackFmcHashOrig0 && f1 == kTrackFmcHashOrig1) {
+            patchWord(kTrackFmcHashBypassVa0, kTrackFmcHashOrig0,
+                      kTrackFmcHashPatch0, "mod-fmc-hash-bypass-applied");
+            patchWord(kTrackFmcHashBypassVa1, kTrackFmcHashOrig1,
+                      kTrackFmcHashPatch1, "mod-fmc-hash-bypass-ret");
+        }
+    }
+
+    // Patch 3c: Custom Race / Time Trial NULL CareerEvent* hardware MMU crash guards.
+    // Custom Cup (gameMode=2) and 1-Lap Time Trial (gameMode=18) run without a
+    // CareerEvent* (G + 0x113A0 == NULL), matching DebugRaceSelector (0x9f613c).
+    // Most of GameScene / StandardRaceMode already checks CareerEvent* != NULL,
+    // except 4 unguarded dereferences that cause instant L1 translation faults on
+    // real Switch hardware (silently masked under Eden ignore_memory_aborts=true):
+    //   1) 0x103DA78: StandardRaceMode ctor (0x103d9fc) `ldr w4, [x20]`
+    //   2) 0x103DBA4: StandardRaceMode alt ctor (0x103db50) `ldr w4, [x19]`
+    //   3) 0x0C68018: CareerEvent::GetGridPosition(this=x0) reads [x0,#192]/[x0,#312]
+    //   4) 0x1041BDC: TimeTrial event-id read `ldr w2, [x8]`
+    // Plus 0x0B057A8 (`bl 0x109f730`), which pops a developer "Warning: Can't get
+    // number of laps from careeer event because it's nullptr" modal before
+    // returning G->laps cleanly.
+    // Stubs live in the verified all-zero .text cave 0x009876C0..0x00987700
+    // (284 zero bytes precede RRA's cave at 0x009877DC).
+    {
+        constexpr uint64_t kCustomNullCaveVa = 0x009876C0ULL;
+        constexpr uint32_t kCustomNullCaveWords[16] = {
+            // 0x009876C0: Guard 0x103DA78 (`mov w4, wzr; cbz x20, +8; ldr w4, [x20]; b 0x103DA7C`)
+            0x2A1F03E4U, 0xB4000054U, 0xB9400284U, 0x141AD8ECU,
+            // 0x009876D0: Guard 0x103DBA4 (`mov w4, wzr; cbz x19, +8; ldr w4, [x19]; b 0x103DBA8`)
+            0x2A1F03E4U, 0xB4000053U, 0xB9400264U, 0x141AD933U,
+            // 0x009876E0: Guard 0x0C68018 (`cbnz x0, +8; ret; stp x29, x30, [sp, #-32]!; b 0xC6801C`)
+            0xB5000040U, 0xD65F03C0U, 0xA9BE7BFDU, 0x140B824CU,
+            // 0x009876F0: Guard 0x1041BDC (`mov w2, wzr; cbz x8, +8; ldr w2, [x8]; b 0x1041BE0`)
+            0x2A1F03E2U, 0xB4000048U, 0xB9400102U, 0x141AE939U,
+        };
+        constexpr size_t kCustomNullCaveBytes = sizeof(kCustomNullCaveWords);
+        if (image.containsFileData(kCustomNullCaveVa, kCustomNullCaveBytes)) {
+            unsigned char* caveDst = image.pointer(kCustomNullCaveVa);
+            bool caveReady = (std::memcmp(caveDst, kCustomNullCaveWords, kCustomNullCaveBytes) == 0);
+            if (!caveReady) {
+                bool allZero = true;
+                for (size_t k = 0; k < kCustomNullCaveBytes; ++k) {
+                    if (caveDst[k] != 0) {
+                        allZero = false;
+                        break;
+                    }
+                }
+                if (allZero) {
+                    std::memcpy(caveDst, kCustomNullCaveWords, kCustomNullCaveBytes);
+                    caveReady = true;
+                }
+            }
+            if (caveReady) {
+                patchWord(0x0103DA78ULL, 0xB9400284U, 0x17E52712U, "custom-cup-null-event-guard-1");
+                patchWord(0x0103DBA4ULL, 0xB9400264U, 0x17E526CBU, "custom-cup-null-event-guard-2");
+                patchWord(0x00C68018ULL, 0xA9BE7BFDU, 0x17F47DB2U, "custom-cup-null-gridpos-guard");
+                patchWord(0x01041BDCULL, 0xB9400102U, 0x17E516C5U, "custom-tt-null-event-guard");
+                patchWord(0x00B057A8ULL, 0x941667E2U, kArm64Nop, "custom-cup-laps-warn-nop");
+            }
+        }
+    }
+
+    // Patch Suite 3b (v0.42.0):
+    //   1. EliminationMode::EliminationMode (0x00FF919C) NULL CareerEvent* guard at cave 0x00987700..0x0098770F
+    //   2. RaceCamera::BuildMatrix direct-call trampoline (0x01342CE8) at cave 0x00987710..0x0098771F
+    //      (literal target at 0x00987718 is filled right after relocation in installPreSealCustomGridHooks).
+    {
+        constexpr uint64_t kCustomExtCaveVa = 0x00987700ULL;
+        constexpr uint32_t kCustomExtCaveWords[8] = {
+            // 0x00987700: Guard 0x00FF919C (`mov w4, wzr; cbz x23, +8; ldr w4, [x23]; b 0x00FF91A0`)
+            0x2A1F03E4U, 0xB4000057U, 0xB94002E4U, 0x1419C6A5U,
+            // 0x00987710: RaceCamera::BuildMatrix trampoline (`ldr x16, #0x987718; br x16; .quad 0`)
+            0x58000050U, 0xD61F0200U, 0x00000000U, 0x00000000U,
+        };
+        constexpr size_t kCustomExtCaveBytes = sizeof(kCustomExtCaveWords);
+        if (image.containsFileData(kCustomExtCaveVa, kCustomExtCaveBytes)) {
+            unsigned char* dst = image.pointer(kCustomExtCaveVa);
+            bool ready = (std::memcmp(dst, kCustomExtCaveWords, 6 * sizeof(uint32_t)) == 0);
+            if (!ready) {
+                bool allZero = true;
+                for (size_t k = 0; k < kCustomExtCaveBytes; ++k) {
+                    if (dst[k] != 0) {
+                        allZero = false;
+                        break;
+                    }
+                }
+                if (allZero) {
+                    std::memcpy(dst, kCustomExtCaveWords, kCustomExtCaveBytes);
+                    ready = true;
+                }
+            }
+            if (ready) {
+                patchWord(0x00FF919CULL, 0xB94002E4U, 0x17E63959U, "custom-elim-null-event-guard");
+                patchWord(0x01342CE8ULL, 0x97FFFB23U, 0x97D9128AU, "chase-cam-buildmatrix-trampoline");
+            }
+        }
+    }
+
+    // Patch Suite 4: Curated RealRacingArchive 14.0.1 (260815) pre-seal patches.
+    //   - Always-on (20 patches): native 12-element optical Lens Flare, hardware
+    //     MSAA EXT/IMG pairing + graceful AA_LEVEL=0 fallback, loading-screen fix,
+    //     RacerManager NULL mesh crash guard, vinyl layer cap 50->2333, delisted
+    //     car/series expiry clears, M$ daily/wallet QoL, and offline Store free IAP.
+    //   - Optional Full Unlock (29 patches, gated by L+R+- menu `unlock_all=1`,
+    //     default OFF to preserve linear career progression): all series/PR=0/
+    //     trophy/tier/RoundHub/car-purchase/customisation/hidden-livery unlocks.
+    // Strictly verifies every original byte before writing; skips any mismatch.
+    initSwitchPlatform();
+    const bool enableUnlockAll = switchPlatformSettings().unlockAllContent;
+    constexpr bool kEnableRraMsaaPairing = true;
+    size_t rraApplied = 0;
+    size_t rraAlready = 0;
+    size_t rraMismatch = 0;
+    size_t rraOob = 0;
+    size_t rraSkipped = 0;
+    for (size_t i = 0; i < rra260815::kPatchCount; ++i) {
+        const rra260815::BinaryPatch& patch = rra260815::kPatches[i];
+        if ((patch.isMsaaPairing && !kEnableRraMsaaPairing) ||
+            (patch.requiresUnlockAll && !enableUnlockAll)) {
+            ++rraSkipped;
+            continue;
+        }
+        if (!image.containsFileData(patch.va, patch.size)) {
+            ++rraOob;
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "rra260815-patch-oob", patch.va, patch.size,
+                                patch.name);
+            continue;
+        }
+        unsigned char* dst = image.pointer(patch.va);
+        if (std::memcmp(dst, patch.patched, patch.size) == 0) {
+            ++rraAlready;
+            continue;
+        }
+        bool matchesExpected = true;
+        if (patch.expected == nullptr) {
+            for (size_t k = 0; k < patch.size; ++k) {
+                if (dst[k] != 0) {
+                    matchesExpected = false;
+                    break;
+                }
+            }
+        } else {
+            matchesExpected =
+                (std::memcmp(dst, patch.expected, patch.size) == 0);
+        }
+        if (!matchesExpected) {
+            ++rraMismatch;
+            appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                                "rra260815-patch-mismatch", patch.va,
+                                patch.size, patch.name);
+            continue;
+        }
+        std::memcpy(dst, patch.patched, patch.size);
+        ++rraApplied;
+    }
+    char rraSummary[192];
+    std::snprintf(rraSummary, sizeof(rraSummary),
+                  "unlockAll=%d applied=%zu already=%zu mismatch=%zu oob=%zu skipped=%zu total=%zu",
+                  enableUnlockAll ? 1 : 0, rraApplied, rraAlready, rraMismatch,
+                  rraOob, rraSkipped, rra260815::kPatchCount);
+    appendGuestBootLine("sdmc:/switch/rr3-native-rehost.guest-view.log",
+                        "rra260815-patches-applied", rraApplied,
+                        rra260815::kPatchCount, rraSummary);
+
+    applyMainGameCustomGridVtableHooks(image);
+}
+
 bool lifecycleTarget(const CrossImage& image, uint64_t arrayAddress,
                      uint64_t ordinal, uintptr_t* target) {
     if (target == nullptr || arrayAddress == 0 ||
@@ -2735,6 +3107,7 @@ ElfLoaderSession loadLinkElfSet(const char* const* paths, size_t pathCount) {
         verifyLoaderLifecycleArray(image, image.finiArrayAddress, image.finiArraySize,
                                    &result.finalizers, &result);
         auditRelro(image, &result);
+        applyMainGamePreSealPatches(image);
     }
 
     // Standalone NSPs launch directly as an NSO without hbloader, so
@@ -2904,7 +3277,7 @@ ElfLoaderSession loadLinkElfSet(const char* const* paths, size_t pathCount) {
             lever == 2 ? "real" : (lever == 1 ? "shim" : "no-config-file");
         // A FEW OF THE NAMES, so the log says WHICH library answered.
         char names[192];
-        names[0] = ' ';
+        names[0] = '\0';
         size_t used = 0;
         size_t shown = 0;
         for (const std::string& name : crossNames) {

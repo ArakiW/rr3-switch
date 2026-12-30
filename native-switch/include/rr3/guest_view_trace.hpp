@@ -93,6 +93,7 @@ GLuint guestViewTracedGlCreateShader(GLenum type);
 void guestViewTracedGlShaderSource(GLuint shader, GLsizei count,
                                    const GLchar* const* strings, const GLint* lengths);
 void guestViewTracedGlCompileShader(GLuint shader);
+void guestViewTracedGlDeleteShader(GLuint shader);
 GLuint guestViewTracedGlCreateProgram();
 void guestViewTracedGlDeleteProgram(GLuint program);
 void guestViewTracedGlAttachShader(GLuint program, GLuint shader);
@@ -217,6 +218,7 @@ void guestViewTracedGlCopyTexSubImage2D(GLenum target, GLint level, GLint xoffse
                                         GLsizei width, GLsizei height);
 void guestViewTracedGlBindFramebuffer(GLenum target, GLuint framebuffer);
 void guestViewTracedGlGenFramebuffers(GLsizei n, GLuint* framebuffers);
+void guestViewTracedGlDeleteFramebuffers(GLsizei n, const GLuint* framebuffers);
 void guestViewTracedGlFramebufferTexture2D(GLenum target, GLenum attachment,
                                            GLenum textarget, GLuint texture,
                                            GLint level);
@@ -233,6 +235,15 @@ void guestViewTracedGlScissor(GLint x, GLint y, GLsizei width, GLsizei height);
 // say "this bind is mine, do not redirect it".
 void guestViewSetHostBinding(bool hostBinding);
 bool guestViewHostBinding();
+void guestViewSetGlContextOwner(uint32_t threadHandle);
+void guestViewConfigureSceneDepthCapture(bool enableSceneDepth, bool enableCockpitMask);
+uint32_t guestViewLiveSceneDepthTex();
+int guestViewLiveSceneDepthWidth();
+int guestViewLiveSceneDepthHeight();
+uint32_t guestViewCockpitDepthTex();
+bool guestViewCockpitDepthValid();
+void guestViewResetFrameDepthState();
+void guestViewReleaseDepthCaptureGl();
 
 // The port's offscreen target, or 0 when it has none.
 //
@@ -257,6 +268,7 @@ GLenum guestViewTracedGlCheckFramebufferStatus(GLenum target);
 void guestViewTracedGlBindBuffer(GLenum target, GLuint buffer);
 void guestViewTracedGlBindTexture(GLenum target, GLuint texture);
 void guestViewTracedGlGenTextures(GLsizei n, GLuint* textures);
+void guestViewTracedGlDeleteTextures(GLsizei n, const GLuint* textures);
 void guestViewTracedGlGenBuffers(GLsizei n, GLuint* buffers);
 void guestViewTracedGlVertexAttribPointer(GLuint index, GLint size, GLenum type,
                                           GLboolean normalized, GLsizei stride,

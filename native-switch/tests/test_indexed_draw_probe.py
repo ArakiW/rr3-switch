@@ -69,6 +69,7 @@ std::vector<int> sampled;
 bool gfxNullActive() { return false; }
 void gfxNoteVoidCall() { assert(false); }
 void gfxNoteDrawElements() {}
+void syncNextParamsForCurrentDraw() {}
 void censusNoteDraw(GLuint program) { assert(program == 17); ++censusDraws; }
 void glGetIntegerv(GLenum name, GLint* value) {
     assert(name == GL_ELEMENT_ARRAY_BUFFER_BINDING);

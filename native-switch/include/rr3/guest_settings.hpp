@@ -136,6 +136,7 @@ struct GuestSettings {
     // Signature preset flags filled by tier/platform settings.
     bool switchUltraMode{false};
     bool experimentalUltraMode{false};
+    bool handheldOpt{false};
     bool iosProMode{false};
     bool keepSafeUiLayout{false};
     // How many of the settings are explicit overrides of a guest key.

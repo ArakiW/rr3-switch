@@ -383,6 +383,7 @@ int main(int argc, char** argv) {
             "    <key>ENV_MAP_HDR</key><false/>\n"
             "    <key>CAR_PLANAR_REFLECTION</key><false/>\n"
             "    <key>USE_HDR_POST_PROCESS</key><false/>\n"
+            "    <key>DEPTH_OF_FIELD_ALLOWED</key><false/>\n"
             "    <key>GUI_ATLAS_OVERRIDE</key><string></string>\n"
             "    <key>CAR_LOD_MAPPING_GARAGE</key><string>Garage mid\nC, 400\nD, 80\nE, 6</string>\n"
             "    <key>PIXEL_THRESHOLD_NORMAL</key><integer>8</integer>\n"
@@ -422,7 +423,7 @@ int main(int argc, char** argv) {
             std::vector<unsigned char>(ultraOut.begin(), ultraOut.end()));
         rr3::GuestProfileKey parsed[32];
         const int nParsed = rr3::guestProfileParse(plainUltra, parsed, 32);
-        std::string gotLayout, gotHdr, gotAf, gotAa, gotLivery;
+        std::string gotLayout, gotHdr, gotAf, gotAa, gotLivery, gotDof;
         for (int i = 0; i < nParsed; ++i) {
             if (std::strcmp(parsed[i].key, "GUI_LAYOUT_EXTENSION") == 0)
                 gotLayout = parsed[i].value;
@@ -434,11 +435,15 @@ int main(int argc, char** argv) {
                 gotAa = parsed[i].value;
             if (std::strcmp(parsed[i].key, "CUSTOMISATION_LIVERY_TEXTURE_SIZE") == 0)
                 gotLivery = parsed[i].value;
+            if (std::strcmp(parsed[i].key, "DEPTH_OF_FIELD_ALLOWED") == 0)
+                gotDof = parsed[i].value;
         }
         check(gotLayout == "_480x320",
               "SwitchUltra preserves safe UI layout from requested profile");
         check(gotHdr == "true" && gotAf == "true" && gotLivery == "2048",
               "SwitchUltra applies HDR, AF, and 2048 livery upgrades");
+        check(gotDof == "true",
+              "SwitchUltra enables Photo Mode DEPTH_OF_FIELD_ALLOWED");
         {
             std::string gotMenu, gotFont;
             for (int i = 0; i < nParsed; ++i) {
@@ -479,7 +484,7 @@ int main(int argc, char** argv) {
             std::vector<unsigned char>(expOut.begin(), expOut.end()));
         rr3::GuestProfileKey expParsed[32];
         const int nExpParsed = rr3::guestProfileParse(plainExp, expParsed, 32);
-        std::string expAtlas, expGarage, expNorm, expProp, expHdr, expLivery;
+        std::string expAtlas, expGarage, expNorm, expProp, expHdr, expLivery, expDof;
         for (int i = 0; i < nExpParsed; ++i) {
             if (std::strcmp(expParsed[i].key, "GUI_ATLAS_OVERRIDE") == 0)
                 expAtlas = expParsed[i].value;
@@ -493,12 +498,109 @@ int main(int argc, char** argv) {
                 expHdr = expParsed[i].value;
             if (std::strcmp(expParsed[i].key, "CUSTOMISATION_LIVERY_TEXTURE_SIZE") == 0)
                 expLivery = expParsed[i].value;
+            if (std::strcmp(expParsed[i].key, "DEPTH_OF_FIELD_ALLOWED") == 0)
+                expDof = expParsed[i].value;
         }
+        check(expDof == "true",
+              "SwitchUltraExp enables Photo Mode DEPTH_OF_FIELD_ALLOWED");
+        // Include ALL CAR_LOD_MAPPING_* keys so the Bumper Cam LOD_H culling
+        // contract is verified across every mapping override in both SwitchUltra
+        // and SwitchUltraExp.
+        const std::string lodTemplate =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\">\n"
+            "  <dict>\n"
+            "    <key>AA_LEVEL</key><integer>0</integer>\n"
+            "    <key>GUI_ATLAS_OVERRIDE</key><string></string>\n"
+            "    <key>MIPMAP_BIAS</key><real>0.0</real>\n"
+            "    <key>ENV_MAP_HDR</key><false/>\n"
+            "    <key>PIXEL_THRESHOLD_NORMAL</key><integer>10</integer>\n"
+            "    <key>PROP_MIN_COVERAGE</key><real>0.01</real>\n"
+            "    <key>CUSTOMISATION_LIVERY_TEXTURE_SIZE</key><integer>1024</integer>\n"
+            "    <key>CUSTOMISATION_DECAL_TEXTURE_SIZE</key><integer>512</integer>\n"
+            "    <key>CAR_LOD_MAPPING_PLAYER</key><string>Player mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_MENU</key><string>Menu mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_GARAGE</key><string>Garage mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_OPPONENT</key><string>Opp mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_WHEELS</key><string>Wheels mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_WHEELS_MENU</key><string>Wheels menu mid\nC, 400\nD, 80\nE, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_DRIVER</key><string>Driver mid\nA, 500\nB, 60</string>\n"
+            "    <key>CAR_LOD_MAPPING_CUBEMAP</key><string>Cubemap mid\nC, 2000\nD, 20</string>\n"
+            "    <key>CAR_LOD_MAPPING_MIPMAP_PLAYER</key><string>Mip P\nA, 6</string>\n"
+            "    <key>CAR_LOD_MAPPING_MIPMAP_OPPONENTS</key><string>Mip O\nA, 150\nC, 6</string>\n"
+            "  </dict>\n"
+            "</plist>\n";
+
+        // Exact RR3 LOD selector (libRealRacing3.so 0x117858c):
+        // w9 = (int)(coverage * 10000.0f + 0.5f); first line with w9 >= thresh
+        // selects that LOD letter ('A'->0..), else returns 7 (LOD_H / hidden).
+        auto selectLod = [](const std::string& mapping, float coverage) -> int {
+            const int w9 = static_cast<int>(coverage * 10000.0f + 0.5f);
+            size_t pos = mapping.find('\n');
+            while (pos != std::string::npos) {
+                ++pos;
+                size_t next = mapping.find('\n', pos);
+                std::string line = next == std::string::npos
+                                       ? mapping.substr(pos)
+                                       : mapping.substr(pos, next - pos);
+                char letter = 0;
+                int thresh = -1;
+                if (std::sscanf(line.c_str(), " %c , %d", &letter, &thresh) == 2) {
+                    if (w9 >= thresh) {
+                        return (letter >= 'A' && letter <= 'G') ? (letter - 'A') : 7;
+                    }
+                }
+                pos = next;
+            }
+            return 7;  // LOD_H (hidden)
+        };
+
+        // Verify Bumper Cam coverage=0.0f -> LOD_H (7) for EVERY CAR_LOD_MAPPING_*
+        // in BOTH SwitchUltra and SwitchUltraExp presets!
+        auto verifyBumperCamLodContract = [&](const rr3::GuestSettings& preset,
+                                              const char* label) {
+            std::string padded = lodTemplate;
+            padded.append(256, ' ');
+            const auto reqC = encryptString(padded);
+            const auto baseC = encryptString(lodTemplate);
+            std::string composed;
+            rr3::GuestSettingsResult res{};
+            check(rr3::guestSettingsComposeProfile(preset, reqC.data(), reqC.size(),
+                                                   baseC.data(), baseC.size(),
+                                                   composed, res),
+                  label);
+            const std::string plain = decryptBytes(
+                std::vector<unsigned char>(composed.begin(), composed.end()));
+            rr3::GuestProfileKey parsed[32];
+            const int n = rr3::guestProfileParse(plain, parsed, 32);
+            int lodKeysChecked = 0;
+            bool allZeroCulled = true;
+            bool playerVisibleLodA = false;
+            for (int i = 0; i < n; ++i) {
+                if (std::strncmp(parsed[i].key, "CAR_LOD_MAPPING_", 16) == 0) {
+                    ++lodKeysChecked;
+                    if (selectLod(parsed[i].value, 0.0f) != 7) {
+                        allZeroCulled = false;
+                    }
+                    if (std::strcmp(parsed[i].key, "CAR_LOD_MAPPING_PLAYER") == 0) {
+                        playerVisibleLodA = (selectLod(parsed[i].value, 0.01f) == 0);
+                    }
+                }
+            }
+            check(lodKeysChecked == 10, "all 10 CAR_LOD_MAPPING_* keys parsed");
+            check(allZeroCulled,
+                  "Bumper Cam coverage=0.0f selects LOD_H (7) for every CAR_LOD_MAPPING_*");
+            check(playerVisibleLodA,
+                  "visible player car (1% coverage) still selects LOD_A (0)");
+        };
+        verifyBumperCamLodContract(ultra, "SwitchUltra Bumper Cam LOD_H contract");
+        verifyBumperCamLodContract(expUltra, "SwitchUltraExp Bumper Cam LOD_H contract");
+
         check(expAtlas == "2048x1536",
               "SwitchUltraExp injects 2048x1536 HD UI atlas override");
-        check(expGarage.find("A, 0") != std::string::npos && expNorm == "1" &&
+        check(expGarage.find("A, 6") != std::string::npos && expNorm == "1" &&
                   expProp == "0.001" && expHdr == "true" && expLivery == "4096",
-              "SwitchUltraExp chains SwitchUltra + ceiling A,0 LOD/pixel/4096 livery overrides");
+              "SwitchUltraExp chains SwitchUltra + ceiling A,6 LOD/pixel/4096 livery overrides");
 
         // Shader features (.feats) compose + length fitting
         const char* kReqFeats =
